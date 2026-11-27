@@ -1,0 +1,12 @@
+source_repo = /usr/local/src/xcloud-5gs
+source_commit = fb3453e890cb03442ce10022794b3fbe8184faf2
+split_date = 2026-11-27
+snapshot_commit = (root commit of this repository; resolve with: git rev-list --max-parents=0 HEAD)
+sync_state = clean
+
+同步约定：
+1. 本仓开发完成后，用 git diff <snapshot_commit>..HEAD -- src/ocs lib configs docs/ocs misc/tools/ocs
+   生成补丁，回到 /usr/local/src/xcloud-5gs 用 git apply --3way 应用；
+2. lib/ 为共享库，回同步后必须在 xcloud-5gs 全量编译并做 EPC/5GC/OCS 回归；
+3. 避免两仓同时独立修改同一 lib 文件，subprojects/ 不在本仓单独升级；
+4. 每次同步完成后更新 snapshot_commit 与 sync_state。

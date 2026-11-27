@@ -1,0 +1,840 @@
+/*
+ * Copyright (C) 2026 by YGone
+ *
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ */
+
+#ifndef OCS_DB_H
+#define OCS_DB_H
+
+#include "ogs-app.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/*
+ * Extended return codes for DB operations.
+ * Functions may return OGS_OK/OGS_ERROR (standard) or these.
+ */
+#define OCS_DB_SETTLE_OK              OGS_OK
+#define OCS_DB_SETTLE_ALREADY_SETTLED 2   /* no active reservation found */
+#define OCS_DB_SETTLE_ERROR           OGS_ERROR  /* real DB error */
+
+#define OCS_DB_INSERT_OK              OGS_OK
+#define OCS_DB_INSERT_DUPLICATE       3   /* exact duplicate (idempotent) */
+#define OCS_DB_INSERT_ERROR           OGS_ERROR  /* real DB error */
+
+#define OCS_DB_CLOSE_OK               OGS_OK
+#define OCS_DB_CLOSE_ERROR            OGS_ERROR  /* real DB error */
+
+/* Subscriber info from ocs_subscribers */
+typedef struct ocs_db_subscriber_s {
+    char imsi[16];
+    char msisdn[32];
+    char status[16];
+    char plan_id[64];
+} ocs_db_subscriber_t;
+
+/* Balance info from ocs_balances */
+typedef struct ocs_db_balance_s {
+    char imsi[16];
+    int64_t data_total;
+    int64_t data_used;
+    int64_t data_reserved;
+    int64_t data_available;
+    int64_t voice_total;
+    int64_t voice_used;
+    int64_t voice_reserved;
+    int64_t voice_available;
+    int64_t sms_total;
+    int64_t sms_used;
+    int64_t sms_available;
+} ocs_db_balance_t;
+
+/* Session info from ocs_sessions */
+typedef struct ocs_db_session_s {
+    char session_id[256];
+    char imsi[16];
+    char apn[100];
+    char state[16];
+    int cc_request_number;
+    int64_t granted_total;
+    int64_t used_total;
+    int64_t rating_group;
+    int64_t service_identifier;
+    char tariff_rule_id[64];
+    char started_at[32];
+    char last_update_at[32];
+    char closed_at[32];
+    /* Ro fields */
+    char interface_type[8];     /* "gy" or "ro" */
+    char calling_party[256];
+    char called_party[256];
+    char service_context_id[128];
+    int64_t granted_seconds;
+    int64_t used_seconds;
+    /*
+     * current_reservation: the actual voice_reserved contribution of
+     * this session to the subscriber-level voice_reserved aggregate.
+     * Set at CCR-I (= initial grant), updated by CCR-U swap (= new grant).
+     * Used by CCR-T to release exactly this session's share:
+     *   remaining = current_reservation - used_seconds_at_term
+     * This field is NOT cumulative; it always reflects the current
+     * outstanding reservation for this single session.
+     */
+    int64_t current_reservation;
+    char charging_type[32];
+    /* Lifecycle recovery fields */
+    char cleanup_stage[32];
+    char cleanup_token[64];
+    char cleanup_decision[64];
+    char cleanup_trigger[32];
+} ocs_db_session_t;
+
+/* Reservation info from ocs_reservations */
+typedef struct ocs_db_reservation_s {
+    char session_id[256];
+    char imsi[16];
+    char apn[100];
+    char charging_type[32];
+    char grant_cc_request_type[16];
+    int grant_cc_request_number;
+    int64_t reserved_octets;
+    int64_t used_octets;
+    int64_t released_octets;
+    int64_t overuse_octets;
+    int64_t granted_octets;
+    int32_t validity_time;
+    bool final_unit;
+    int final_unit_action;
+    char state[16];
+    int64_t rating_group;
+    int64_t service_identifier;
+    char tariff_rule_id[64];
+    char created_at[32];
+    char settled_at[32];
+    char closed_at[32];
+} ocs_db_reservation_t;
+
+/* Usage record info from ocs_usage_records */
+typedef struct ocs_db_usage_record_s {
+    char session_id[256];
+    char imsi[16];
+    char apn[100];
+    char cc_request_type[16];
+    int cc_request_number;
+    int64_t input_octets;
+    int64_t output_octets;
+    int64_t total_octets;
+    char charging_type[32];
+    bool charged;
+    int result_code;
+    int64_t granted_octets;
+    int32_t validity_time;
+    bool final_unit;
+    int final_unit_action;
+    int64_t rating_group;
+    int64_t service_identifier;
+    char tariff_rule_id[64];
+    char created_at[32];
+    /* Ro fields */
+    char interface_type[8];     /* "gy" or "ro" */
+    char service_context_id[128];
+    int64_t granted_seconds;
+    int64_t used_seconds;
+} ocs_db_usage_record_t;
+
+/* Event info from ocs_events */
+typedef struct ocs_db_event_s {
+    char imsi[16];
+    char event_type[32];
+    char action[32];
+    int64_t delta;
+    char reason[128];
+    char operator_name[64];
+    char source[32];
+    /* before/after balance snapshot (optional, 0 if absent) */
+    int64_t before_data_total;
+    int64_t before_data_used;
+    int64_t before_data_reserved;
+    int64_t before_data_available;
+    int64_t after_data_total;
+    int64_t after_data_used;
+    int64_t after_data_reserved;
+    int64_t after_data_available;
+    /* cycle_reset specific fields */
+    int64_t data_total;
+    int64_t previous_used;
+    int64_t previous_reserved;
+    int closed_sessions;
+    int closed_reservations;
+    char created_at[48];
+} ocs_db_event_t;
+
+/* Tariff plan info from ocs_tariff_plans */
+typedef struct ocs_db_tariff_plan_s {
+    char plan_id[64];
+    int64_t quota_per_grant;
+    int32_t validity_time;
+    int64_t volume_threshold;
+} ocs_db_tariff_plan_t;
+
+/* Single APN tariff rule from ocs_tariff_plans.rules[] */
+typedef struct ocs_db_tariff_rule_s {
+    char rule_id[64];
+    char apn[100];
+    int64_t rating_group;
+    int64_t service_identifier;
+    char unit[16];
+    int64_t quota_per_grant;
+    int64_t validity_time;
+    int64_t volume_threshold;
+    char charging_type[32];
+    int priority;
+} ocs_db_tariff_rule_t;
+
+/* Flattened tariff rule with plan-level fields for /tariff-info endpoint */
+typedef struct ocs_db_tariff_rule_full_s {
+    char plan_id[64];
+    char plan_status[32];
+    char rule_id[64];
+    char apn[100];
+    int64_t rating_group;
+    int64_t service_identifier;
+    char charging_type[32];
+    char unit[16];
+    int64_t quota_per_grant;
+    int64_t validity_time;
+    int64_t volume_threshold;
+    int priority;
+    char rule_status[32];
+    char created_at[64];
+    char updated_at[64];
+} ocs_db_tariff_rule_full_t;
+
+int ocs_db_init(void);
+void ocs_db_final(void);
+
+int ocs_db_find_subscriber_by_imsi(const char *imsi,
+        ocs_db_subscriber_t *sub);
+int ocs_db_find_subscriber_by_msisdn(const char *msisdn,
+        ocs_db_subscriber_t *sub);
+int ocs_db_find_balance_by_imsi(const char *imsi,
+        ocs_db_balance_t *bal);
+
+/*
+ * List subscribers with pagination.
+ * If imsi != NULL, filter by that IMSI (returns 0 or 1 result).
+ * out[] is filled up to max_out entries.
+ * *total_count receives the total matching documents (for pager).
+ * Returns OGS_OK on success, OGS_ERROR on failure.
+ */
+int ocs_db_list_subscribers(const char *imsi,
+        ocs_db_subscriber_t *out, size_t max_out, size_t *total_count);
+
+/*
+ * List balances with pagination.
+ * If imsi != NULL, filter by that IMSI (returns 0 or 1 result).
+ * out[] is filled up to max_out entries.
+ * *total_count receives the total matching documents (for pager).
+ * Returns OGS_OK on success, OGS_ERROR on failure.
+ */
+int ocs_db_list_balances(const char *imsi,
+        ocs_db_balance_t *out, size_t max_out, size_t *total_count);
+int ocs_db_find_tariff_plan(const char *plan_id,
+        ocs_db_tariff_plan_t *plan);
+
+int ocs_db_find_tariff_rule_by_apn(const char *plan_id, const char *apn,
+        ocs_db_tariff_rule_t *rule);
+
+/*
+ * Find tariff rule with APN + Rating-Group + Service-Identifier matching.
+ * Priority:
+ *   1. apn + rating_group + service_identifier exact match
+ *   2. apn + rating_group match (service_identifier=0 or absent)
+ *   3. apn only match (rating_group=0, service_identifier=0)
+ *   4. No match: returns OGS_ERROR
+ */
+int ocs_db_find_tariff_rule(const char *plan_id, const char *apn,
+        int rating_group, int service_identifier,
+        ocs_db_tariff_rule_t *rule);
+
+/*
+ * List flattened tariff rules (plan + rule fields) with optional filters.
+ * Queries ocs_tariff_plans and expands embedded rules[] array.
+ * Filters: plan_id at query level; rule_id/apn/charging_type/rating_group/
+ * service_identifier at rule iteration level. NULL = no filter.
+ * out[] is filled up to max_out entries.
+ * *total_count receives the total matching rules (for pager).
+ */
+int ocs_db_list_tariff_rules(const char *plan_id, const char *rule_id,
+        const char *apn, const char *charging_type,
+        const int64_t *rating_group, const int64_t *service_identifier,
+        ocs_db_tariff_rule_full_t *out, size_t max_out, size_t *total_count);
+
+int ocs_db_insert_session(const char *session_id, const char *imsi,
+        const char *apn, int cc_request_number, uint64_t granted_octets,
+        int rating_group, int service_identifier, const char *tariff_rule_id);
+
+int ocs_db_update_session(const char *session_id, int cc_request_number,
+        uint64_t used_octets);
+
+int ocs_db_close_session(const char *session_id, uint64_t final_octets);
+
+/*
+ * Get current state of a session by session_id.
+ * Fills state_buf with "active", "closing", "closed", etc.
+ * Returns OGS_OK if found, OGS_ERROR if not found or error.
+ */
+int ocs_db_get_session_state(const char *session_id,
+        char *state_buf, size_t state_buf_len);
+
+int ocs_db_insert_usage(const char *session_id, const char *imsi,
+        const char *apn, int cc_request_type, int cc_request_number,
+        uint64_t input_octets, uint64_t output_octets, uint64_t total_octets,
+        const char *charging_type);
+
+/*
+ * Check if a usage record already exists for the given idempotency key.
+ * Key: session_id + cc_request_type + cc_request_number
+ * Returns OGS_OK if exists (duplicate), OGS_ERROR if not found.
+ */
+int ocs_db_usage_exists(const char *session_id, int cc_request_type,
+        int cc_request_number);
+
+/* Cached CCA result from a previous usage record */
+typedef struct ocs_db_cached_cca_s {
+    int result_code;
+    uint64_t granted_octets;
+    uint32_t validity_time;
+    char charging_type[32];
+    int charged;
+    int final_unit;
+    int final_unit_action;
+} ocs_db_cached_cca_t;
+
+/*
+ * Load cached CCA result from an existing usage record.
+ * Key: session_id + cc_request_type + cc_request_number
+ * Returns OGS_OK if found, OGS_ERROR if not found or missing fields.
+ */
+int ocs_db_find_cached_cca(const char *session_id, int cc_request_type,
+        int cc_request_number, ocs_db_cached_cca_t *cached);
+
+/*
+ * Insert usage record with CCA result fields for replay.
+ * Saves result_code, granted_octets, validity_time alongside usage data.
+ */
+int ocs_db_insert_usage_with_cca(const char *session_id, const char *imsi,
+        const char *apn, int cc_request_type, int cc_request_number,
+        uint64_t input_octets, uint64_t output_octets, uint64_t total_octets,
+        const char *charging_type,
+        int result_code, uint64_t granted_octets, uint32_t validity_time,
+        int final_unit, int final_unit_action,
+        int rating_group, int service_identifier, const char *tariff_rule_id);
+
+/*
+ * Deduct used_octets from balance for the given IMSI.
+ * - If used_octets <= data_available: deduct normally.
+ * - If used_octets > data_available: cap at data_available.
+ * Returns new data_available via *new_available.
+ * Returns *exhausted = 1 if balance is now 0.
+ */
+int ocs_db_debit_balance_by_imsi(const char *imsi, uint64_t used_octets,
+        int64_t *new_available, int *exhausted);
+
+/*
+ * Reservation management functions for Phase 13.
+ *
+ * Balance invariant: data_total = data_used + data_reserved + data_available
+ *
+ * Lifecycle:
+ *   CCR-I → ocs_db_reserve_quota()      (reserve, create active reservation)
+ *   CCR-U → ocs_db_settle_active()      (settle previous reservation)
+ *         → ocs_db_reserve_quota()      (reserve next grant)
+ *   CCR-T → ocs_db_settle_active()      (settle final reservation)
+ *         → ocs_db_close_reservations() (close any remaining)
+ */
+
+/*
+ * Find an existing reservation for the given grant request.
+ * Used for CCR-I idempotency: session_id + apn + grant_cc_request_type
+ * + grant_cc_request_number.
+ * Returns OGS_OK if found, OGS_ERROR if not.
+ */
+int ocs_db_find_reservation_by_grant_request(
+        const char *session_id, const char *apn,
+        const char *grant_cc_request_type, int grant_cc_request_number,
+        int64_t *granted_octets, int *final_unit, int *final_unit_action,
+        uint32_t *validity_time);
+
+/*
+ * Find Ro voice reservation by session_id + cc_request_type + cc_request_number.
+ * Used for Ro CCR-I idempotency: session_id + interface_type="ro"
+ * + cc_request_type="INITIAL" + cc_request_number.
+ * Returns OGS_OK if found, OGS_ERROR if not.
+ */
+/*
+ * Find Ro session by session_id.
+ * Returns OGS_OK if found, OGS_ERROR if not.
+ */
+int ocs_db_find_ro_session(const char *session_id,
+        ocs_db_session_t *out);
+
+int ocs_db_find_ro_reservation(const char *session_id,
+        const char *cc_request_type, int cc_request_number,
+        int64_t *granted_seconds, int *final_unit, int *final_unit_action,
+        uint32_t *validity_time);
+
+/*
+ * Reserve quota: move grant_octets from data_available to data_reserved.
+ * Creates a new ocs_reservations document with state=active.
+ * Only for charging_type=data_volume. If grant_octets == 0, no-op.
+ *
+ * db_lock held across balance update + reservation insert (atomic).
+ * On reservation insert failure:
+ *   - Balance reservation is automatically rolled back.
+ *   - E11000 duplicate key: returns OCS_DB_INSERT_DUPLICATE.
+ *   - Real DB error: returns OCS_DB_INSERT_ERROR.
+ * On success: returns OCS_DB_INSERT_OK.
+ */
+int ocs_db_reserve_quota(const char *session_id, const char *imsi,
+        const char *apn, const char *grant_cc_request_type,
+        int grant_cc_request_number,
+        int64_t grant_octets, int result_code, int32_t validity_time,
+        int final_unit, int final_unit_action,
+        int64_t *before_available, int64_t *after_available,
+        int rating_group, int service_identifier, const char *tariff_rule_id);
+
+/*
+ * Get the active reservation for a session + apn.
+ * Returns OGS_OK if found, OGS_ERROR if not.
+ */
+int ocs_db_get_active_reservation(const char *session_id, const char *apn,
+        int64_t *reserved_octets, int64_t *used_octets);
+
+/*
+ * Settle the active reservation for a session + apn.
+ * Calculates actual debit and overuse, updates balance.
+ * Reservation state → settled.
+ * Returns new data_available and exhausted flag.
+ */
+int ocs_db_settle_active_reservation(const char *imsi,
+        const char *session_id, const char *apn,
+        uint64_t used_octets,
+        int64_t *new_available, int *exhausted);
+
+/*
+ * Release an active reservation without settlement.
+ * Returns reserved - used back to data_available.
+ * Reservation state → released.
+ */
+int ocs_db_release_active_reservation(const char *imsi,
+        const char *session_id, const char *apn);
+
+/*
+ * Close all active reservations for a session.
+ * Used during CCR-T to clean up. Does not modify balance
+ * (settlement should have been done first).
+ */
+int ocs_db_close_reservations_by_session(const char *session_id);
+
+/*
+ * Invalidate reservation by session (mark as orphaned, not released to balance).
+ * Used by ORPHAN recovery to mark target reservation without affecting balance.
+ * Sets reservation state to "orphaned" and records cleanup_token.
+ */
+int ocs_db_invalidate_reservation_by_session(const char *session_id,
+        const char *cleanup_token);
+
+/*
+ * List sessions with optional filters.
+ * Filters are applied when the corresponding parameter is non-NULL/non-empty.
+ * out[] is filled up to max_out entries.
+ * *total_count receives the total matching documents (for pager).
+ * Returns OGS_OK on success, OGS_ERROR on failure.
+ */
+int ocs_db_list_sessions(const char *imsi, const char *state, const char *apn,
+        const char *interface_type,
+        ocs_db_session_t *out, size_t max_out, size_t *total_count);
+
+/*
+ * List reservations with optional filters.
+ * Filters are applied when the corresponding parameter is non-NULL/non-empty.
+ * out[] is filled up to max_out entries.
+ * *total_count receives the total matching documents (for pager).
+ * Returns OGS_OK on success, OGS_ERROR on failure.
+ */
+int ocs_db_list_reservations(const char *imsi, const char *state,
+        const char *apn, const char *session_id,
+        const char *interface_type,
+        ocs_db_reservation_t *out, size_t max_out, size_t *total_count);
+
+/*
+ * List usage records with optional filters.
+ * Filters are applied when the corresponding parameter is non-NULL/non-empty.
+ * For charged filter: pass charged_filter >= 0 to enable (0=false, 1=true).
+ * out[] is filled up to max_out entries.
+ * *total_count receives the total matching documents (for pager).
+ * Returns OGS_OK on success, OGS_ERROR on failure.
+ */
+int ocs_db_list_usage_records(const char *imsi, const char *apn,
+        const char *session_id, const char *cc_request_type,
+        int charged_filter, const char *interface_type,
+        const char *charging_type,
+        ocs_db_usage_record_t *out, size_t max_out, size_t *total_count);
+
+/*
+ * List events with optional filters.
+ * Filters are applied when the corresponding parameter is non-NULL/non-empty.
+ * out[] is filled up to max_out entries.
+ * *total_count receives the total matching documents (for pager).
+ * Returns OGS_OK on success, OGS_ERROR on failure.
+ */
+int ocs_db_list_events(const char *imsi, const char *event_type,
+        const char *action, const char *operator_name,
+        ocs_db_event_t *out, size_t max_out, size_t *total_count);
+
+/*
+ * Collection handle accessors for billing-check.
+ * Returns opaque pointer (mongoc_collection_t*) for direct MongoDB queries.
+ * Caller must hold ctx->db_lock when using these handles.
+ */
+void *ocs_db_get_session_coll(void);
+void *ocs_db_get_usage_coll(void);
+void *ocs_db_get_subscriber_coll(void);
+void *ocs_db_get_balance_coll(void);
+void *ocs_db_get_reservation_coll(void);
+void *ocs_db_get_event_coll(void);
+void *ocs_db_get_tariff_plan_coll(void);
+void *ocs_db_get_recon_anomaly_coll(void);
+
+/*
+ * Count active documents for gauge metrics.
+ * Returns OGS_OK on success, *count receives the result.
+ * Returns OGS_ERROR on failure (count unchanged).
+ */
+int ocs_db_count_active_sessions(int64_t *count);
+
+/*
+ * Atomic claim: transition session from "active" to "closing" with cleanup_token.
+ * Only succeeds if session is currently in "active" state.
+ * Sets cleanup_token, cleanup_stage="CLAIMED", cleanup_updated_at.
+ * Returns OGS_OK on success, OGS_ERROR if session not in "active" state.
+ * Caller must provide pre_state buffer to receive the pre-update state.
+ */
+int ocs_db_claim_session_cleanup(const char *session_id,
+        const char *cleanup_token, const char *cleanup_trigger,
+        char *pre_state, size_t pre_state_len);
+
+/*
+ * Atomic claim: transition session from "active" to "closing" for CCR-T.
+ * Lightweight version — does NOT set cleanup_token/cleanup_trigger,
+ * so Lifecycle can still claim the session later if needed.
+ * Returns OGS_OK if session was "active" and transitioned to "closing".
+ * Returns OGS_ERROR if session is not "active" or DB error.
+ */
+int ocs_db_claim_session_termination(const char *session_id);
+
+/*
+ * Check if session is in "closing" state owned by Gy (no cleanup_token).
+ * Returns OGS_OK if session is Gy-closing, OGS_ERROR otherwise.
+ */
+int ocs_db_is_gy_closing(const char *session_id);
+
+/*
+ * Update cleanup_stage on a session.
+ * Filters by session_id and cleanup_token for concurrency safety.
+ * Returns OGS_OK on success.
+ */
+int ocs_db_update_cleanup_stage(const char *session_id,
+        const char *cleanup_token, const char *stage);
+
+/*
+ * Write frozen decision fields on a claimed session.
+ * Called after claim to persist decision evidence for recovery.
+ * Filters by session_id and cleanup_token for concurrency safety.
+ */
+int ocs_db_write_claim_frozen_fields(const char *session_id,
+        const char *cleanup_token,
+        const char *cleanup_trigger,
+        const char *cleanup_decision,
+        const char *cleanup_apn,
+        const char *cleanup_apn_policy_name,
+        int cleanup_apn_policy_version,
+        bool cleanup_apn_allowed,
+        int expected_reservation_count,
+        int64_t expected_reserved_octets,
+        int64_t expected_balance_version);
+
+/*
+ * Find sessions in "closing" state (for recovery of interrupted cleanups).
+ * Returns sessions that have cleanup_token set and state="closing".
+ */
+int ocs_db_find_closing_sessions(ocs_db_session_t *out,
+        size_t max_out, size_t *total_count);
+
+/*
+ * Find closed sessions with SESSION_CLOSED stage but no lifecycle event.
+ * Used for idempotent event recovery after process restart.
+ *
+ * Query: state="closed", cleanup_stage="SESSION_CLOSED",
+ *        cleanup_token exists, cleanup_decision exists, cleanup_trigger exists.
+ * Returns sessions in `out` (up to max_out). total_count = actual DB count.
+ */
+int ocs_db_find_sessions_pending_lifecycle_event(ocs_db_session_t *out,
+        size_t max_out, size_t *total_count);
+
+/*
+ * Write a lifecycle event to ocs_events.
+ * event_type: "session_lifecycle_close" or "session_lifecycle_cleanup_failed"
+ * trigger: "periodic" or "manual"
+ * decision: "SAFE", "SESSION_ONLY", etc.
+ * close_reason: "INACTIVITY_TIMEOUT", "MAX_LIFETIME", etc.
+ * result: "success" or "failed"
+ * error: error description (NULL if success)
+ */
+int ocs_db_write_lifecycle_event(const char *imsi,
+        const char *session_id, const char *cleanup_token,
+        const char *event_type, const char *trigger,
+        const char *decision, const char *close_reason,
+        int64_t released_bytes, const char *result,
+        const char *error);
+
+/*
+ * Write lifecycle event with APN policy fields (v2).
+ */
+int ocs_db_write_lifecycle_event_v2(const char *imsi,
+        const char *session_id, const char *cleanup_token,
+        const char *event_type, const char *trigger,
+        const char *decision, const char *close_reason,
+        int64_t released_bytes, const char *result,
+        const char *error,
+        const char *session_apn,
+        bool cleanup_apn_allowed,
+        const char *cleanup_apn_policy_name,
+        int cleanup_apn_policy_version,
+        bool session_updated,
+        bool reservation_updated,
+        bool balance_update_performed,
+        bool usage_created,
+        int64_t balance_adjustment,
+        const char *classification,
+        const char *last_activity_at,
+        int64_t stale_age_seconds);
+
+/*
+ * Find auto-cleanup candidates: active Gy sessions with inactivity > threshold.
+ * Only returns sessions that are old enough to be candidates.
+ * Sorted by last_update_at ascending (oldest first).
+ */
+int ocs_db_find_auto_cleanup_candidates(
+        int64_t inactivity_seconds,
+        ocs_db_session_t *out, size_t max_out, size_t *total_count);
+
+/*
+ * Write lifecycle config marker to MongoDB.
+ * Called on OCS startup so CLI tools can read the running config.
+ * Upserts a single document in ocs_config with key "session_lifecycle".
+ */
+int ocs_db_write_lifecycle_config(bool enabled, bool dry_run,
+        bool periodic_scan, bool allow_manual_cleanup,
+        bool allow_orphan_reconciliation);
+int ocs_db_write_lifecycle_config_with_apn(bool enabled, bool dry_run,
+        bool periodic_scan, bool allow_manual_cleanup,
+        bool allow_orphan_reconciliation,
+        const char apn_allowlist[][100], int apn_count);
+
+/*
+ * Write lifecycle config marker with decision-level APN allowlists (v2).
+ */
+int ocs_db_write_lifecycle_config_v2(bool enabled, bool dry_run,
+        bool periodic_scan, bool allow_manual_cleanup,
+        bool allow_orphan_reconciliation,
+        const char legacy_apn_allowlist[][100], int legacy_count,
+        const char session_only_apn[][100], int session_only_count,
+        bool session_only_set,
+        const char safe_apn[][100], int safe_count, bool safe_set,
+        const char orphan_apn[][100], int orphan_count, bool orphan_set,
+        int apn_policy_version, int scan_interval,
+        int schema_version, const char *config_source,
+        const char *config_schema, int legacy_fields_mapped);
+
+/*
+ * Update lifecycle marker with IMSI scope mode and allowlist.
+ * Called after the main marker write to add IMSI scope fields.
+ */
+int ocs_db_update_lifecycle_marker_imsi_scope(const char *mode,
+        const char allowlist[][16], int allowlist_count);
+
+/*
+ * Update lifecycle marker with activation budget config.
+ * mode: 0=limited, 1=unlimited
+ */
+int ocs_db_update_lifecycle_marker_activation_budget(int mode,
+        int max_cleanup_attempts);
+
+/*
+ * Ro-specific DB functions (Phase 27.1).
+ * These create sessions and usage records with interface_type="ro"
+ * and Ro-specific fields (calling_party, called_party, service_context_id,
+ * granted_seconds, used_seconds).
+ */
+
+int ocs_db_insert_ro_session(const char *session_id, const char *imsi,
+        const char *calling_party, const char *called_party,
+        const char *service_context_id,
+        int cc_request_number, uint64_t granted_seconds,
+        int rating_group, int service_identifier,
+        int role_of_node, const char *charging_party,
+        const char *imsi_source);
+
+int ocs_db_close_ro_session(const char *session_id, uint64_t used_seconds);
+
+int ocs_db_update_ro_session_used(const char *session_id,
+        uint64_t add_used_seconds);
+
+int ocs_db_update_ro_session_granted(const char *session_id,
+        int64_t granted_seconds);
+
+bool ocs_db_find_ro_usage_exists(const char *session_id,
+        const char *cc_request_type, int cc_request_number);
+
+int ocs_db_insert_ro_usage(const char *session_id, const char *imsi,
+        const char *calling_party, const char *called_party,
+        const char *service_context_id,
+        int cc_request_type, int cc_request_number,
+        uint64_t used_seconds, const char *charging_type,
+        int rating_group, int service_identifier,
+        int role_of_node, const char *charging_party,
+        const char *imsi_source);
+
+/* Voice balance operations for Ro charging (Phase 27.3) */
+int ocs_db_reserve_voice(const char *session_id, const char *imsi,
+        const char *cc_request_type, int cc_request_number,
+        int64_t grant_seconds, int32_t result_code,
+        int32_t validity_time,
+        int64_t *before_available, int64_t *after_available);
+int ocs_db_reserve_voice_no_record(const char *imsi,
+        int64_t grant_seconds);
+int ocs_db_debit_voice(const char *imsi, int64_t add_used_seconds);
+int ocs_db_release_voice_reservation(const char *imsi,
+        int64_t release_seconds);
+int ocs_db_close_voice_reservation(const char *session_id);
+
+/*
+ * Atomically release old reservation and reserve new quota.
+ * Reads voice_reserved and voice_available, computes new_grant
+ * (capped to voice_available + old_reserved), and does a single $inc.
+ * Returns the actual granted seconds in *out_granted.
+ */
+int ocs_db_swap_voice_reservation(const char *imsi,
+        int64_t new_grant_seconds, int64_t *out_granted);
+int ocs_db_reserve_voice_delta(const char *imsi,
+        int64_t requested_seconds, int64_t *out_granted);
+int ocs_db_reserve_voice_swap_session(const char *imsi,
+        int64_t old_remaining, int64_t new_grant_seconds,
+        int64_t *out_granted);
+
+/*
+ * CCR-U compensation helpers.
+ * Reverse the exact delta from a successful forward step.
+ * Safe for multi-session: use $inc with negated delta, not absolute overwrite.
+ */
+int ocs_db_rollback_ro_session_used(const char *session_id,
+        uint64_t add_used_seconds);
+int ocs_db_rollback_voice_debit(const char *imsi, int64_t used_seconds);
+int ocs_db_rollback_voice_reservation_delta_imsi(const char *imsi,
+        int64_t delta);
+int ocs_db_restore_ro_session_granted(const char *session_id,
+        int64_t old_granted);
+
+/*
+ * CCR-T compensation helpers.
+ * Reverse the exact delta from a successful forward step.
+ * Safe for multi-session: use $inc with negated delta, not absolute overwrite.
+ */
+int ocs_db_rollback_voice_debit_ct(const char *imsi, int64_t used_seconds);
+int ocs_db_rollback_voice_release(const char *imsi, int64_t released_seconds);
+int ocs_db_reopen_voice_reservation(const char *session_id);
+
+/*
+ * CCR-I crash durability helpers.
+ * ocs_db_sum_active_session_reservations: SUM current_reservation of active sessions
+ * ocs_db_find_reservation_for_resume: find INITIAL reservation for session reconstruction
+ */
+int ocs_db_sum_active_session_reservations(const char *imsi, int64_t *out_sum);
+int ocs_db_find_reservation_for_resume(
+        const char *session_id, int cc_request_number,
+        int64_t *out_granted, char *out_imsi, size_t imsi_buf_size);
+
+int ocs_db_count_active_reservations(int64_t *count);
+int ocs_db_count_active_subscribers(int64_t *count);
+
+/*
+ * Ro-specific gauge queries for Prometheus metrics.
+ * ocs_db_count_active_ro_sessions: count sessions with interface_type="ro", state="active"
+ * ocs_db_count_active_ro_reservations: count reservations with interface_type="ro", state="active"
+ * ocs_db_get_voice_balance_summary: sum voice_available and voice_reserved across all subscribers
+ */
+int ocs_db_count_active_ro_sessions(int64_t *count);
+int ocs_db_count_active_ro_reservations(int64_t *count);
+int ocs_db_get_voice_balance_summary(int64_t *voice_available, int64_t *voice_reserved);
+int ocs_db_get_sms_balance_summary(int64_t *sms_available, int64_t *sms_used);
+
+/* SMS event charging (Phase 30.1) */
+int ocs_db_debit_sms(const char *imsi, int64_t count);
+int ocs_db_rollback_sms_debit(const char *imsi, int64_t count);
+int ocs_db_insert_sms_usage(const char *session_id, const char *imsi,
+        int cc_request_type, int cc_request_number,
+        int64_t used_events, int64_t granted_events,
+        const char *charging_type, const char *tariff_rule_id,
+        int rating_group, int service_identifier,
+        const char *calling_party, const char *called_party,
+        int role_of_node, const char *charging_party,
+        const char *imsi_source);
+bool ocs_db_find_sms_usage_exists(const char *session_id,
+        const char *cc_request_type, int cc_request_number);
+
+/*
+ * Count active reservations for a specific session.
+ * Also sums reserved_octets across those reservations.
+ * Used by session-lifecycle for cleanup plan building.
+ */
+int ocs_db_count_active_reservations_for_session(
+        const char *session_id, int *count, int64_t *sum_bytes);
+
+/*
+ * Sum all active reservation reserved_octets for an IMSI.
+ * Used by session-lifecycle for balance invariant checking.
+ */
+int64_t ocs_db_sum_active_reservations_for_imsi(const char *imsi);
+
+/*
+ * Invalidate an orphan reservation (metadata only, no balance change).
+ * Changes reservation state from "active" to "orphaned".
+ * Does NOT modify balance — the reservation was never reflected in balance.
+ * Preserves original reserved_octets for audit.
+ */
+int ocs_db_invalidate_orphan_reservation(
+        const char *session_id, const char *imsi,
+        int64_t expected_reserved_octets, const char *cleanup_token);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* OCS_DB_H */

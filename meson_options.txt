@@ -1,0 +1,4 @@
+option('lic', type: 'boolean', value: false, description: 'Enable license (lic) support')
+option('fuzzing', type: 'boolean', value: false, description: 'Enable fuzzing tests')
+option('lib_fuzzing_engine', type : 'string', value : '', description : 'Path to the libFuzzer engine library')
+option('package_version', type : 'string', value : '', description : 'Delivery version string (e.g. R50V208p1); empty = nearest git tag')

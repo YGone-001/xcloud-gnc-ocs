@@ -1,0 +1,10 @@
+libinc = include_directories('.')
+
+subdir('core')
+subdir('proto')
+subdir('dbi')
+subdir('crypt')
+subdir('app')
+subdir('metrics')
+subdir('diameter')
+subdir('sbi')

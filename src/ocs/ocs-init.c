@@ -1,0 +1,235 @@
+/*
+ * Copyright (C) 2026 by YGone
+ *
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ */
+
+#include "ocs-context.h"
+#include "ocs-event.h"
+#include "ocs-sm.h"
+#include "ocs-fd-path.h"
+#include "ocs-db.h"
+#include "ocs-init.h"
+
+#include "ogs-dbi.h"
+
+#include "metrics.h"
+#include "metrics/prometheus/json_pager.h"
+#include "ocs-info.h"
+#include "subscriber-info.h"
+#include "balance-info.h"
+#include "session-info.h"
+#include "reservation-info.h"
+#include "usage-info.h"
+#include "event-info.h"
+#include "billing-check.h"
+#include "reconciliation.h"
+#include "reconciliation-scanner.h"
+#include "reconciliation-history.h"
+#include "tariff-info.h"
+#include "tariff-check.h"
+#include "session-lifecycle.h"
+#include "repair-engine.h"
+#include "repair-review.h"
+
+#ifdef ENABLE_LIC
+#include <lic_access/LicenseAccessInterface.h>
+#endif
+
+/* Restore OCS log domain after ogs-metrics.h redefined it */
+#undef OGS_LOG_DOMAIN
+#define OGS_LOG_DOMAIN __ocs_log_domain
+
+/* Timer: update Prometheus gauge metrics from MongoDB every 10 seconds */
+#define METRICS_UPDATE_INTERVAL     ogs_time_from_sec(10)
+static ogs_timer_t *t_metrics_update = NULL;
+
+static void metrics_update_timer_cb(void *data)
+{
+    ocs_metrics_update_gauges_from_db();
+    ogs_timer_start(t_metrics_update, METRICS_UPDATE_INTERVAL);
+}
+
+static ogs_thread_t *thread;
+static void ocs_main(void *data);
+
+static int initialized = 0;
+
+int ocs_initialize(void)
+{
+    int rv;
+
+#define APP_NAME "ocs"
+    rv = ogs_app_parse_local_conf(APP_NAME);
+    if (rv != OGS_OK) return rv;
+
+    ocs_metrics_init();
+
+    ocs_context_init();
+    ocs_event_init();
+
+    rv = ogs_log_config_domain(
+            ogs_app()->logger.domain, ogs_app()->logger.level);
+    if (rv != OGS_OK) return rv;
+
+    rv = ocs_context_parse_config();
+    if (rv != OGS_OK) return rv;
+
+    rv = ogs_metrics_context_parse_config(APP_NAME);
+    if (rv != OGS_OK) return rv;
+
+    if (ogs_app()->db_uri) {
+        rv = ogs_dbi_init(ogs_app()->db_uri);
+        if (rv != OGS_OK) {
+            ogs_error("ogs_dbi_init() failed");
+            return rv;
+        }
+
+        rv = ocs_db_init();
+        if (rv != OGS_OK) {
+            ogs_error("ocs_db_init() failed");
+            return rv;
+        }
+    } else {
+        ogs_warn("No db_uri configured, MongoDB disabled");
+    }
+
+    ogs_metrics_context_open(ogs_metrics_self());
+
+    /* custom endpoint /ocs-info */
+    ogs_metrics_register_custom_ep(ocs_dump_ocs_info, "/ocs-info");
+
+    /* connection-aware endpoints (support ?imsi= query param) */
+    ogs_metrics_register_custom_ep_conn(ocs_dump_subscriber_info, "/subscriber-info");
+    ogs_metrics_register_custom_ep_conn(ocs_dump_balance_info, "/balance-info");
+    ogs_metrics_register_custom_ep_conn(ocs_dump_session_info, "/session-info");
+    ogs_metrics_register_custom_ep_conn(ocs_dump_reservation_info, "/reservation-info");
+    ogs_metrics_register_custom_ep_conn(ocs_dump_usage_info, "/usage-info");
+    ogs_metrics_register_custom_ep_conn(ocs_dump_event_info, "/event-info");
+    ogs_metrics_register_custom_ep_conn(ocs_dump_billing_check, "/billing-check");
+    ogs_metrics_register_custom_ep_conn(ocs_dump_reconciliation, "/reconciliation");
+    ogs_metrics_register_custom_ep_conn(ocs_dump_reconciliation_scan, "/reconciliation/scan");
+    ogs_metrics_register_custom_ep_conn(ocs_dump_reconciliation_anomalies, "/reconciliation/anomalies");
+    ogs_metrics_register_custom_ep_conn(ocs_dump_reconciliation_history, "/reconciliation/history");
+    ogs_metrics_register_custom_ep_conn(ocs_dump_tariff_info, "/tariff-info");
+    ogs_metrics_register_custom_ep_conn(ocs_dump_tariff_check, "/tariff-check");
+    ogs_metrics_register_custom_ep_conn(ocs_dump_repair_review, "/repair-review");
+
+    /* Test-only: concurrent scan overlap test endpoint */
+    ogs_metrics_register_custom_ep_conn(ocs_dump_scan_overlap_test, "/reconciliation/scan-overlap-test");
+
+
+    /* Session lifecycle: init config and register endpoint */
+    ocs_session_lifecycle_init();
+
+    /* Reconciliation scanner: init overlap protection */
+    ocs_recon_scanner_init();
+    ogs_metrics_register_custom_ep_conn(
+            ocs_dump_session_lifecycle_info, "/session-lifecycle-info");
+
+    rv = ocs_fd_init();
+    if (rv != OGS_OK) return rv;
+
+    /* Startup lifecycle scan (dry-run, after DB is ready) */
+    ocs_session_lifecycle_startup_scan();
+
+    /* Record startup time for grace period enforcement */
+    ocs_session_lifecycle_set_startup_time();
+
+    /* Start periodic gauge update timer */
+    t_metrics_update = ogs_timer_add(
+            ogs_app()->timer_mgr, metrics_update_timer_cb, NULL);
+    ogs_timer_start(t_metrics_update, METRICS_UPDATE_INTERVAL);
+
+    thread = ogs_thread_create(ocs_main, NULL);
+    if (!thread) return OGS_ERROR;
+
+    #ifdef ENABLE_LIC
+    if (!ocs_self()->lic_service_ip || !ocs_self()->ne_type ||
+            !ocs_self()->auth_plmn) {
+        ogs_fatal("license config incomplete: "
+                "lic_service_ip/ne_type/auth_plmn are required");
+        return OGS_ERROR;
+    }
+    authorizationDefault(ocs_self()->lic_service_ip, ocs_self()->lic_service_port, "xCloud", "xCloud@123", ocs_self()->ne_type, ocs_self()->auth_plmn, ocs_self()->timeout);
+    #endif
+
+    initialized = 1;
+
+    return OGS_OK;
+}
+
+void ocs_terminate(void)
+{
+    if (!initialized) return;
+
+    /* Stop lifecycle periodic scan timer */
+    ocs_session_lifecycle_final();
+    ocs_recon_scanner_final();
+
+    /* Stop metrics update timer */
+    if (t_metrics_update) {
+        ogs_timer_stop(t_metrics_update);
+        ogs_timer_delete(t_metrics_update);
+        t_metrics_update = NULL;
+    }
+
+    ocs_event_term();
+
+    ogs_thread_destroy(thread);
+
+    ocs_fd_final();
+    ogs_metrics_context_close(ogs_metrics_self());
+    ocs_db_final();
+    ogs_dbi_final();
+    ocs_context_final();
+    ocs_metrics_final();
+    ocs_event_final();
+
+    return;
+}
+
+static void ocs_main(void *data)
+{
+    ogs_fsm_t ocs_sm;
+    int rv;
+
+    ogs_fsm_init(&ocs_sm, ocs_state_initial, ocs_state_final, 0);
+
+    for ( ;; ) {
+        ogs_pollset_poll(ogs_app()->pollset,
+                ogs_timer_mgr_next(ogs_app()->timer_mgr));
+        ogs_timer_mgr_expire(ogs_app()->timer_mgr);
+
+        for ( ;; ) {
+            ocs_event_t *e = NULL;
+            rv = ogs_queue_trypop(ogs_app()->queue, (void**)&e);
+            ogs_assert(rv != OGS_ERROR);
+
+            if (rv == OGS_DONE)
+                goto done;
+
+            if (rv == OGS_RETRY)
+                break;
+
+            ogs_assert(e);
+
+            ogs_fsm_dispatch(&ocs_sm, e);
+            ocs_event_free(e);
+        }
+    }
+done:
+    ogs_fsm_fini(&ocs_sm, 0);
+}

@@ -1,0 +1,38 @@
+#ifndef OGS_SBI_PATH_H
+#define OGS_SBI_PATH_H
+
+#include "nnrf-build.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+int ogs_sbi_server_handler(ogs_sbi_request_t *request, void *data);
+int ogs_sbi_client_handler(
+        int status, ogs_sbi_response_t *response, void *data);
+
+int ogs_sbi_discover_and_send(ogs_sbi_xact_t *xact);
+int ogs_sbi_discover_only(ogs_sbi_xact_t *xact);
+
+bool ogs_sbi_send_request_to_nf_instance(
+        ogs_sbi_nf_instance_t *nf_instance, ogs_sbi_xact_t *xact);
+bool ogs_sbi_send_request_with_sepp_discovery(
+        ogs_sbi_client_t *client, ogs_sbi_xact_t *xact);
+bool ogs_sbi_send_request_to_client(
+        ogs_sbi_client_t *client, ogs_sbi_client_cb_f client_cb,
+        ogs_sbi_request_t *request, void *data);
+bool ogs_sbi_send_request_to_nrf(
+        OpenAPI_service_name_e nrf_service_name,
+        ogs_sbi_discovery_option_t *discovery_option,
+        ogs_sbi_client_cb_f client_cb,
+        ogs_sbi_request_t *request, void *data);
+
+#define ogs_sbi_send_http_status_no_content(__sTREAM) \
+        ogs_sbi_send_response(__sTREAM, OGS_SBI_HTTP_STATUS_NO_CONTENT)
+bool ogs_sbi_send_response(ogs_sbi_stream_t *stream, int status);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* OGS_SBI_PATH_H */

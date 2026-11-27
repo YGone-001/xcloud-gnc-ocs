@@ -1,0 +1,6014 @@
+/*
+ * Copyright (C) 2026 by YGone
+ *
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ */
+
+#include "ogs-dbi.h"
+#include "ocs-context.h"
+#include "ocs-db.h"
+
+static struct {
+    bool initialized;
+    struct {
+        void *session;      /* mongoc_collection_t* for ocs_sessions */
+        void *usage;        /* mongoc_collection_t* for ocs_usage_records */
+        void *subscriber;   /* mongoc_collection_t* for ocs_subscribers */
+        void *balance;      /* mongoc_collection_t* for ocs_balances */
+        void *tariff_plan;  /* mongoc_collection_t* for ocs_tariff_plans */
+        void *reservation;  /* mongoc_collection_t* for ocs_reservations */
+        void *event;        /* mongoc_collection_t* for ocs_events */
+        void *config;       /* mongoc_collection_t* for ocs_config */
+        void *recon_anomaly; /* mongoc_collection_t* for ocs_reconciliation_anomalies */
+    } collection;
+} db_state;
+
+static void get_iso8601(char *buf, size_t len)
+{
+    time_t now;
+    struct tm tm;
+
+    time(&now);
+    gmtime_r(&now, &tm);
+    strftime(buf, len, "%Y-%m-%dT%H:%M:%SZ", &tm);
+}
+
+int ocs_db_init(void)
+{
+    mongoc_client_t *client = NULL;
+
+    if (!ogs_mongoc()->client) {
+        ogs_error("MongoDB client not initialized");
+        return OGS_ERROR;
+    }
+
+    client = (mongoc_client_t *)ogs_mongoc()->client;
+
+    db_state.collection.session =
+        mongoc_client_get_collection(client, ogs_mongoc()->name,
+                "ocs_sessions");
+    if (!db_state.collection.session) {
+        ogs_error("Failed to open ocs_sessions collection");
+        return OGS_ERROR;
+    }
+
+    db_state.collection.usage =
+        mongoc_client_get_collection(client, ogs_mongoc()->name,
+                "ocs_usage_records");
+    if (!db_state.collection.usage) {
+        ogs_error("Failed to open ocs_usage_records collection");
+        return OGS_ERROR;
+    }
+
+    db_state.collection.subscriber =
+        mongoc_client_get_collection(client, ogs_mongoc()->name,
+                "ocs_subscribers");
+    if (!db_state.collection.subscriber) {
+        ogs_error("Failed to open ocs_subscribers collection");
+        return OGS_ERROR;
+    }
+
+    db_state.collection.balance =
+        mongoc_client_get_collection(client, ogs_mongoc()->name,
+                "ocs_balances");
+    if (!db_state.collection.balance) {
+        ogs_error("Failed to open ocs_balances collection");
+        return OGS_ERROR;
+    }
+
+    db_state.collection.tariff_plan =
+        mongoc_client_get_collection(client, ogs_mongoc()->name,
+                "ocs_tariff_plans");
+    if (!db_state.collection.tariff_plan) {
+        ogs_error("Failed to open ocs_tariff_plans collection");
+        return OGS_ERROR;
+    }
+
+    db_state.collection.reservation =
+        mongoc_client_get_collection(client, ogs_mongoc()->name,
+                "ocs_reservations");
+    if (!db_state.collection.reservation) {
+        ogs_error("Failed to open ocs_reservations collection");
+        return OGS_ERROR;
+    }
+
+    db_state.collection.event =
+        mongoc_client_get_collection(client, ogs_mongoc()->name,
+                "ocs_events");
+    if (!db_state.collection.event) {
+        ogs_error("Failed to open ocs_events collection");
+        return OGS_ERROR;
+    }
+
+    db_state.collection.config =
+        mongoc_client_get_collection(client, ogs_mongoc()->name,
+                "ocs_config");
+    if (!db_state.collection.config) {
+        ogs_error("Failed to open ocs_config collection");
+        return OGS_ERROR;
+    }
+
+    db_state.collection.recon_anomaly =
+        mongoc_client_get_collection(client, ogs_mongoc()->name,
+                "ocs_reconciliation_anomalies");
+    if (!db_state.collection.recon_anomaly) {
+        ogs_error("Failed to open ocs_reconciliation_anomalies collection");
+        return OGS_ERROR;
+    }
+
+    db_state.initialized = true;
+
+    ogs_info("[ocs] MongoDB collections initialized: "
+             "ocs_sessions, ocs_usage_records, "
+             "ocs_subscribers, ocs_balances, ocs_tariff_plans, "
+             "ocs_reservations, ocs_events, ocs_config, "
+             "ocs_reconciliation_anomalies");
+
+    return OGS_OK;
+}
+
+void ocs_db_final(void)
+{
+    if (db_state.collection.session)
+        mongoc_collection_destroy(
+                (mongoc_collection_t *)db_state.collection.session);
+    if (db_state.collection.usage)
+        mongoc_collection_destroy(
+                (mongoc_collection_t *)db_state.collection.usage);
+    if (db_state.collection.subscriber)
+        mongoc_collection_destroy(
+                (mongoc_collection_t *)db_state.collection.subscriber);
+    if (db_state.collection.balance)
+        mongoc_collection_destroy(
+                (mongoc_collection_t *)db_state.collection.balance);
+    if (db_state.collection.tariff_plan)
+        mongoc_collection_destroy(
+                (mongoc_collection_t *)db_state.collection.tariff_plan);
+    if (db_state.collection.reservation)
+        mongoc_collection_destroy(
+                (mongoc_collection_t *)db_state.collection.reservation);
+    if (db_state.collection.event)
+        mongoc_collection_destroy(
+                (mongoc_collection_t *)db_state.collection.event);
+    if (db_state.collection.config)
+        mongoc_collection_destroy(
+                (mongoc_collection_t *)db_state.collection.config);
+    if (db_state.collection.recon_anomaly)
+        mongoc_collection_destroy(
+                (mongoc_collection_t *)db_state.collection.recon_anomaly);
+
+    db_state.initialized = false;
+}
+
+int ocs_db_find_subscriber_by_imsi(const char *imsi,
+        ocs_db_subscriber_t *sub)
+{
+    ocs_context_t *ctx = ocs_self();
+    bson_t *query = NULL;
+    bson_t *opts = NULL;
+    mongoc_cursor_t *cursor = NULL;
+    const bson_t *doc = NULL;
+    bson_iter_t iter;
+    int found = 0;
+
+    if (!db_state.initialized) return OGS_ERROR;
+    if (!imsi || !sub) return OGS_ERROR;
+
+    memset(sub, 0, sizeof(ocs_db_subscriber_t));
+
+    query = BCON_NEW("imsi", BCON_UTF8(imsi));
+    opts = BCON_NEW("limit", BCON_INT64(1));
+
+    ogs_thread_mutex_lock(&ctx->db_lock);
+    cursor = mongoc_collection_find_with_opts(
+            (mongoc_collection_t *)db_state.collection.subscriber,
+            query, opts, NULL);
+
+    if (mongoc_cursor_next(cursor, &doc)) {
+        if (bson_iter_init_find(&iter, doc, "imsi") &&
+            BSON_ITER_HOLDS_UTF8(&iter))
+            ogs_cpystrn(sub->imsi, bson_iter_utf8(&iter, NULL),
+                    sizeof(sub->imsi));
+        if (bson_iter_init_find(&iter, doc, "msisdn") &&
+            BSON_ITER_HOLDS_UTF8(&iter))
+            ogs_cpystrn(sub->msisdn, bson_iter_utf8(&iter, NULL),
+                    sizeof(sub->msisdn));
+        if (bson_iter_init_find(&iter, doc, "status") &&
+            BSON_ITER_HOLDS_UTF8(&iter))
+            ogs_cpystrn(sub->status, bson_iter_utf8(&iter, NULL),
+                    sizeof(sub->status));
+        if (bson_iter_init_find(&iter, doc, "plan_id") &&
+            BSON_ITER_HOLDS_UTF8(&iter))
+            ogs_cpystrn(sub->plan_id, bson_iter_utf8(&iter, NULL),
+                    sizeof(sub->plan_id));
+        found = 1;
+    }
+    mongoc_cursor_destroy(cursor);
+    ogs_thread_mutex_unlock(&ctx->db_lock);
+
+    bson_destroy(query);
+    bson_destroy(opts);
+
+    return found ? OGS_OK : OGS_ERROR;
+}
+
+/*
+ * Find subscriber by MSISDN (phone number).
+ * Used by Ro interface where S-CSCF sends SIP URI as Subscription-Id
+ * instead of IMSI. The SIP URI user part is the MSISDN.
+ * Returns OGS_OK if found, OGS_ERROR if not found or on failure.
+ */
+int ocs_db_find_subscriber_by_msisdn(const char *msisdn,
+        ocs_db_subscriber_t *sub)
+{
+    ocs_context_t *ctx = ocs_self();
+    bson_t *query = NULL;
+    bson_t *opts = NULL;
+    mongoc_cursor_t *cursor = NULL;
+    const bson_t *doc = NULL;
+    bson_iter_t iter;
+    int found = 0;
+
+    if (!db_state.initialized) return OGS_ERROR;
+    if (!msisdn || !sub) return OGS_ERROR;
+
+    memset(sub, 0, sizeof(ocs_db_subscriber_t));
+
+    query = BCON_NEW("msisdn", BCON_UTF8(msisdn));
+    opts = BCON_NEW("limit", BCON_INT64(1));
+
+    ogs_thread_mutex_lock(&ctx->db_lock);
+    cursor = mongoc_collection_find_with_opts(
+            (mongoc_collection_t *)db_state.collection.subscriber,
+            query, opts, NULL);
+
+    if (mongoc_cursor_next(cursor, &doc)) {
+        if (bson_iter_init_find(&iter, doc, "imsi") &&
+            BSON_ITER_HOLDS_UTF8(&iter))
+            ogs_cpystrn(sub->imsi, bson_iter_utf8(&iter, NULL),
+                    sizeof(sub->imsi));
+        if (bson_iter_init_find(&iter, doc, "msisdn") &&
+            BSON_ITER_HOLDS_UTF8(&iter))
+            ogs_cpystrn(sub->msisdn, bson_iter_utf8(&iter, NULL),
+                    sizeof(sub->msisdn));
+        if (bson_iter_init_find(&iter, doc, "status") &&
+            BSON_ITER_HOLDS_UTF8(&iter))
+            ogs_cpystrn(sub->status, bson_iter_utf8(&iter, NULL),
+                    sizeof(sub->status));
+        if (bson_iter_init_find(&iter, doc, "plan_id") &&
+            BSON_ITER_HOLDS_UTF8(&iter))
+            ogs_cpystrn(sub->plan_id, bson_iter_utf8(&iter, NULL),
+                    sizeof(sub->plan_id));
+        found = 1;
+    }
+    mongoc_cursor_destroy(cursor);
+    ogs_thread_mutex_unlock(&ctx->db_lock);
+
+    bson_destroy(query);
+    bson_destroy(opts);
+
+    return found ? OGS_OK : OGS_ERROR;
+}
+
+int ocs_db_find_balance_by_imsi(const char *imsi,
+        ocs_db_balance_t *bal)
+{
+    ocs_context_t *ctx = ocs_self();
+    bson_t *query = NULL;
+    bson_t *opts = NULL;
+    mongoc_cursor_t *cursor = NULL;
+    const bson_t *doc = NULL;
+    bson_iter_t iter;
+    int found = 0;
+
+    if (!db_state.initialized) return OGS_ERROR;
+    if (!imsi || !bal) return OGS_ERROR;
+
+    memset(bal, 0, sizeof(ocs_db_balance_t));
+
+    query = BCON_NEW("imsi", BCON_UTF8(imsi));
+    opts = BCON_NEW("limit", BCON_INT64(1));
+
+    ogs_thread_mutex_lock(&ctx->db_lock);
+    cursor = mongoc_collection_find_with_opts(
+            (mongoc_collection_t *)db_state.collection.balance,
+            query, opts, NULL);
+
+    if (mongoc_cursor_next(cursor, &doc)) {
+        if (bson_iter_init_find(&iter, doc, "imsi") &&
+            BSON_ITER_HOLDS_UTF8(&iter))
+            ogs_cpystrn(bal->imsi, bson_iter_utf8(&iter, NULL),
+                    sizeof(bal->imsi));
+        if (bson_iter_init_find(&iter, doc, "data_total") &&
+            BSON_ITER_HOLDS_INT64(&iter))
+            bal->data_total = bson_iter_int64(&iter);
+        if (bson_iter_init_find(&iter, doc, "data_used") &&
+            BSON_ITER_HOLDS_INT64(&iter))
+            bal->data_used = bson_iter_int64(&iter);
+        if (bson_iter_init_find(&iter, doc, "data_reserved") &&
+            BSON_ITER_HOLDS_INT64(&iter))
+            bal->data_reserved = bson_iter_int64(&iter);
+        if (bson_iter_init_find(&iter, doc, "data_available") &&
+            BSON_ITER_HOLDS_INT64(&iter))
+            bal->data_available = bson_iter_int64(&iter);
+        if (bson_iter_init_find(&iter, doc, "voice_total") &&
+            BSON_ITER_HOLDS_INT64(&iter))
+            bal->voice_total = bson_iter_int64(&iter);
+        if (bson_iter_init_find(&iter, doc, "voice_used") &&
+            BSON_ITER_HOLDS_INT64(&iter))
+            bal->voice_used = bson_iter_int64(&iter);
+        if (bson_iter_init_find(&iter, doc, "voice_reserved") &&
+            BSON_ITER_HOLDS_INT64(&iter))
+            bal->voice_reserved = bson_iter_int64(&iter);
+        if (bson_iter_init_find(&iter, doc, "voice_available") &&
+            BSON_ITER_HOLDS_INT64(&iter))
+            bal->voice_available = bson_iter_int64(&iter);
+        if (bson_iter_init_find(&iter, doc, "sms_total")) {
+            if (BSON_ITER_HOLDS_INT64(&iter))
+                bal->sms_total = bson_iter_int64(&iter);
+            else if (BSON_ITER_HOLDS_INT32(&iter))
+                bal->sms_total = bson_iter_int32(&iter);
+        }
+        if (bson_iter_init_find(&iter, doc, "sms_used")) {
+            if (BSON_ITER_HOLDS_INT64(&iter))
+                bal->sms_used = bson_iter_int64(&iter);
+            else if (BSON_ITER_HOLDS_INT32(&iter))
+                bal->sms_used = bson_iter_int32(&iter);
+        }
+        if (bson_iter_init_find(&iter, doc, "sms_available")) {
+            if (BSON_ITER_HOLDS_INT64(&iter))
+                bal->sms_available = bson_iter_int64(&iter);
+            else if (BSON_ITER_HOLDS_INT32(&iter))
+                bal->sms_available = bson_iter_int32(&iter);
+        }
+        found = 1;
+    }
+    mongoc_cursor_destroy(cursor);
+    ogs_thread_mutex_unlock(&ctx->db_lock);
+
+    bson_destroy(query);
+    bson_destroy(opts);
+
+    return found ? OGS_OK : OGS_ERROR;
+}
+
+/* Collection handle accessors for billing-check */
+void *ocs_db_get_session_coll(void) { return db_state.collection.session; }
+void *ocs_db_get_usage_coll(void) { return db_state.collection.usage; }
+void *ocs_db_get_subscriber_coll(void) { return db_state.collection.subscriber; }
+void *ocs_db_get_balance_coll(void) { return db_state.collection.balance; }
+void *ocs_db_get_reservation_coll(void) { return db_state.collection.reservation; }
+void *ocs_db_get_event_coll(void) { return db_state.collection.event; }
+void *ocs_db_get_tariff_plan_coll(void) { return db_state.collection.tariff_plan; }
+void *ocs_db_get_recon_anomaly_coll(void) { return db_state.collection.recon_anomaly; }
+
+int ocs_db_list_subscribers(const char *imsi,
+        ocs_db_subscriber_t *out, size_t max_out, size_t *total_count)
+{
+    ocs_context_t *ctx = ocs_self();
+    bson_t *query = NULL;
+    mongoc_cursor_t *cursor = NULL;
+    const bson_t *doc = NULL;
+    bson_iter_t iter;
+    size_t count = 0;
+
+    if (!db_state.initialized) return OGS_ERROR;
+    if (!out || !total_count) return OGS_ERROR;
+
+    *total_count = 0;
+
+    if (imsi && *imsi)
+        query = BCON_NEW("imsi", BCON_UTF8(imsi));
+    else
+        query = bson_new();
+
+    ogs_thread_mutex_lock(&ctx->db_lock);
+
+    cursor = mongoc_collection_find_with_opts(
+            (mongoc_collection_t *)db_state.collection.subscriber,
+            query, NULL, NULL);
+
+    while (mongoc_cursor_next(cursor, &doc)) {
+        (*total_count)++;
+        if (count >= max_out) continue; /* keep counting for total */
+
+        ocs_db_subscriber_t *s = &out[count];
+        memset(s, 0, sizeof(*s));
+
+        if (bson_iter_init_find(&iter, doc, "imsi") &&
+            BSON_ITER_HOLDS_UTF8(&iter))
+            ogs_cpystrn(s->imsi, bson_iter_utf8(&iter, NULL), sizeof(s->imsi));
+        if (bson_iter_init_find(&iter, doc, "msisdn") &&
+            BSON_ITER_HOLDS_UTF8(&iter))
+            ogs_cpystrn(s->msisdn, bson_iter_utf8(&iter, NULL), sizeof(s->msisdn));
+        if (bson_iter_init_find(&iter, doc, "status") &&
+            BSON_ITER_HOLDS_UTF8(&iter))
+            ogs_cpystrn(s->status, bson_iter_utf8(&iter, NULL), sizeof(s->status));
+        if (bson_iter_init_find(&iter, doc, "plan_id") &&
+            BSON_ITER_HOLDS_UTF8(&iter))
+            ogs_cpystrn(s->plan_id, bson_iter_utf8(&iter, NULL), sizeof(s->plan_id));
+        count++;
+    }
+
+    mongoc_cursor_destroy(cursor);
+    ogs_thread_mutex_unlock(&ctx->db_lock);
+
+    bson_destroy(query);
+
+    return OGS_OK;
+}
+
+int ocs_db_list_balances(const char *imsi,
+        ocs_db_balance_t *out, size_t max_out, size_t *total_count)
+{
+    ocs_context_t *ctx = ocs_self();
+    bson_t *query = NULL;
+    mongoc_cursor_t *cursor = NULL;
+    const bson_t *doc = NULL;
+    bson_iter_t iter;
+    size_t count = 0;
+
+    if (!db_state.initialized) return OGS_ERROR;
+    if (!out || !total_count) return OGS_ERROR;
+
+    *total_count = 0;
+
+    if (imsi && *imsi)
+        query = BCON_NEW("imsi", BCON_UTF8(imsi));
+    else
+        query = bson_new();
+
+    ogs_thread_mutex_lock(&ctx->db_lock);
+
+    cursor = mongoc_collection_find_with_opts(
+            (mongoc_collection_t *)db_state.collection.balance,
+            query, NULL, NULL);
+
+    while (mongoc_cursor_next(cursor, &doc)) {
+        (*total_count)++;
+        if (count >= max_out) continue;
+
+        ocs_db_balance_t *b = &out[count];
+        memset(b, 0, sizeof(*b));
+
+        if (bson_iter_init_find(&iter, doc, "imsi") &&
+            BSON_ITER_HOLDS_UTF8(&iter))
+            ogs_cpystrn(b->imsi, bson_iter_utf8(&iter, NULL), sizeof(b->imsi));
+        if (bson_iter_init_find(&iter, doc, "data_total") &&
+            BSON_ITER_HOLDS_INT64(&iter))
+            b->data_total = bson_iter_int64(&iter);
+        if (bson_iter_init_find(&iter, doc, "data_used") &&
+            BSON_ITER_HOLDS_INT64(&iter))
+            b->data_used = bson_iter_int64(&iter);
+        if (bson_iter_init_find(&iter, doc, "data_reserved") &&
+            BSON_ITER_HOLDS_INT64(&iter))
+            b->data_reserved = bson_iter_int64(&iter);
+        if (bson_iter_init_find(&iter, doc, "data_available") &&
+            BSON_ITER_HOLDS_INT64(&iter))
+            b->data_available = bson_iter_int64(&iter);
+        if (bson_iter_init_find(&iter, doc, "voice_total") &&
+            BSON_ITER_HOLDS_INT64(&iter))
+            b->voice_total = bson_iter_int64(&iter);
+        if (bson_iter_init_find(&iter, doc, "voice_used") &&
+            BSON_ITER_HOLDS_INT64(&iter))
+            b->voice_used = bson_iter_int64(&iter);
+        if (bson_iter_init_find(&iter, doc, "voice_reserved") &&
+            BSON_ITER_HOLDS_INT64(&iter))
+            b->voice_reserved = bson_iter_int64(&iter);
+        if (bson_iter_init_find(&iter, doc, "voice_available") &&
+            BSON_ITER_HOLDS_INT64(&iter))
+            b->voice_available = bson_iter_int64(&iter);
+        if (bson_iter_init_find(&iter, doc, "sms_total")) {
+            if (BSON_ITER_HOLDS_INT64(&iter))
+                b->sms_total = bson_iter_int64(&iter);
+            else if (BSON_ITER_HOLDS_INT32(&iter))
+                b->sms_total = bson_iter_int32(&iter);
+        }
+        if (bson_iter_init_find(&iter, doc, "sms_used")) {
+            if (BSON_ITER_HOLDS_INT64(&iter))
+                b->sms_used = bson_iter_int64(&iter);
+            else if (BSON_ITER_HOLDS_INT32(&iter))
+                b->sms_used = bson_iter_int32(&iter);
+        }
+        if (bson_iter_init_find(&iter, doc, "sms_available")) {
+            if (BSON_ITER_HOLDS_INT64(&iter))
+                b->sms_available = bson_iter_int64(&iter);
+            else if (BSON_ITER_HOLDS_INT32(&iter))
+                b->sms_available = bson_iter_int32(&iter);
+        }
+        count++;
+    }
+
+    mongoc_cursor_destroy(cursor);
+    ogs_thread_mutex_unlock(&ctx->db_lock);
+
+    bson_destroy(query);
+
+    return OGS_OK;
+}
+
+int ocs_db_find_tariff_plan(const char *plan_id,
+        ocs_db_tariff_plan_t *plan)
+{
+    ocs_context_t *ctx = ocs_self();
+    bson_t *query = NULL;
+    bson_t *opts = NULL;
+    mongoc_cursor_t *cursor = NULL;
+    const bson_t *doc = NULL;
+    bson_iter_t iter;
+    int found = 0;
+
+    if (!db_state.initialized) return OGS_ERROR;
+    if (!plan_id || !plan) return OGS_ERROR;
+
+    memset(plan, 0, sizeof(ocs_db_tariff_plan_t));
+
+    query = BCON_NEW("plan_id", BCON_UTF8(plan_id));
+    opts = BCON_NEW("limit", BCON_INT64(1));
+
+    ogs_thread_mutex_lock(&ctx->db_lock);
+    cursor = mongoc_collection_find_with_opts(
+            (mongoc_collection_t *)db_state.collection.tariff_plan,
+            query, opts, NULL);
+
+    if (mongoc_cursor_next(cursor, &doc)) {
+        if (bson_iter_init_find(&iter, doc, "plan_id") &&
+            BSON_ITER_HOLDS_UTF8(&iter))
+            ogs_cpystrn(plan->plan_id, bson_iter_utf8(&iter, NULL),
+                    sizeof(plan->plan_id));
+        if (bson_iter_init_find(&iter, doc, "quota_per_grant")) {
+            if (BSON_ITER_HOLDS_INT64(&iter))
+                plan->quota_per_grant = bson_iter_int64(&iter);
+            else if (BSON_ITER_HOLDS_INT32(&iter))
+                plan->quota_per_grant = bson_iter_int32(&iter);
+        }
+        if (bson_iter_init_find(&iter, doc, "validity_time") &&
+            BSON_ITER_HOLDS_INT32(&iter))
+            plan->validity_time = bson_iter_int32(&iter);
+        if (bson_iter_init_find(&iter, doc, "volume_threshold")) {
+            if (BSON_ITER_HOLDS_INT64(&iter))
+                plan->volume_threshold = bson_iter_int64(&iter);
+            else if (BSON_ITER_HOLDS_INT32(&iter))
+                plan->volume_threshold = bson_iter_int32(&iter);
+        }
+        found = 1;
+    }
+    mongoc_cursor_destroy(cursor);
+    ogs_thread_mutex_unlock(&ctx->db_lock);
+
+    bson_destroy(query);
+    bson_destroy(opts);
+
+    return found ? OGS_OK : OGS_ERROR;
+}
+
+int ocs_db_find_tariff_rule_by_apn(const char *plan_id, const char *apn,
+        ocs_db_tariff_rule_t *rule)
+{
+    ocs_context_t *ctx = ocs_self();
+    bson_t *query = NULL;
+    bson_t *opts = NULL;
+    mongoc_cursor_t *cursor = NULL;
+    const bson_t *doc = NULL;
+    bson_iter_t iter, rules_iter, child_iter;
+    int found = 0;
+
+    if (!db_state.initialized) return OGS_ERROR;
+    if (!plan_id || !apn || !rule) return OGS_ERROR;
+
+    memset(rule, 0, sizeof(ocs_db_tariff_rule_t));
+
+    query = BCON_NEW("plan_id", BCON_UTF8(plan_id));
+    opts = BCON_NEW("limit", BCON_INT64(1));
+
+    ogs_thread_mutex_lock(&ctx->db_lock);
+    cursor = mongoc_collection_find_with_opts(
+            (mongoc_collection_t *)db_state.collection.tariff_plan,
+            query, opts, NULL);
+
+    if (mongoc_cursor_next(cursor, &doc)) {
+        if (bson_iter_init_find(&iter, doc, "rules") &&
+            BSON_ITER_HOLDS_ARRAY(&iter) &&
+            bson_iter_recurse(&iter, &rules_iter)) {
+            while (bson_iter_next(&rules_iter)) {
+                if (BSON_ITER_HOLDS_DOCUMENT(&rules_iter) &&
+                    bson_iter_recurse(&rules_iter, &child_iter)) {
+                    const char *rule_apn = NULL;
+                    while (bson_iter_next(&child_iter)) {
+                        const char *key = bson_iter_key(&child_iter);
+                        if (!strcmp(key, "apn") &&
+                            BSON_ITER_HOLDS_UTF8(&child_iter)) {
+                            rule_apn = bson_iter_utf8(&child_iter, NULL);
+                        }
+                    }
+                    if (rule_apn && !strcmp(rule_apn, apn)) {
+                        /* Found matching rule, parse all fields */
+                        bson_iter_recurse(&rules_iter, &child_iter);
+                        while (bson_iter_next(&child_iter)) {
+                            const char *key = bson_iter_key(&child_iter);
+                            if (!strcmp(key, "apn") &&
+                                BSON_ITER_HOLDS_UTF8(&child_iter))
+                                ogs_cpystrn(rule->apn,
+                                        bson_iter_utf8(&child_iter, NULL),
+                                        sizeof(rule->apn));
+                            else if (!strcmp(key, "rating_group")) {
+                                if (BSON_ITER_HOLDS_INT64(&child_iter))
+                                    rule->rating_group =
+                                            bson_iter_int64(&child_iter);
+                                else if (BSON_ITER_HOLDS_INT32(&child_iter))
+                                    rule->rating_group =
+                                            bson_iter_int32(&child_iter);
+                            } else if (!strcmp(key, "service_identifier")) {
+                                if (BSON_ITER_HOLDS_INT64(&child_iter))
+                                    rule->service_identifier =
+                                            bson_iter_int64(&child_iter);
+                                else if (BSON_ITER_HOLDS_INT32(&child_iter))
+                                    rule->service_identifier =
+                                            bson_iter_int32(&child_iter);
+                            }
+                            else if (!strcmp(key, "unit") &&
+                                BSON_ITER_HOLDS_UTF8(&child_iter))
+                                ogs_cpystrn(rule->unit,
+                                        bson_iter_utf8(&child_iter, NULL),
+                                        sizeof(rule->unit));
+                            else if (!strcmp(key, "quota_per_grant")) {
+                                if (BSON_ITER_HOLDS_INT64(&child_iter))
+                                    rule->quota_per_grant =
+                                            bson_iter_int64(&child_iter);
+                                else if (BSON_ITER_HOLDS_INT32(&child_iter))
+                                    rule->quota_per_grant =
+                                            bson_iter_int32(&child_iter);
+                            }
+                            else if (!strcmp(key, "validity_time") &&
+                                BSON_ITER_HOLDS_INT32(&child_iter))
+                                rule->validity_time =
+                                        bson_iter_int32(&child_iter);
+                            else if (!strcmp(key, "validity_time") &&
+                                BSON_ITER_HOLDS_INT64(&child_iter))
+                                rule->validity_time =
+                                        bson_iter_int64(&child_iter);
+                            else if (!strcmp(key, "volume_threshold")) {
+                                if (BSON_ITER_HOLDS_INT64(&child_iter))
+                                    rule->volume_threshold =
+                                            bson_iter_int64(&child_iter);
+                                else if (BSON_ITER_HOLDS_INT32(&child_iter))
+                                    rule->volume_threshold =
+                                            bson_iter_int32(&child_iter);
+                            }
+                            else if (!strcmp(key, "charging_type") &&
+                                BSON_ITER_HOLDS_UTF8(&child_iter))
+                                ogs_cpystrn(rule->charging_type,
+                                        bson_iter_utf8(&child_iter, NULL),
+                                        sizeof(rule->charging_type));
+                            else if (!strcmp(key, "rule_id") &&
+                                BSON_ITER_HOLDS_UTF8(&child_iter))
+                                ogs_cpystrn(rule->rule_id,
+                                        bson_iter_utf8(&child_iter, NULL),
+                                        sizeof(rule->rule_id));
+                            else if (!strcmp(key, "priority") &&
+                                BSON_ITER_HOLDS_INT32(&child_iter))
+                                rule->priority =
+                                        bson_iter_int32(&child_iter);
+                            else if (!strcmp(key, "priority") &&
+                                BSON_ITER_HOLDS_INT64(&child_iter))
+                                rule->priority =
+                                        (int)bson_iter_int64(&child_iter);
+                        }
+                        found = 1;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    mongoc_cursor_destroy(cursor);
+    ogs_thread_mutex_unlock(&ctx->db_lock);
+
+    bson_destroy(query);
+    bson_destroy(opts);
+
+    return found ? OGS_OK : OGS_ERROR;
+}
+
+/*
+ * Find tariff rule with APN + Rating-Group + Service-Identifier matching.
+ * Priority:
+ *   1. apn + rating_group + service_identifier exact match
+ *   2. apn + rating_group match (service_identifier=0 or wildcard)
+ *   3. apn only match (rating_group=0, service_identifier=0)
+ *   4. No match: returns OGS_ERROR
+ */
+int ocs_db_find_tariff_rule(const char *plan_id, const char *apn,
+        int rating_group, int service_identifier,
+        ocs_db_tariff_rule_t *rule)
+{
+    ocs_context_t *ctx = ocs_self();
+    bson_t *query = NULL;
+    bson_t *opts = NULL;
+    mongoc_cursor_t *cursor = NULL;
+    const bson_t *doc = NULL;
+    bson_iter_t iter, rules_iter, child_iter;
+
+    /* Best match tracking: 0=none, 3=apn only, 2=apn+rg, 1=apn+rg+si */
+    int best_match_level = 0;
+    ocs_db_tariff_rule_t best_rule;
+
+    if (!db_state.initialized) return OGS_ERROR;
+    if (!plan_id || !apn || !rule) return OGS_ERROR;
+
+    memset(rule, 0, sizeof(ocs_db_tariff_rule_t));
+    memset(&best_rule, 0, sizeof(best_rule));
+
+    query = BCON_NEW("plan_id", BCON_UTF8(plan_id));
+    opts = BCON_NEW("limit", BCON_INT64(1));
+
+    ogs_thread_mutex_lock(&ctx->db_lock);
+    cursor = mongoc_collection_find_with_opts(
+            (mongoc_collection_t *)db_state.collection.tariff_plan,
+            query, opts, NULL);
+
+    if (mongoc_cursor_next(cursor, &doc)) {
+        if (bson_iter_init_find(&iter, doc, "rules") &&
+            BSON_ITER_HOLDS_ARRAY(&iter) &&
+            bson_iter_recurse(&iter, &rules_iter)) {
+            while (bson_iter_next(&rules_iter)) {
+                if (!BSON_ITER_HOLDS_DOCUMENT(&rules_iter) ||
+                    !bson_iter_recurse(&rules_iter, &child_iter))
+                    continue;
+
+                /* First pass: extract matching fields */
+                const char *rule_apn = NULL;
+                int64_t rule_rg = 0;
+                int64_t rule_si = 0;
+
+                while (bson_iter_next(&child_iter)) {
+                    const char *key = bson_iter_key(&child_iter);
+                    if (!strcmp(key, "apn") &&
+                        BSON_ITER_HOLDS_UTF8(&child_iter))
+                        rule_apn = bson_iter_utf8(&child_iter, NULL);
+                    else if (!strcmp(key, "rating_group")) {
+                        if (BSON_ITER_HOLDS_INT64(&child_iter))
+                            rule_rg = bson_iter_int64(&child_iter);
+                        else if (BSON_ITER_HOLDS_INT32(&child_iter))
+                            rule_rg = bson_iter_int32(&child_iter);
+                    } else if (!strcmp(key, "service_identifier")) {
+                        if (BSON_ITER_HOLDS_INT64(&child_iter))
+                            rule_si = bson_iter_int64(&child_iter);
+                        else if (BSON_ITER_HOLDS_INT32(&child_iter))
+                            rule_si = bson_iter_int32(&child_iter);
+                    }
+                }
+
+                if (!rule_apn || strcmp(rule_apn, apn) != 0)
+                    continue;
+
+                /* Determine match level */
+                int match_level = 0;
+                if (rating_group > 0) {
+                    /* CCR has explicit Rating-Group: require exact match */
+                    if (rule_rg == rating_group) {
+                        if (service_identifier > 0 &&
+                            rule_si == service_identifier)
+                            match_level = 1;  /* apn + rg + si exact */
+                        else
+                            match_level = 2;  /* apn + rg */
+                    } else {
+                        continue;
+                    }
+                } else {
+                    /* CCR has no Rating-Group (0): match APN only */
+                    match_level = 3;  /* apn only */
+                }
+
+                /* Is this better than current best? (lower = better) */
+                if (best_match_level == 0 ||
+                    match_level < best_match_level) {
+                    ocs_db_tariff_rule_t candidate;
+                    memset(&candidate, 0, sizeof(candidate));
+                    candidate.rating_group = rule_rg;
+                    candidate.service_identifier = rule_si;
+
+                    bson_iter_recurse(&rules_iter, &child_iter);
+                    while (bson_iter_next(&child_iter)) {
+                        const char *key = bson_iter_key(&child_iter);
+                        if (!strcmp(key, "apn") &&
+                            BSON_ITER_HOLDS_UTF8(&child_iter))
+                            ogs_cpystrn(candidate.apn,
+                                bson_iter_utf8(&child_iter, NULL),
+                                sizeof(candidate.apn));
+                        else if (!strcmp(key, "unit") &&
+                            BSON_ITER_HOLDS_UTF8(&child_iter))
+                            ogs_cpystrn(candidate.unit,
+                                bson_iter_utf8(&child_iter, NULL),
+                                sizeof(candidate.unit));
+                        else if (!strcmp(key, "charging_type") &&
+                            BSON_ITER_HOLDS_UTF8(&child_iter))
+                            ogs_cpystrn(candidate.charging_type,
+                                bson_iter_utf8(&child_iter, NULL),
+                                sizeof(candidate.charging_type));
+                        else if (!strcmp(key, "rule_id") &&
+                            BSON_ITER_HOLDS_UTF8(&child_iter))
+                            ogs_cpystrn(candidate.rule_id,
+                                bson_iter_utf8(&child_iter, NULL),
+                                sizeof(candidate.rule_id));
+                        else if (!strcmp(key, "quota_per_grant")) {
+                            if (BSON_ITER_HOLDS_INT64(&child_iter))
+                                candidate.quota_per_grant =
+                                    bson_iter_int64(&child_iter);
+                            else if (BSON_ITER_HOLDS_INT32(&child_iter))
+                                candidate.quota_per_grant =
+                                    bson_iter_int32(&child_iter);
+                        } else if (!strcmp(key, "validity_time") &&
+                            BSON_ITER_HOLDS_INT32(&child_iter))
+                            candidate.validity_time =
+                                bson_iter_int32(&child_iter);
+                        else if (!strcmp(key, "validity_time") &&
+                            BSON_ITER_HOLDS_INT64(&child_iter))
+                            candidate.validity_time =
+                                bson_iter_int64(&child_iter);
+                        else if (!strcmp(key, "volume_threshold")) {
+                            if (BSON_ITER_HOLDS_INT64(&child_iter))
+                                candidate.volume_threshold =
+                                    bson_iter_int64(&child_iter);
+                            else if (BSON_ITER_HOLDS_INT32(&child_iter))
+                                candidate.volume_threshold =
+                                    bson_iter_int32(&child_iter);
+                        }
+                        else if (!strcmp(key, "priority") &&
+                            BSON_ITER_HOLDS_INT32(&child_iter))
+                            candidate.priority =
+                                bson_iter_int32(&child_iter);
+                        else if (!strcmp(key, "priority") &&
+                            BSON_ITER_HOLDS_INT64(&child_iter))
+                            candidate.priority =
+                                (int)bson_iter_int64(&child_iter);
+                    }
+
+                    best_rule = candidate;
+                    best_match_level = match_level;
+
+                    if (match_level == 1) break;
+                }
+            }
+        }
+    }
+    mongoc_cursor_destroy(cursor);
+    ogs_thread_mutex_unlock(&ctx->db_lock);
+
+    bson_destroy(query);
+    bson_destroy(opts);
+
+    if (best_match_level > 0) {
+        *rule = best_rule;
+        return OGS_OK;
+    }
+    return OGS_ERROR;
+}
+
+/*
+ * List flattened tariff rules (plan + rule fields) with optional filters.
+ * Iterates all matching plans and their embedded rules[] array.
+ */
+int ocs_db_list_tariff_rules(const char *plan_id, const char *rule_id,
+        const char *apn, const char *charging_type,
+        const int64_t *rating_group, const int64_t *service_identifier,
+        ocs_db_tariff_rule_full_t *out, size_t max_out, size_t *total_count)
+{
+    ocs_context_t *ctx = ocs_self();
+    bson_t *query = NULL;
+    mongoc_cursor_t *cursor = NULL;
+    const bson_t *doc = NULL;
+    bson_iter_t iter, rules_iter, child_iter;
+    size_t count = 0;
+
+    if (!db_state.initialized) return OGS_ERROR;
+    if (!out || !total_count) return OGS_ERROR;
+
+    *total_count = 0;
+
+    query = bson_new();
+
+    if (plan_id && *plan_id)
+        BSON_APPEND_UTF8(query, "plan_id", plan_id);
+
+    ogs_thread_mutex_lock(&ctx->db_lock);
+
+    cursor = mongoc_collection_find_with_opts(
+            (mongoc_collection_t *)db_state.collection.tariff_plan,
+            query, NULL, NULL);
+
+    while (mongoc_cursor_next(cursor, &doc)) {
+        /* Extract plan-level fields */
+        char p_plan_id[64] = {0};
+        char p_status[32] = {0};
+        char p_created_at[64] = {0};
+        char p_updated_at[64] = {0};
+
+        if (bson_iter_init_find(&iter, doc, "plan_id") &&
+            BSON_ITER_HOLDS_UTF8(&iter))
+            ogs_cpystrn(p_plan_id, bson_iter_utf8(&iter, NULL),
+                    sizeof(p_plan_id));
+
+        if (bson_iter_init_find(&iter, doc, "status") &&
+            BSON_ITER_HOLDS_UTF8(&iter))
+            ogs_cpystrn(p_status, bson_iter_utf8(&iter, NULL),
+                    sizeof(p_status));
+        else
+            ogs_cpystrn(p_status, "active", sizeof(p_status));
+
+        /* created_at: could be ISODate or string */
+        if (bson_iter_init_find(&iter, doc, "created_at")) {
+            if (BSON_ITER_HOLDS_UTF8(&iter))
+                ogs_cpystrn(p_created_at, bson_iter_utf8(&iter, NULL),
+                        sizeof(p_created_at));
+            else if (BSON_ITER_HOLDS_DATE_TIME(&iter)) {
+                int64_t ms = bson_iter_date_time(&iter);
+                time_t secs = (time_t)(ms / 1000);
+                struct tm tm_val;
+                gmtime_r(&secs, &tm_val);
+                snprintf(p_created_at, sizeof(p_created_at),
+                        "%04d-%02d-%02dT%02d:%02d:%02dZ",
+                        (int)(tm_val.tm_year + 1900),
+                        (int)(tm_val.tm_mon + 1),
+                        (int)tm_val.tm_mday, (int)tm_val.tm_hour,
+                        (int)tm_val.tm_min, (int)tm_val.tm_sec);
+            }
+        }
+
+        if (bson_iter_init_find(&iter, doc, "updated_at")) {
+            if (BSON_ITER_HOLDS_UTF8(&iter))
+                ogs_cpystrn(p_updated_at, bson_iter_utf8(&iter, NULL),
+                        sizeof(p_updated_at));
+            else if (BSON_ITER_HOLDS_DATE_TIME(&iter)) {
+                int64_t ms = bson_iter_date_time(&iter);
+                time_t secs = (time_t)(ms / 1000);
+                struct tm tm_val;
+                gmtime_r(&secs, &tm_val);
+                snprintf(p_updated_at, sizeof(p_updated_at),
+                        "%04d-%02d-%02dT%02d:%02d:%02dZ",
+                        (int)(tm_val.tm_year + 1900),
+                        (int)(tm_val.tm_mon + 1),
+                        (int)tm_val.tm_mday, (int)tm_val.tm_hour,
+                        (int)tm_val.tm_min, (int)tm_val.tm_sec);
+            }
+        }
+
+        /* Iterate embedded rules[] array */
+        if (!bson_iter_init_find(&iter, doc, "rules") ||
+            !BSON_ITER_HOLDS_ARRAY(&iter) ||
+            !bson_iter_recurse(&iter, &rules_iter))
+            continue;
+
+        while (bson_iter_next(&rules_iter)) {
+            if (!BSON_ITER_HOLDS_DOCUMENT(&rules_iter) ||
+                !bson_iter_recurse(&rules_iter, &child_iter))
+                continue;
+
+            /* First pass: extract filter-relevant fields */
+            const char *r_rule_id = NULL;
+            const char *r_apn = NULL;
+            const char *r_charging_type = NULL;
+            int64_t r_rg = 0;
+            int64_t r_si = 0;
+
+            while (bson_iter_next(&child_iter)) {
+                const char *key = bson_iter_key(&child_iter);
+                if (!strcmp(key, "rule_id") &&
+                    BSON_ITER_HOLDS_UTF8(&child_iter))
+                    r_rule_id = bson_iter_utf8(&child_iter, NULL);
+                else if (!strcmp(key, "apn") &&
+                    BSON_ITER_HOLDS_UTF8(&child_iter))
+                    r_apn = bson_iter_utf8(&child_iter, NULL);
+                else if (!strcmp(key, "charging_type") &&
+                    BSON_ITER_HOLDS_UTF8(&child_iter))
+                    r_charging_type = bson_iter_utf8(&child_iter, NULL);
+                else if (!strcmp(key, "rating_group") &&
+                    BSON_ITER_HOLDS_INT64(&child_iter))
+                    r_rg = bson_iter_int64(&child_iter);
+                else if (!strcmp(key, "rating_group") &&
+                    BSON_ITER_HOLDS_INT32(&child_iter))
+                    r_rg = bson_iter_int32(&child_iter);
+                else if (!strcmp(key, "service_identifier") &&
+                    BSON_ITER_HOLDS_INT64(&child_iter))
+                    r_si = bson_iter_int64(&child_iter);
+                else if (!strcmp(key, "service_identifier") &&
+                    BSON_ITER_HOLDS_INT32(&child_iter))
+                    r_si = bson_iter_int32(&child_iter);
+            }
+
+            /* Apply rule-level filters */
+            if (rule_id && *rule_id &&
+                (!r_rule_id || strcmp(r_rule_id, rule_id) != 0))
+                continue;
+            if (apn && *apn &&
+                (!r_apn || strcmp(r_apn, apn) != 0))
+                continue;
+            if (charging_type && *charging_type &&
+                (!r_charging_type || strcmp(r_charging_type, charging_type) != 0))
+                continue;
+            if (rating_group && r_rg != *rating_group)
+                continue;
+            if (service_identifier && r_si != *service_identifier)
+                continue;
+
+            /* Matched — count it */
+            (*total_count)++;
+            if (count >= max_out) continue;
+
+            /* Second pass: extract all fields into output struct */
+            ocs_db_tariff_rule_full_t *r = &out[count];
+            memset(r, 0, sizeof(*r));
+
+            ogs_cpystrn(r->plan_id, p_plan_id, sizeof(r->plan_id));
+            ogs_cpystrn(r->plan_status, p_status, sizeof(r->plan_status));
+            ogs_cpystrn(r->created_at, p_created_at, sizeof(r->created_at));
+            ogs_cpystrn(r->updated_at, p_updated_at, sizeof(r->updated_at));
+            ogs_cpystrn(r->unit, "octets", sizeof(r->unit));
+
+            r->rating_group = r_rg;
+            r->service_identifier = r_si;
+            if (r_apn)
+                ogs_cpystrn(r->apn, r_apn, sizeof(r->apn));
+            if (r_charging_type)
+                ogs_cpystrn(r->charging_type, r_charging_type,
+                        sizeof(r->charging_type));
+            if (r_rule_id)
+                ogs_cpystrn(r->rule_id, r_rule_id, sizeof(r->rule_id));
+
+            /* Parse remaining fields from the rule document */
+            bson_iter_recurse(&rules_iter, &child_iter);
+            while (bson_iter_next(&child_iter)) {
+                const char *key = bson_iter_key(&child_iter);
+                if (!strcmp(key, "quota_per_grant") &&
+                    BSON_ITER_HOLDS_INT64(&child_iter))
+                    r->quota_per_grant = bson_iter_int64(&child_iter);
+                else if (!strcmp(key, "quota_per_grant") &&
+                    BSON_ITER_HOLDS_INT32(&child_iter))
+                    r->quota_per_grant = bson_iter_int32(&child_iter);
+                else if (!strcmp(key, "validity_time") &&
+                    BSON_ITER_HOLDS_INT32(&child_iter))
+                    r->validity_time = bson_iter_int32(&child_iter);
+                else if (!strcmp(key, "validity_time") &&
+                    BSON_ITER_HOLDS_INT64(&child_iter))
+                    r->validity_time = bson_iter_int64(&child_iter);
+                else if (!strcmp(key, "volume_threshold") &&
+                    BSON_ITER_HOLDS_INT64(&child_iter))
+                    r->volume_threshold = bson_iter_int64(&child_iter);
+                else if (!strcmp(key, "volume_threshold") &&
+                    BSON_ITER_HOLDS_INT32(&child_iter))
+                    r->volume_threshold = bson_iter_int32(&child_iter);
+                else if (!strcmp(key, "priority") &&
+                    BSON_ITER_HOLDS_INT32(&child_iter))
+                    r->priority = bson_iter_int32(&child_iter);
+                else if (!strcmp(key, "priority") &&
+                    BSON_ITER_HOLDS_INT64(&child_iter))
+                    r->priority = (int)bson_iter_int64(&child_iter);
+                else if (!strcmp(key, "unit") &&
+                    BSON_ITER_HOLDS_UTF8(&child_iter)) {
+                    ogs_cpystrn(r->unit,
+                            bson_iter_utf8(&child_iter, NULL),
+                            sizeof(r->unit));
+                }
+            }
+
+            /* rule_status: check if rule has explicit status field */
+            bson_iter_recurse(&rules_iter, &child_iter);
+            while (bson_iter_next(&child_iter)) {
+                if (!strcmp(bson_iter_key(&child_iter), "status") &&
+                    BSON_ITER_HOLDS_UTF8(&child_iter)) {
+                    ogs_cpystrn(r->rule_status,
+                            bson_iter_utf8(&child_iter, NULL),
+                            sizeof(r->rule_status));
+                    break;
+                }
+            }
+            if (!r->rule_status[0])
+                ogs_cpystrn(r->rule_status, "active",
+                        sizeof(r->rule_status));
+
+            count++;
+        }
+    }
+
+    mongoc_cursor_destroy(cursor);
+    ogs_thread_mutex_unlock(&ctx->db_lock);
+
+    bson_destroy(query);
+
+    return OGS_OK;
+}
+
+int ocs_db_insert_session(const char *session_id, const char *imsi,
+        const char *apn, int cc_request_number, uint64_t granted_octets,
+        int rating_group, int service_identifier, const char *tariff_rule_id)
+{
+    ocs_context_t *ctx = ocs_self();
+    bson_t *doc = NULL;
+    bson_error_t error;
+    char timestamp[32];
+
+    if (!db_state.initialized) return OGS_OK;
+
+    get_iso8601(timestamp, sizeof(timestamp));
+
+    doc = BCON_NEW(
+            "session_id", BCON_UTF8(session_id ? session_id : ""),
+            "imsi", BCON_UTF8(imsi ? imsi : ""),
+            "apn", BCON_UTF8(apn ? apn : ""),
+            "state", BCON_UTF8("active"),
+            "cc_request_number", BCON_INT32(cc_request_number),
+            "granted_total", BCON_INT64((int64_t)granted_octets),
+            "used_total", BCON_INT64(0),
+            "rating_group", BCON_INT64(rating_group),
+            "service_identifier", BCON_INT64(service_identifier),
+            "tariff_rule_id", BCON_UTF8(tariff_rule_id ? tariff_rule_id : ""),
+            "started_at", BCON_UTF8(timestamp),
+            "last_update_at", BCON_UTF8(timestamp));
+
+    ogs_thread_mutex_lock(&ctx->db_lock);
+    if (!mongoc_collection_insert(
+            (mongoc_collection_t *)db_state.collection.session,
+            MONGOC_INSERT_NONE, doc, NULL, &error)) {
+        ogs_error("[ocs] MongoDB insert session failed: %s", error.message);
+    }
+    ogs_thread_mutex_unlock(&ctx->db_lock);
+
+    bson_destroy(doc);
+    return OGS_OK;
+}
+
+int ocs_db_update_session(const char *session_id, int cc_request_number,
+        uint64_t used_octets)
+{
+    ocs_context_t *ctx = ocs_self();
+    bson_t *query = NULL;
+    bson_t *update = NULL;
+    bson_error_t error;
+    char timestamp[32];
+
+    if (!db_state.initialized) return OGS_OK;
+
+    get_iso8601(timestamp, sizeof(timestamp));
+
+    query = BCON_NEW("session_id", BCON_UTF8(session_id ? session_id : ""));
+    update = BCON_NEW(
+            "$set",
+            "{",
+                "cc_request_number", BCON_INT32(cc_request_number),
+                "last_update_at", BCON_UTF8(timestamp),
+            "}",
+            "$inc",
+            "{",
+                "used_total", BCON_INT64((int64_t)used_octets),
+            "}");
+
+    ogs_thread_mutex_lock(&ctx->db_lock);
+    if (!mongoc_collection_update(
+            (mongoc_collection_t *)db_state.collection.session,
+            MONGOC_UPDATE_NONE, query, update, NULL, &error)) {
+        ogs_error("[ocs] MongoDB update session failed: %s", error.message);
+    }
+    ogs_thread_mutex_unlock(&ctx->db_lock);
+
+    bson_destroy(query);
+    bson_destroy(update);
+    return OGS_OK;
+}
+
+/*
+ * Get current state of a session by session_id.
+ * Fills state_buf with "active", "closing", "closed", etc.
+ * Returns OGS_OK if found, OGS_ERROR if not found or error.
+ */
+int ocs_db_get_session_state(const char *session_id,
+        char *state_buf, size_t state_buf_len)
+{
+    ocs_context_t *ctx = ocs_self();
+    bson_t *query = NULL;
+    bson_t *opts = NULL;
+    mongoc_cursor_t *cursor = NULL;
+    const bson_t *doc = NULL;
+    bson_iter_t iter;
+
+    if (!db_state.initialized) return OGS_ERROR;
+    if (!session_id || !state_buf || state_buf_len == 0) return OGS_ERROR;
+
+    state_buf[0] = '\0';
+
+    query = BCON_NEW("session_id", BCON_UTF8(session_id));
+    opts = BCON_NEW(
+            "limit", BCON_INT64(1),
+            "projection", "{", "state", BCON_INT32(1), "}");
+
+    ogs_thread_mutex_lock(&ctx->db_lock);
+    cursor = mongoc_collection_find_with_opts(
+            (mongoc_collection_t *)db_state.collection.session,
+            query, opts, NULL);
+
+    if (mongoc_cursor_next(cursor, &doc)) {
+        if (bson_iter_init_find(&iter, doc, "state") &&
+            BSON_ITER_HOLDS_UTF8(&iter)) {
+            const char *s = bson_iter_utf8(&iter, NULL);
+            if (s) ogs_cpystrn(state_buf, s, state_buf_len);
+        }
+    }
+    mongoc_cursor_destroy(cursor);
+    ogs_thread_mutex_unlock(&ctx->db_lock);
+
+    bson_destroy(query);
+    bson_destroy(opts);
+
+    return state_buf[0] ? OGS_OK : OGS_ERROR;
+}
+
+int ocs_db_close_session(const char *session_id, uint64_t final_octets)
+{
+    ocs_context_t *ctx = ocs_self();
+    bson_t *query = NULL;
+    bson_t *update = NULL;
+    bson_error_t error;
+    char timestamp[32];
+
+    if (!db_state.initialized) return OCS_DB_CLOSE_OK;
+
+    get_iso8601(timestamp, sizeof(timestamp));
+
+    query = BCON_NEW("session_id", BCON_UTF8(session_id ? session_id : ""));
+    update = BCON_NEW(
+            "$set",
+            "{",
+                "state", BCON_UTF8("closed"),
+                "closed_at", BCON_UTF8(timestamp),
+            "}",
+            "$inc",
+            "{",
+                "used_total", BCON_INT64((int64_t)final_octets),
+            "}");
+
+    ogs_thread_mutex_lock(&ctx->db_lock);
+    if (!mongoc_collection_update(
+            (mongoc_collection_t *)db_state.collection.session,
+            MONGOC_UPDATE_NONE, query, update, NULL, &error)) {
+        ogs_error("[ocs] MongoDB close session failed: %s", error.message);
+        ogs_thread_mutex_unlock(&ctx->db_lock);
+        bson_destroy(query);
+        bson_destroy(update);
+        return OCS_DB_CLOSE_ERROR;
+    }
+    ogs_thread_mutex_unlock(&ctx->db_lock);
+
+    bson_destroy(query);
+    bson_destroy(update);
+    return OCS_DB_CLOSE_OK;
+}
+
+/*
+ * Write lifecycle config marker to MongoDB (ocs_config collection).
+ * Upserts a single document with key="session_lifecycle".
+ * CLI tools read this to verify allow_manual_cleanup state.
+ */
+int ocs_db_write_lifecycle_config(bool enabled, bool dry_run,
+        bool periodic_scan, bool allow_manual_cleanup,
+        bool allow_orphan_reconciliation)
+{
+    ocs_context_t *ctx = ocs_self();
+    bson_t *query = NULL;
+    bson_t *update = NULL;
+    bson_error_t error;
+    char timestamp[32];
+
+    if (!db_state.initialized) return OGS_ERROR;
+
+    get_iso8601(timestamp, sizeof(timestamp));
+
+    query = BCON_NEW("key", BCON_UTF8("session_lifecycle"));
+    update = BCON_NEW(
+            "$set",
+            "{",
+                "schema_version", BCON_INT32(1),
+                "config_source", BCON_UTF8("v1_legacy"),
+                "enabled", BCON_BOOL(enabled),
+                "dry_run", BCON_BOOL(dry_run),
+                "periodic_scan", BCON_BOOL(periodic_scan),
+                "allow_manual_cleanup", BCON_BOOL(allow_manual_cleanup),
+                "allow_orphan_reconciliation", BCON_BOOL(allow_orphan_reconciliation),
+                "updated_at", BCON_UTF8(timestamp),
+            "}",
+            "$setOnInsert",
+            "{",
+                "key", BCON_UTF8("session_lifecycle"),
+                "created_at", BCON_UTF8(timestamp),
+            "}");
+
+    ogs_thread_mutex_lock(&ctx->db_lock);
+    if (!mongoc_collection_update(
+            (mongoc_collection_t *)db_state.collection.config,
+            MONGOC_UPDATE_UPSERT, query, update, NULL, &error)) {
+        ogs_error("[ocs] MongoDB write lifecycle config failed: %s",
+                error.message);
+    }
+    ogs_thread_mutex_unlock(&ctx->db_lock);
+
+    bson_destroy(query);
+    bson_destroy(update);
+
+    ogs_info("[ocs] lifecycle config written to MongoDB: "
+             "enabled=%d dry_run=%d periodic_scan=%d allow_manual_cleanup=%d",
+            enabled, dry_run, periodic_scan, allow_manual_cleanup);
+
+    return OGS_OK;
+}
+
+/*
+ * Write lifecycle config marker with APN allowlist to MongoDB.
+ * Extends ocs_db_write_lifecycle_config with cleanup_apn_allowlist array.
+ */
+int ocs_db_write_lifecycle_config_with_apn(bool enabled, bool dry_run,
+        bool periodic_scan, bool allow_manual_cleanup,
+        bool allow_orphan_reconciliation,
+        const char apn_allowlist[][100], int apn_count)
+{
+    ocs_context_t *ctx = ocs_self();
+    bson_t *query = NULL;
+    bson_t *update = NULL;
+    bson_t *apn_array = NULL;
+    bson_error_t error;
+    char timestamp[32];
+    int i;
+
+    if (!db_state.initialized) return OGS_ERROR;
+
+    get_iso8601(timestamp, sizeof(timestamp));
+
+    /* Build APN allowlist BSON array */
+    apn_array = bson_new();
+    for (i = 0; i < apn_count; i++) {
+        char key[16];
+        snprintf(key, sizeof(key), "%d", i);
+        bson_append_utf8(apn_array, key, -1,
+                apn_allowlist[i], -1);
+    }
+
+    query = BCON_NEW("key", BCON_UTF8("session_lifecycle"));
+    update = BCON_NEW(
+            "$set",
+            "{",
+                "schema_version", BCON_INT32(1),
+                "config_source", BCON_UTF8("v1_legacy"),
+                "enabled", BCON_BOOL(enabled),
+                "dry_run", BCON_BOOL(dry_run),
+                "periodic_scan", BCON_BOOL(periodic_scan),
+                "allow_manual_cleanup", BCON_BOOL(allow_manual_cleanup),
+                "allow_orphan_reconciliation", BCON_BOOL(allow_orphan_reconciliation),
+                "cleanup_apn_allowlist", BCON_ARRAY(apn_array),
+                "updated_at", BCON_UTF8(timestamp),
+            "}",
+            "$setOnInsert",
+            "{",
+                "key", BCON_UTF8("session_lifecycle"),
+                "created_at", BCON_UTF8(timestamp),
+            "}");
+
+    ogs_thread_mutex_lock(&ctx->db_lock);
+    if (!mongoc_collection_update(
+            (mongoc_collection_t *)db_state.collection.config,
+            MONGOC_UPDATE_UPSERT, query, update, NULL, &error)) {
+        ogs_error("[ocs] MongoDB write lifecycle config with APN failed: %s",
+                error.message);
+    }
+    ogs_thread_mutex_unlock(&ctx->db_lock);
+
+    bson_destroy(query);
+    bson_destroy(update);
+    bson_destroy(apn_array);
+
+    ogs_info("[ocs] lifecycle config written to MongoDB: "
+             "enabled=%d dry_run=%d periodic_scan=%d "
+             "allow_manual_cleanup=%d apn_allowlist_count=%d",
+            enabled, dry_run, periodic_scan, allow_manual_cleanup, apn_count);
+
+    return OGS_OK;
+}
+
+/*
+ * Helper to build a BSON array from a 2D char array.
+ */
+static bson_t *build_apn_bson_array(const char apn_list[][100], int count)
+{
+    bson_t *arr = bson_new();
+    int i;
+    for (i = 0; i < count; i++) {
+        char key[16];
+        snprintf(key, sizeof(key), "%d", i);
+        bson_append_utf8(arr, key, -1, apn_list[i], -1);
+    }
+    return arr;
+}
+
+int ocs_db_write_lifecycle_config_v2(bool enabled, bool dry_run,
+        bool periodic_scan, bool allow_manual_cleanup,
+        bool allow_orphan_reconciliation,
+        const char legacy_apn_allowlist[][100], int legacy_count,
+        const char session_only_apn[][100], int session_only_count,
+        bool session_only_set,
+        const char safe_apn[][100], int safe_count, bool safe_set,
+        const char orphan_apn[][100], int orphan_count, bool orphan_set,
+        int apn_policy_version, int scan_interval,
+        int schema_version, const char *config_source,
+        const char *config_schema, int legacy_fields_mapped)
+{
+    ocs_context_t *ctx = ocs_self();
+    bson_t *query = NULL;
+    bson_t *update = NULL;
+    bson_t *legacy_arr = NULL;
+    bson_t *session_only_arr = NULL;
+    bson_t *safe_arr = NULL;
+    bson_t *orphan_arr = NULL;
+    bson_error_t error;
+    char timestamp[32];
+
+    if (!db_state.initialized) return OGS_ERROR;
+
+    get_iso8601(timestamp, sizeof(timestamp));
+
+    legacy_arr = build_apn_bson_array(legacy_apn_allowlist, legacy_count);
+    session_only_arr = build_apn_bson_array(session_only_apn, session_only_count);
+    safe_arr = build_apn_bson_array(safe_apn, safe_count);
+    orphan_arr = build_apn_bson_array(orphan_apn, orphan_count);
+
+    query = BCON_NEW("key", BCON_UTF8("session_lifecycle"));
+    update = BCON_NEW(
+            "$set",
+            "{",
+                "schema_version", BCON_INT32(schema_version),
+                "config_source", BCON_UTF8(config_source ? config_source : "unknown"),
+                "config_schema", BCON_UTF8(config_schema ? config_schema : "unified"),
+                "legacy_fields_mapped", BCON_INT32(legacy_fields_mapped),
+                "enabled", BCON_BOOL(enabled),
+                "dry_run", BCON_BOOL(dry_run),
+                "periodic_scan", BCON_BOOL(periodic_scan),
+                "allow_manual_cleanup", BCON_BOOL(allow_manual_cleanup),
+                "allow_orphan_reconciliation", BCON_BOOL(allow_orphan_reconciliation),
+                "cleanup_apn_allowlist", BCON_ARRAY(legacy_arr),
+                "session_only_apn_allowlist", BCON_ARRAY(session_only_arr),
+                "session_only_apn_allowlist_set", BCON_BOOL(session_only_set),
+                "safe_cleanup_apn_allowlist", BCON_ARRAY(safe_arr),
+                "safe_cleanup_apn_allowlist_set", BCON_BOOL(safe_set),
+                "orphan_reconcile_apn_allowlist", BCON_ARRAY(orphan_arr),
+                "orphan_reconcile_apn_allowlist_set", BCON_BOOL(orphan_set),
+                "apn_policy_version", BCON_INT32(apn_policy_version),
+                "scan_interval", BCON_INT32(scan_interval),
+                "updated_at", BCON_UTF8(timestamp),
+            "}",
+            "$setOnInsert",
+            "{",
+                "key", BCON_UTF8("session_lifecycle"),
+                "created_at", BCON_UTF8(timestamp),
+            "}");
+
+    ogs_thread_mutex_lock(&ctx->db_lock);
+    if (!mongoc_collection_update(
+            (mongoc_collection_t *)db_state.collection.config,
+            MONGOC_UPDATE_UPSERT, query, update, NULL, &error)) {
+        ogs_error("[ocs] MongoDB write lifecycle config v2 failed: %s",
+                error.message);
+    }
+    ogs_thread_mutex_unlock(&ctx->db_lock);
+
+    bson_destroy(query);
+    bson_destroy(update);
+    bson_destroy(legacy_arr);
+    bson_destroy(session_only_arr);
+    bson_destroy(safe_arr);
+    bson_destroy(orphan_arr);
+
+    ogs_info("[ocs] lifecycle config v2 written to MongoDB: "
+             "schema=%d source=%s enabled=%d dry_run=%d policy_version=%d",
+            schema_version,
+            config_source ? config_source : "unknown",
+            enabled, dry_run, apn_policy_version);
+
+    return OGS_OK;
+}
+
+/*
+ * Update lifecycle marker with IMSI scope mode and allowlist.
+ */
+int ocs_db_update_lifecycle_marker_imsi_scope(const char *mode,
+        const char allowlist[][16], int allowlist_count)
+{
+    ocs_context_t *ctx = ocs_self();
+    bson_t *query = NULL;
+    bson_t *update = NULL;
+    bson_t *imsi_arr = NULL;
+    bson_error_t error;
+    char timestamp[32];
+    int i;
+
+    if (!db_state.initialized) return OGS_ERROR;
+
+    get_iso8601(timestamp, sizeof(timestamp));
+
+    imsi_arr = bson_new();
+    for (i = 0; i < allowlist_count; i++) {
+        char idx[16];
+        snprintf(idx, sizeof(idx), "%d", i);
+        bson_append_utf8(imsi_arr, idx, -1, allowlist[i], -1);
+    }
+
+    query = BCON_NEW("key", BCON_UTF8("session_lifecycle"));
+    update = BCON_NEW(
+            "$set",
+            "{",
+                "automatic_imsi_mode", BCON_UTF8(mode ? mode : "deny_all"),
+                "automatic_imsi_allowlist", BCON_ARRAY(imsi_arr),
+                "automatic_imsi_scope_count", BCON_INT32(allowlist_count),
+                "updated_at", BCON_UTF8(timestamp),
+            "}");
+
+    ogs_thread_mutex_lock(&ctx->db_lock);
+    if (!mongoc_collection_update(
+            (mongoc_collection_t *)db_state.collection.config,
+            MONGOC_UPDATE_NONE, query, update, NULL, &error)) {
+        ogs_error("[ocs] MongoDB update lifecycle marker imsi scope failed: %s",
+                error.message);
+    }
+    ogs_thread_mutex_unlock(&ctx->db_lock);
+
+    bson_destroy(query);
+    bson_destroy(update);
+    bson_destroy(imsi_arr);
+
+    return OGS_OK;
+}
+
+/*
+ * Update lifecycle marker with activation budget config.
+ */
+int ocs_db_update_lifecycle_marker_activation_budget(int mode,
+        int max_cleanup_attempts)
+{
+    ocs_context_t *ctx = ocs_self();
+    bson_t *query = NULL;
+    bson_t *update = NULL;
+    bson_error_t error;
+    char timestamp[32];
+
+    if (!db_state.initialized) return OGS_ERROR;
+
+    get_iso8601(timestamp, sizeof(timestamp));
+
+    query = BCON_NEW("key", BCON_UTF8("session_lifecycle"));
+    update = BCON_NEW(
+            "$set",
+            "{",
+                "activation_budget_mode", BCON_UTF8(mode == 0 ? "limited" : "unlimited"),
+                "activation_max_cleanup_attempts", BCON_INT32(max_cleanup_attempts),
+                "updated_at", BCON_UTF8(timestamp),
+            "}");
+
+    ogs_thread_mutex_lock(&ctx->db_lock);
+    if (!mongoc_collection_update(
+            (mongoc_collection_t *)db_state.collection.config,
+            MONGOC_UPDATE_NONE, query, update, NULL, &error)) {
+        ogs_error("[ocs] MongoDB update lifecycle marker activation budget failed: %s",
+                error.message);
+    }
+    ogs_thread_mutex_unlock(&ctx->db_lock);
+
+    bson_destroy(query);
+    bson_destroy(update);
+
+    return OGS_OK;
+}
+
+/*
+ * Ro-specific DB functions (Phase 27.1).
+ */
+
+static const char *ocs_db_ro_role_name(int role_of_node)
+{
+    switch (role_of_node) {
+    case 0:
+        return "originating";
+    case 1:
+        return "terminating";
+    default:
+        return "unknown";
+    }
+}
+
+int ocs_db_insert_ro_session(const char *session_id, const char *imsi,
+        const char *calling_party, const char *called_party,
+        const char *service_context_id,
+        int cc_request_number, uint64_t granted_seconds,
+        int rating_group, int service_identifier,
+        int role_of_node, const char *charging_party,
+        const char *imsi_source)
+{
+    ocs_context_t *ctx = ocs_self();
+    bson_t *doc = NULL;
+    bson_error_t error;
+    char timestamp[32];
+
+    if (!db_state.initialized) return OGS_OK;
+
+    get_iso8601(timestamp, sizeof(timestamp));
+
+    doc = BCON_NEW(
+            "session_id", BCON_UTF8(session_id ? session_id : ""),
+            "imsi", BCON_UTF8(imsi ? imsi : ""),
+            "apn", BCON_UTF8(""),
+            "state", BCON_UTF8("active"),
+            "interface_type", BCON_UTF8("ro"),
+            "cc_request_number", BCON_INT32(cc_request_number),
+            "granted_total", BCON_INT64(0),
+            "used_total", BCON_INT64(0),
+            "granted_seconds", BCON_INT64((int64_t)granted_seconds),
+            "used_seconds", BCON_INT64(0),
+            "current_reservation", BCON_INT64((int64_t)granted_seconds),
+            "calling_party", BCON_UTF8(calling_party ? calling_party : ""),
+            "called_party", BCON_UTF8(called_party ? called_party : ""),
+            "service_context_id", BCON_UTF8(service_context_id ? service_context_id : ""),
+            "role_of_node", BCON_UTF8(ocs_db_ro_role_name(role_of_node)),
+            "charging_party", BCON_UTF8(charging_party ? charging_party : "calling"),
+            "imsi_source", BCON_UTF8(imsi_source ? imsi_source : ""),
+            "charging_type", BCON_UTF8("voice_time"),
+            "rating_group", BCON_INT64(rating_group),
+            "service_identifier", BCON_INT64(service_identifier),
+            "tariff_rule_id", BCON_UTF8(""),
+            "started_at", BCON_UTF8(timestamp),
+            "last_update_at", BCON_UTF8(timestamp));
+
+    ogs_thread_mutex_lock(&ctx->db_lock);
+    if (!mongoc_collection_insert(
+            (mongoc_collection_t *)db_state.collection.session,
+            MONGOC_INSERT_NONE, doc, NULL, &error)) {
+        ogs_error("[ocs] MongoDB insert ro session failed: %s", error.message);
+        ogs_thread_mutex_unlock(&ctx->db_lock);
+        bson_destroy(doc);
+        return OGS_ERROR;
+    }
+    ogs_thread_mutex_unlock(&ctx->db_lock);
+
+    bson_destroy(doc);
+    return OGS_OK;
+}
+
+int ocs_db_close_ro_session(const char *session_id, uint64_t used_seconds)
+{
+    ocs_context_t *ctx = ocs_self();
+    bson_t *query = NULL;
+    bson_t *update = NULL;
+    bson_error_t error;
+    char timestamp[32];
+
+    if (!db_state.initialized) return OGS_OK;
+
+    get_iso8601(timestamp, sizeof(timestamp));
+
+    query = BCON_NEW("session_id", BCON_UTF8(session_id ? session_id : ""));
+    update = BCON_NEW(
+            "$set",
+            "{",
+                "state", BCON_UTF8("closed"),
+                "closed_at", BCON_UTF8(timestamp),
+                "last_update_at", BCON_UTF8(timestamp),
+            "}",
+            "$inc",
+            "{",
+                "used_seconds", BCON_INT64((int64_t)used_seconds),
+            "}");
+
+    ogs_thread_mutex_lock(&ctx->db_lock);
+    if (!mongoc_collection_update(
+            (mongoc_collection_t *)db_state.collection.session,
+            MONGOC_UPDATE_NONE, query, update, NULL, &error)) {
+        ogs_error("[ocs] MongoDB close ro session failed: %s", error.message);
+        ogs_thread_mutex_unlock(&ctx->db_lock);
+        bson_destroy(query);
+        bson_destroy(update);
+        return OGS_ERROR;
+    }
+    ogs_thread_mutex_unlock(&ctx->db_lock);
+
+    bson_destroy(query);
+    bson_destroy(update);
+    return OGS_OK;
+}
+
+/*
+ * Update Ro session used_seconds (for CCR-U).
+ * Increments used_seconds by add_used_seconds.
+ * Also updates last_update_at timestamp.
+ */
+int ocs_db_update_ro_session_used(const char *session_id,
+        uint64_t add_used_seconds)
+{
+    ocs_context_t *ctx = ocs_self();
+    bson_t *query = NULL;
+    bson_t *update = NULL;
+    bson_error_t error;
+    char timestamp[32];
+
+    if (!db_state.initialized) return OGS_OK;
+    if (!session_id) return OGS_ERROR;
+
+    get_iso8601(timestamp, sizeof(timestamp));
+
+    query = BCON_NEW("session_id", BCON_UTF8(session_id));
+    update = BCON_NEW(
+            "$set",
+            "{",
+                "last_update_at", BCON_UTF8(timestamp),
+            "}",
+            "$inc",
+            "{",
+                "used_seconds", BCON_INT64((int64_t)add_used_seconds),
+            "}");
+
+    ogs_thread_mutex_lock(&ctx->db_lock);
+    if (!mongoc_collection_update(
+            (mongoc_collection_t *)db_state.collection.session,
+            MONGOC_UPDATE_NONE, query, update, NULL, &error)) {
+        ogs_error("[ocs] MongoDB update ro session used_seconds failed: %s",
+                error.message);
+        ogs_thread_mutex_unlock(&ctx->db_lock);
+        bson_destroy(query);
+        bson_destroy(update);
+        return OGS_ERROR;
+    }
+    ogs_thread_mutex_unlock(&ctx->db_lock);
+
+    bson_destroy(query);
+    bson_destroy(update);
+    return OGS_OK;
+}
+
+/*
+ * Update Ro session granted_seconds and current_reservation (for CCR-U).
+ * Called after swap_voice_reservation to persist the current grant
+ * so CCR-T can compute per-session remaining reservation.
+ * - granted_seconds: the current outstanding grant (for reference)
+ * - current_reservation: the actual voice_reserved contribution of
+ *   this session (used by CCR-T to release exactly this session's share)
+ */
+int ocs_db_update_ro_session_granted(const char *session_id,
+        int64_t granted_seconds)
+{
+    ocs_context_t *ctx = ocs_self();
+    bson_t *query = NULL;
+    bson_t *update = NULL;
+    bson_error_t error;
+    char timestamp[32];
+
+    if (!db_state.initialized) return OGS_OK;
+    if (!session_id) return OGS_ERROR;
+
+    get_iso8601(timestamp, sizeof(timestamp));
+
+    query = BCON_NEW("session_id", BCON_UTF8(session_id));
+    update = BCON_NEW(
+            "$set",
+            "{",
+                "granted_seconds", BCON_INT64(granted_seconds),
+                "current_reservation", BCON_INT64(granted_seconds),
+                "last_update_at", BCON_UTF8(timestamp),
+            "}");
+
+    ogs_thread_mutex_lock(&ctx->db_lock);
+    if (!mongoc_collection_update(
+            (mongoc_collection_t *)db_state.collection.session,
+            MONGOC_UPDATE_NONE, query, update, NULL, &error)) {
+        ogs_error("[ocs] MongoDB update ro session granted_seconds failed: %s",
+                error.message);
+        ogs_thread_mutex_unlock(&ctx->db_lock);
+        bson_destroy(query);
+        bson_destroy(update);
+        return OGS_ERROR;
+    }
+    ogs_thread_mutex_unlock(&ctx->db_lock);
+
+    bson_destroy(query);
+    bson_destroy(update);
+    return OGS_OK;
+}
+
+/*
+ * Check if a Ro usage record already exists for the given
+ * session_id + cc_request_type + cc_request_number.
+ * Used for idempotency: if a duplicate CCR-U arrives,
+ * skip the used_seconds accumulation.
+ */
+bool ocs_db_find_ro_usage_exists(const char *session_id,
+        const char *cc_request_type, int cc_request_number)
+{
+    ocs_context_t *ctx = ocs_self();
+    bson_t *query = NULL;
+    bson_t *opts = NULL;
+    mongoc_cursor_t *cursor = NULL;
+    const bson_t *doc = NULL;
+    bool found = false;
+
+    if (!db_state.initialized) return false;
+    if (!session_id || !cc_request_type) return false;
+
+    query = BCON_NEW(
+            "session_id", BCON_UTF8(session_id),
+            "cc_request_type", BCON_UTF8(cc_request_type),
+            "cc_request_number", BCON_INT32(cc_request_number),
+            "interface_type", BCON_UTF8("ro"));
+    opts = BCON_NEW("limit", BCON_INT64(1));
+
+    ogs_thread_mutex_lock(&ctx->db_lock);
+    cursor = mongoc_collection_find_with_opts(
+            (mongoc_collection_t *)db_state.collection.usage,
+            query, opts, NULL);
+    found = mongoc_cursor_next(cursor, &doc);
+    mongoc_cursor_destroy(cursor);
+    ogs_thread_mutex_unlock(&ctx->db_lock);
+
+    bson_destroy(query);
+    bson_destroy(opts);
+    return found;
+}
+
+int ocs_db_insert_ro_usage(const char *session_id, const char *imsi,
+        const char *calling_party, const char *called_party,
+        const char *service_context_id,
+        int cc_request_type, int cc_request_number,
+        uint64_t used_seconds, const char *charging_type,
+        int rating_group, int service_identifier,
+        int role_of_node, const char *charging_party,
+        const char *imsi_source)
+{
+    ocs_context_t *ctx = ocs_self();
+    bson_t *doc = NULL;
+    bson_error_t error;
+    char timestamp[32];
+    const char *type_str;
+
+    if (!db_state.initialized) return OGS_OK;
+
+    get_iso8601(timestamp, sizeof(timestamp));
+
+    switch (cc_request_type) {
+    case 1: type_str = "INITIAL"; break;
+    case 2: type_str = "UPDATE"; break;
+    case 3: type_str = "TERMINATION"; break;
+    default: type_str = "UNKNOWN"; break;
+    }
+
+    doc = BCON_NEW(
+            "session_id", BCON_UTF8(session_id ? session_id : ""),
+            "imsi", BCON_UTF8(imsi ? imsi : ""),
+            "apn", BCON_UTF8(""),
+            "interface_type", BCON_UTF8("ro"),
+            "cc_request_type", BCON_UTF8(type_str),
+            "cc_request_number", BCON_INT32(cc_request_number),
+            "input_octets", BCON_INT64(0),
+            "output_octets", BCON_INT64(0),
+            "total_octets", BCON_INT64(0),
+            "charging_type", BCON_UTF8(charging_type ? charging_type : "voice_time"),
+            "charged", BCON_BOOL(false),
+            "result_code", BCON_INT32(2001),
+            "granted_octets", BCON_INT64(0),
+            "validity_time", BCON_INT32(0),
+            "final_unit", BCON_BOOL(false),
+            "final_unit_action", BCON_INT32(0),
+            "granted_seconds", BCON_INT64(0),
+            "used_seconds", BCON_INT64((int64_t)used_seconds),
+            "calling_party", BCON_UTF8(calling_party ? calling_party : ""),
+            "called_party", BCON_UTF8(called_party ? called_party : ""),
+            "role_of_node", BCON_UTF8(ocs_db_ro_role_name(role_of_node)),
+            "charging_party", BCON_UTF8(charging_party ? charging_party : "calling"),
+            "imsi_source", BCON_UTF8(imsi_source ? imsi_source : ""),
+            "service_context_id", BCON_UTF8(service_context_id ? service_context_id : ""),
+            "rating_group", BCON_INT64(rating_group),
+            "service_identifier", BCON_INT64(service_identifier),
+            "tariff_rule_id", BCON_UTF8(""),
+            "created_at", BCON_UTF8(timestamp));
+
+    ogs_thread_mutex_lock(&ctx->db_lock);
+    if (!mongoc_collection_insert(
+            (mongoc_collection_t *)db_state.collection.usage,
+            MONGOC_INSERT_NONE, doc, NULL, &error)) {
+        if (error.code == 11000) {
+            ogs_info("[ocs] MongoDB insert ro usage duplicate: "
+                     "session=%s type=%s cc_request_number=%d",
+                    session_id ? session_id : "",
+                    type_str, cc_request_number);
+            ogs_thread_mutex_unlock(&ctx->db_lock);
+            bson_destroy(doc);
+            return OCS_DB_INSERT_DUPLICATE;
+        }
+        ogs_error("[ocs] MongoDB insert ro usage failed: %s", error.message);
+        ogs_thread_mutex_unlock(&ctx->db_lock);
+        bson_destroy(doc);
+        return OGS_ERROR;
+    }
+    ogs_thread_mutex_unlock(&ctx->db_lock);
+
+    bson_destroy(doc);
+    return OCS_DB_INSERT_OK;
+}
+
+/*
+ * Voice balance operations for Ro charging (Phase 27.3).
+ */
+
+/*
+ * Reserve voice quota: moves voice_available → voice_reserved.
+ * Used by CCR-I and CCR-U to reserve granted_seconds.
+ * Returns the voice_available before and after the reservation.
+ */
+int ocs_db_reserve_voice(const char *session_id, const char *imsi,
+        const char *cc_request_type, int cc_request_number,
+        int64_t grant_seconds, int32_t result_code,
+        int32_t validity_time,
+        int64_t *before_available, int64_t *after_available)
+{
+    ocs_context_t *ctx = ocs_self();
+    bson_t *query = NULL;
+    bson_t *update = NULL;
+    bson_t *opts = NULL;
+    mongoc_cursor_t *cursor = NULL;
+    const bson_t *doc = NULL;
+    bson_iter_t iter;
+    bson_error_t error;
+    char timestamp[32];
+    int64_t cur_available = 0;
+
+    if (!db_state.initialized) return OGS_ERROR;
+    if (!imsi || !session_id) return OGS_ERROR;
+
+    get_iso8601(timestamp, sizeof(timestamp));
+
+    /* Read current voice_available */
+    query = BCON_NEW("imsi", BCON_UTF8(imsi));
+    opts = BCON_NEW("limit", BCON_INT64(1));
+
+    ogs_thread_mutex_lock(&ctx->db_lock);
+    cursor = mongoc_collection_find_with_opts(
+            (mongoc_collection_t *)db_state.collection.balance,
+            query, opts, NULL);
+
+    if (mongoc_cursor_next(cursor, &doc)) {
+        if (bson_iter_init_find(&iter, doc, "voice_available") &&
+            BSON_ITER_HOLDS_INT64(&iter))
+            cur_available = bson_iter_int64(&iter);
+    }
+    mongoc_cursor_destroy(cursor);
+
+    if (before_available) *before_available = cur_available;
+
+    /* Check if enough voice_available */
+    if (cur_available < grant_seconds) {
+        ogs_thread_mutex_unlock(&ctx->db_lock);
+        bson_destroy(query);
+        bson_destroy(opts);
+        return OGS_ERROR;
+    }
+
+    /* Update balance: voice_available -= grant, voice_reserved += grant */
+    bson_destroy(query);
+    bson_destroy(opts);
+
+    query = BCON_NEW("imsi", BCON_UTF8(imsi));
+    update = BCON_NEW(
+            "$inc",
+            "{",
+                "voice_available", BCON_INT64(-grant_seconds),
+                "voice_reserved", BCON_INT64(grant_seconds),
+            "}",
+            "$set",
+            "{",
+                "updated_at", BCON_UTF8(timestamp),
+            "}");
+
+    if (!mongoc_collection_update(
+            (mongoc_collection_t *)db_state.collection.balance,
+            MONGOC_UPDATE_NONE, query, update, NULL, &error)) {
+        ogs_error("[ocs] MongoDB reserve voice failed: %s", error.message);
+    }
+
+    if (after_available) *after_available = cur_available - grant_seconds;
+
+    ogs_thread_mutex_unlock(&ctx->db_lock);
+
+    /* Insert reservation record */
+    {
+        bson_t *res_doc = NULL;
+        res_doc = BCON_NEW(
+                "session_id", BCON_UTF8(session_id),
+                "imsi", BCON_UTF8(imsi),
+                "apn", BCON_UTF8(""),
+                "state", BCON_UTF8("active"),
+                "interface_type", BCON_UTF8("ro"),
+                "cc_request_type", BCON_UTF8(cc_request_type ? cc_request_type : ""),
+                "cc_request_number", BCON_INT32(cc_request_number),
+                "rating_group", BCON_INT64(100),
+                "service_identifier", BCON_INT64(1000),
+                "tariff_rule_id", BCON_UTF8("voice_rg3001_si1"),
+                "granted", BCON_INT64(grant_seconds),
+                "used", BCON_INT64(0),
+                "result_code", BCON_INT32(result_code),
+                "validity_time", BCON_INT32(validity_time),
+                "final_unit", BCON_BOOL(false),
+                "final_unit_action", BCON_INT32(0),
+                "created_at", BCON_UTF8(timestamp),
+                "updated_at", BCON_UTF8(timestamp));
+
+        ogs_thread_mutex_lock(&ctx->db_lock);
+        if (!mongoc_collection_insert(
+                (mongoc_collection_t *)db_state.collection.reservation,
+                MONGOC_INSERT_NONE, res_doc, NULL, &error)) {
+            ogs_error("[ocs] MongoDB insert voice reservation failed: %s",
+                    error.message);
+        }
+        ogs_thread_mutex_unlock(&ctx->db_lock);
+        bson_destroy(res_doc);
+    }
+
+    bson_destroy(query);
+    bson_destroy(update);
+    return OGS_OK;
+}
+
+/*
+ * Reserve voice quota without inserting a reservation record.
+ * Used by CCR-U to avoid duplicate key errors on ocs_reservations.
+ * Just moves voice_available → voice_reserved in the balance.
+ */
+int ocs_db_reserve_voice_no_record(const char *imsi,
+        int64_t grant_seconds)
+{
+    ocs_context_t *ctx = ocs_self();
+    bson_t *query = NULL;
+    bson_t *update = NULL;
+    bson_error_t error;
+    char timestamp[32];
+
+    if (!db_state.initialized) return OGS_OK;
+    if (!imsi) return OGS_ERROR;
+
+    get_iso8601(timestamp, sizeof(timestamp));
+
+    query = BCON_NEW("imsi", BCON_UTF8(imsi));
+    update = BCON_NEW(
+            "$inc",
+            "{",
+                "voice_available", BCON_INT64(-grant_seconds),
+                "voice_reserved", BCON_INT64(grant_seconds),
+            "}",
+            "$set",
+            "{",
+                "updated_at", BCON_UTF8(timestamp),
+            "}");
+
+    ogs_thread_mutex_lock(&ctx->db_lock);
+    if (!mongoc_collection_update(
+            (mongoc_collection_t *)db_state.collection.balance,
+            MONGOC_UPDATE_NONE, query, update, NULL, &error)) {
+        ogs_error("[ocs] MongoDB reserve voice (no record) failed: %s",
+                error.message);
+    }
+    ogs_thread_mutex_unlock(&ctx->db_lock);
+
+    bson_destroy(query);
+    bson_destroy(update);
+    return OGS_OK;
+}
+
+/*
+ * Debit voice: used_seconds += add_used, voice_reserved -= add_used,
+ * voice_used += add_used.
+ * Used by CCR-U and CCR-T to debit consumed seconds.
+ */
+int ocs_db_debit_voice(const char *imsi, int64_t add_used_seconds)
+{
+    ocs_context_t *ctx = ocs_self();
+    bson_t *query = NULL;
+    bson_t *update = NULL;
+    bson_error_t error;
+    char timestamp[32];
+
+    if (!db_state.initialized) return OGS_OK;
+    if (!imsi) return OGS_ERROR;
+
+    get_iso8601(timestamp, sizeof(timestamp));
+
+    query = BCON_NEW("imsi", BCON_UTF8(imsi));
+    update = BCON_NEW(
+            "$inc",
+            "{",
+                "voice_used", BCON_INT64(add_used_seconds),
+                "voice_reserved", BCON_INT64(-add_used_seconds),
+            "}",
+            "$set",
+            "{",
+                "updated_at", BCON_UTF8(timestamp),
+            "}");
+
+    ogs_thread_mutex_lock(&ctx->db_lock);
+    if (!mongoc_collection_update(
+            (mongoc_collection_t *)db_state.collection.balance,
+            MONGOC_UPDATE_NONE, query, update, NULL, &error)) {
+        ogs_error("[ocs] MongoDB debit voice failed: %s", error.message);
+        ogs_thread_mutex_unlock(&ctx->db_lock);
+        bson_destroy(query);
+        bson_destroy(update);
+        return OGS_ERROR;
+    }
+    ogs_thread_mutex_unlock(&ctx->db_lock);
+
+    bson_destroy(query);
+    bson_destroy(update);
+    return OGS_OK;
+}
+
+/*
+ * Release voice reservation: voice_reserved -= seconds,
+ * voice_available += seconds.
+ * Used by CCR-T to release unused reservation.
+ */
+int ocs_db_release_voice_reservation(const char *imsi,
+        int64_t release_seconds)
+{
+    ocs_context_t *ctx = ocs_self();
+    bson_t *query = NULL;
+    bson_t *update = NULL;
+    bson_error_t error;
+    char timestamp[32];
+
+    if (!db_state.initialized) return OGS_OK;
+    if (!imsi) return OGS_ERROR;
+
+    get_iso8601(timestamp, sizeof(timestamp));
+
+    query = BCON_NEW("imsi", BCON_UTF8(imsi));
+    update = BCON_NEW(
+            "$inc",
+            "{",
+                "voice_reserved", BCON_INT64(-release_seconds),
+                "voice_available", BCON_INT64(release_seconds),
+            "}",
+            "$set",
+            "{",
+                "updated_at", BCON_UTF8(timestamp),
+            "}");
+
+    ogs_thread_mutex_lock(&ctx->db_lock);
+    if (!mongoc_collection_update(
+            (mongoc_collection_t *)db_state.collection.balance,
+            MONGOC_UPDATE_NONE, query, update, NULL, &error)) {
+        ogs_error("[ocs] MongoDB release voice reservation failed: %s",
+                error.message);
+        ogs_thread_mutex_unlock(&ctx->db_lock);
+        bson_destroy(query);
+        bson_destroy(update);
+        return OGS_ERROR;
+    }
+    ogs_thread_mutex_unlock(&ctx->db_lock);
+
+    bson_destroy(query);
+    bson_destroy(update);
+    return OGS_OK;
+}
+
+/*
+ * Close voice reservation by session_id: set state=closed.
+ */
+int ocs_db_close_voice_reservation(const char *session_id)
+{
+    ocs_context_t *ctx = ocs_self();
+    bson_t *query = NULL;
+    bson_t *update = NULL;
+    bson_error_t error;
+    char timestamp[32];
+
+    if (!db_state.initialized) return OGS_OK;
+    if (!session_id) return OGS_ERROR;
+
+    get_iso8601(timestamp, sizeof(timestamp));
+
+    query = BCON_NEW(
+            "session_id", BCON_UTF8(session_id),
+            "interface_type", BCON_UTF8("ro"));
+    update = BCON_NEW(
+            "$set",
+            "{",
+                "state", BCON_UTF8("closed"),
+                "updated_at", BCON_UTF8(timestamp),
+            "}");
+
+    ogs_thread_mutex_lock(&ctx->db_lock);
+    if (!mongoc_collection_update(
+            (mongoc_collection_t *)db_state.collection.reservation,
+            MONGOC_UPDATE_NONE, query, update, NULL, &error)) {
+        ogs_error("[ocs] MongoDB close voice reservation failed: %s",
+                error.message);
+        ogs_thread_mutex_unlock(&ctx->db_lock);
+        bson_destroy(query);
+        bson_destroy(update);
+        return OGS_ERROR;
+    }
+    ogs_thread_mutex_unlock(&ctx->db_lock);
+
+    bson_destroy(query);
+    bson_destroy(update);
+    return OGS_OK;
+}
+
+/*
+ * Atomically swap voice reservation: release old, reserve new.
+ * Reads current voice_reserved and voice_available, computes the
+ * actual grant (capped to available + old_reserved), and applies
+ * a single $inc to voice_reserved and voice_available.
+ * Returns the actual granted seconds in *out_granted.
+ */
+int ocs_db_swap_voice_reservation(const char *imsi,
+        int64_t new_grant_seconds, int64_t *out_granted)
+{
+    ocs_context_t *ctx = ocs_self();
+    ocs_db_balance_t bal;
+    int64_t actual_grant;
+    int64_t net_change;
+    bson_t *query = NULL;
+    bson_t *update = NULL;
+    bson_error_t error;
+    char timestamp[32];
+
+    if (!db_state.initialized) return OGS_OK;
+    if (!imsi) return OGS_ERROR;
+    if (out_granted) *out_granted = 0;
+
+    /* Read current balance */
+    if (ocs_db_find_balance_by_imsi(imsi, &bal) != OGS_OK) {
+        ogs_error("[ocs] swap_voice_reservation: balance not found imsi=%s",
+                imsi);
+        return OGS_ERROR;
+    }
+
+    /* Calculate actual grant: capped to voice_available + voice_reserved
+     * (the reserved portion will be released, so it's available for re-use) */
+    actual_grant = bal.voice_available + bal.voice_reserved;
+    if (actual_grant < 0) actual_grant = 0;
+    if (actual_grant > new_grant_seconds)
+        actual_grant = new_grant_seconds;
+
+    /* Net change to voice_reserved: actual_grant - current_reserved
+     * Net change to voice_available: -(actual_grant - current_reserved)
+     * i.e. voice_available += (current_reserved - actual_grant) */
+    net_change = actual_grant - bal.voice_reserved;
+
+    get_iso8601(timestamp, sizeof(timestamp));
+
+    query = BCON_NEW("imsi", BCON_UTF8(imsi));
+    update = BCON_NEW(
+            "$inc",
+            "{",
+                "voice_reserved", BCON_INT64(net_change),
+                "voice_available", BCON_INT64(-net_change),
+            "}",
+            "$set",
+            "{",
+                "updated_at", BCON_UTF8(timestamp),
+            "}");
+
+    ogs_thread_mutex_lock(&ctx->db_lock);
+    if (!mongoc_collection_update(
+            (mongoc_collection_t *)db_state.collection.balance,
+            MONGOC_UPDATE_NONE, query, update, NULL, &error)) {
+        ogs_error("[ocs] MongoDB swap voice reservation failed: %s",
+                error.message);
+    }
+    ogs_thread_mutex_unlock(&ctx->db_lock);
+
+    bson_destroy(query);
+    bson_destroy(update);
+
+    if (out_granted) *out_granted = actual_grant;
+
+    ogs_info("[ocs] swap_voice_reservation imsi=%s "
+             "old_reserved=%ld new_grant=%ld actual_grant=%ld net=%ld",
+            imsi, (long)bal.voice_reserved, (long)new_grant_seconds,
+            (long)actual_grant, (long)net_change);
+
+    return OGS_OK;
+}
+
+int ocs_db_reserve_voice_delta(const char *imsi,
+        int64_t requested_seconds, int64_t *out_granted)
+{
+    ocs_context_t *ctx = ocs_self();
+    bson_t *query = NULL;
+    bson_t *opts = NULL;
+    bson_t *update = NULL;
+    mongoc_cursor_t *cursor = NULL;
+    const bson_t *doc = NULL;
+    bson_iter_t iter;
+    bson_error_t error;
+    char timestamp[32];
+    int64_t voice_available = 0;
+    int64_t voice_reserved = 0;
+    int64_t actual_grant;
+    int found = 0;
+
+    if (!db_state.initialized) return OGS_OK;
+    if (!imsi) return OGS_ERROR;
+    if (out_granted) *out_granted = 0;
+
+    /*
+     * ATOMIC read→calculate→update under db_lock.
+     *
+     * CCR-I: delta = min(requested, voice_available)
+     *   The entire read + calculate + $inc is serialized by db_lock,
+     *   preventing concurrent CCR-I for the same subscriber from
+     *   over-granting from the same voice_available pool.
+     */
+
+    get_iso8601(timestamp, sizeof(timestamp));
+
+    query = BCON_NEW("imsi", BCON_UTF8(imsi));
+    opts = BCON_NEW("limit", BCON_INT64(1));
+
+    ogs_thread_mutex_lock(&ctx->db_lock);
+
+    /* READ balance */
+    cursor = mongoc_collection_find_with_opts(
+            (mongoc_collection_t *)db_state.collection.balance,
+            query, opts, NULL);
+    if (cursor && mongoc_cursor_next(cursor, &doc)) {
+        if (bson_iter_init_find(&iter, doc, "voice_available") &&
+            BSON_ITER_HOLDS_INT64(&iter))
+            voice_available = bson_iter_int64(&iter);
+        if (bson_iter_init_find(&iter, doc, "voice_reserved") &&
+            BSON_ITER_HOLDS_INT64(&iter))
+            voice_reserved = bson_iter_int64(&iter);
+        found = 1;
+    }
+    if (cursor) mongoc_cursor_destroy(cursor);
+    bson_destroy(opts);
+    bson_destroy(query);
+
+    if (!found) {
+        ogs_thread_mutex_unlock(&ctx->db_lock);
+        ogs_error("[ocs] reserve_voice_delta: balance not found imsi=%s",
+                imsi);
+        return OGS_ERROR;
+    }
+
+    /* CALCULATE grant */
+    actual_grant = requested_seconds;
+    if (actual_grant > voice_available)
+        actual_grant = voice_available;
+    if (actual_grant <= 0) {
+        ogs_thread_mutex_unlock(&ctx->db_lock);
+        ogs_warn("[ocs] reserve_voice_delta: no voice quota: imsi=%s "
+                 "requested=%ld available=%ld",
+                imsi, (long)requested_seconds, (long)voice_available);
+        if (out_granted) *out_granted = 0;
+        return OGS_OK;
+    }
+
+    /* UPDATE: $inc voice_reserved += actual_grant, voice_available -= actual_grant */
+    query = BCON_NEW("imsi", BCON_UTF8(imsi));
+    update = BCON_NEW(
+            "$inc",
+            "{",
+                "voice_reserved", BCON_INT64(actual_grant),
+                "voice_available", BCON_INT64(-actual_grant),
+            "}",
+            "$set",
+            "{",
+                "updated_at", BCON_UTF8(timestamp),
+            "}");
+
+    if (!mongoc_collection_update(
+            (mongoc_collection_t *)db_state.collection.balance,
+            MONGOC_UPDATE_NONE, query, update, NULL, &error)) {
+        ogs_error("[ocs] MongoDB reserve voice delta failed: %s",
+                error.message);
+    }
+
+    ogs_thread_mutex_unlock(&ctx->db_lock);
+
+    bson_destroy(query);
+    bson_destroy(update);
+
+    if (out_granted) *out_granted = actual_grant;
+
+    ogs_info("[ocs] reserve_voice_delta imsi=%s "
+             "old_available=%ld requested=%ld actual_grant=%ld "
+             "new_reserved=%ld new_available=%ld",
+            imsi, (long)voice_available, (long)requested_seconds,
+            (long)actual_grant,
+            (long)(voice_reserved + actual_grant),
+            (long)(voice_available - actual_grant));
+
+    return OGS_OK;
+}
+
+int ocs_db_reserve_voice_swap_session(const char *imsi,
+        int64_t old_remaining, int64_t new_grant_seconds,
+        int64_t *out_granted)
+{
+    ocs_context_t *ctx = ocs_self();
+    bson_t *query = NULL;
+    bson_t *opts = NULL;
+    bson_t *update = NULL;
+    mongoc_cursor_t *cursor = NULL;
+    const bson_t *doc = NULL;
+    bson_iter_t iter;
+    bson_error_t error;
+    char timestamp[32];
+    int64_t voice_available = 0;
+    int64_t voice_reserved = 0;
+    int64_t actual_grant, delta, session_available;
+    int found = 0;
+
+    if (!db_state.initialized) return OGS_OK;
+    if (!imsi) return OGS_ERROR;
+    if (out_granted) *out_granted = 0;
+
+    /*
+     * ATOMIC read→calculate→update under db_lock.
+     *
+     * CCR-U: old_remaining = max(old_current - used, 0)
+     *        session_available = voice_available + old_remaining
+     *        new_current = min(new_grant, session_available)
+     *        delta = new_current - old_remaining
+     *
+     * The entire read + calculate + $inc is serialized by db_lock,
+     * preventing concurrent CCR-U/CCR-I for the same subscriber from
+     * over-granting from the same voice_available pool.
+     */
+
+    get_iso8601(timestamp, sizeof(timestamp));
+
+    query = BCON_NEW("imsi", BCON_UTF8(imsi));
+    opts = BCON_NEW("limit", BCON_INT64(1));
+
+    ogs_thread_mutex_lock(&ctx->db_lock);
+
+    /* READ balance */
+    cursor = mongoc_collection_find_with_opts(
+            (mongoc_collection_t *)db_state.collection.balance,
+            query, opts, NULL);
+    if (cursor && mongoc_cursor_next(cursor, &doc)) {
+        if (bson_iter_init_find(&iter, doc, "voice_available") &&
+            BSON_ITER_HOLDS_INT64(&iter))
+            voice_available = bson_iter_int64(&iter);
+        if (bson_iter_init_find(&iter, doc, "voice_reserved") &&
+            BSON_ITER_HOLDS_INT64(&iter))
+            voice_reserved = bson_iter_int64(&iter);
+        found = 1;
+    }
+    if (cursor) mongoc_cursor_destroy(cursor);
+    bson_destroy(opts);
+    bson_destroy(query);
+
+    if (!found) {
+        ogs_thread_mutex_unlock(&ctx->db_lock);
+        ogs_error("[ocs] reserve_voice_swap_session: balance not found imsi=%s",
+                imsi);
+        return OGS_ERROR;
+    }
+
+    /* CALCULATE: session_available = voice_available + old_remaining */
+    session_available = voice_available + old_remaining;
+
+    actual_grant = new_grant_seconds;
+    if (actual_grant > session_available)
+        actual_grant = session_available;
+
+    /* delta = actual_grant - old_remaining */
+    delta = actual_grant - old_remaining;
+
+    if (delta == 0) {
+        ogs_thread_mutex_unlock(&ctx->db_lock);
+        ogs_info("[ocs] reserve_voice_swap_session imsi=%s "
+                 "old_remaining=%ld new_grant=%ld delta=0 (no change)",
+                imsi, (long)old_remaining, (long)new_grant_seconds);
+        if (out_granted) *out_granted = actual_grant;
+        return OGS_OK;
+    }
+
+    /* UPDATE: $inc voice_reserved += delta, voice_available -= delta */
+    query = BCON_NEW("imsi", BCON_UTF8(imsi));
+    update = BCON_NEW(
+            "$inc",
+            "{",
+                "voice_reserved", BCON_INT64(delta),
+                "voice_available", BCON_INT64(-delta),
+            "}",
+            "$set",
+            "{",
+                "updated_at", BCON_UTF8(timestamp),
+            "}");
+
+    if (!mongoc_collection_update(
+            (mongoc_collection_t *)db_state.collection.balance,
+            MONGOC_UPDATE_NONE, query, update, NULL, &error)) {
+        ogs_error("[ocs] MongoDB reserve voice swap session failed: %s",
+                error.message);
+        ogs_thread_mutex_unlock(&ctx->db_lock);
+        bson_destroy(query);
+        bson_destroy(update);
+        return OGS_ERROR;
+    }
+
+    ogs_thread_mutex_unlock(&ctx->db_lock);
+
+    bson_destroy(query);
+    bson_destroy(update);
+
+    if (out_granted) *out_granted = actual_grant;
+
+    ogs_info("[ocs] reserve_voice_swap_session imsi=%s "
+             "old_remaining=%ld new_grant=%ld actual_grant=%ld delta=%ld "
+             "new_reserved=%ld new_available=%ld",
+            imsi, (long)old_remaining, (long)new_grant_seconds,
+            (long)actual_grant, (long)delta,
+            (long)(voice_reserved + delta),
+            (long)(voice_available - delta));
+
+    return OGS_OK;
+}
+
+/*
+ * Rollback helpers for CCR-U compensation.
+ * These reverse the exact delta produced by a successful forward step.
+ * They use $inc with the negated delta, NOT absolute value overwrite,
+ * so concurrent sessions are not affected.
+ */
+
+/* Reverse ocs_db_update_ro_session_used: $inc used_seconds -= add_used_seconds */
+int ocs_db_rollback_ro_session_used(const char *session_id,
+        uint64_t add_used_seconds)
+{
+    ocs_context_t *ctx = ocs_self();
+    bson_t *query = NULL;
+    bson_t *update = NULL;
+    bson_error_t error;
+
+    if (!db_state.initialized) return OGS_OK;
+    if (!session_id) return OGS_ERROR;
+
+    query = BCON_NEW("session_id", BCON_UTF8(session_id));
+    update = BCON_NEW(
+            "$inc",
+            "{",
+                "used_seconds", BCON_INT64(-(int64_t)add_used_seconds),
+            "}");
+
+    ogs_thread_mutex_lock(&ctx->db_lock);
+    if (!mongoc_collection_update(
+            (mongoc_collection_t *)db_state.collection.session,
+            MONGOC_UPDATE_NONE, query, update, NULL, &error)) {
+        ogs_error("[ocs] rollback ro session used failed: %s", error.message);
+        ogs_thread_mutex_unlock(&ctx->db_lock);
+        bson_destroy(query);
+        bson_destroy(update);
+        return OGS_ERROR;
+    }
+    ogs_thread_mutex_unlock(&ctx->db_lock);
+
+    bson_destroy(query);
+    bson_destroy(update);
+    return OGS_OK;
+}
+
+/* Reverse ocs_db_debit_voice: $inc voice_used -= used, voice_reserved += used */
+int ocs_db_rollback_voice_debit(const char *imsi, int64_t used_seconds)
+{
+    ocs_context_t *ctx = ocs_self();
+    bson_t *query = NULL;
+    bson_t *update = NULL;
+    bson_error_t error;
+
+    if (!db_state.initialized) return OGS_OK;
+    if (!imsi) return OGS_ERROR;
+
+    query = BCON_NEW("imsi", BCON_UTF8(imsi));
+    update = BCON_NEW(
+            "$inc",
+            "{",
+                "voice_used", BCON_INT64(-used_seconds),
+                "voice_reserved", BCON_INT64(used_seconds),
+            "}");
+
+    ogs_thread_mutex_lock(&ctx->db_lock);
+    if (!mongoc_collection_update(
+            (mongoc_collection_t *)db_state.collection.balance,
+            MONGOC_UPDATE_NONE, query, update, NULL, &error)) {
+        ogs_error("[ocs] rollback voice debit failed: %s", error.message);
+        ogs_thread_mutex_unlock(&ctx->db_lock);
+        bson_destroy(query);
+        bson_destroy(update);
+        return OGS_ERROR;
+    }
+    ogs_thread_mutex_unlock(&ctx->db_lock);
+
+    bson_destroy(query);
+    bson_destroy(update);
+    return OGS_OK;
+}
+
+/* Reverse ocs_db_reserve_voice_swap_session:
+ * $inc voice_reserved -= delta, voice_available += delta
+ * Uses the IMSI from the request context. */
+int ocs_db_rollback_voice_reservation_delta_imsi(const char *imsi,
+        int64_t delta)
+{
+    ocs_context_t *ctx = ocs_self();
+    bson_t *query = NULL;
+    bson_t *update = NULL;
+    bson_error_t error;
+
+    if (!db_state.initialized) return OGS_OK;
+    if (!imsi) return OGS_ERROR;
+    if (delta == 0) return OGS_OK;
+
+    query = BCON_NEW("imsi", BCON_UTF8(imsi));
+    update = BCON_NEW(
+            "$inc",
+            "{",
+                "voice_reserved", BCON_INT64(-delta),
+                "voice_available", BCON_INT64(delta),
+            "}");
+
+    ogs_thread_mutex_lock(&ctx->db_lock);
+    if (!mongoc_collection_update(
+            (mongoc_collection_t *)db_state.collection.balance,
+            MONGOC_UPDATE_NONE, query, update, NULL, &error)) {
+        ogs_error("[ocs] rollback voice reservation delta failed: %s",
+                error.message);
+        ogs_thread_mutex_unlock(&ctx->db_lock);
+        bson_destroy(query);
+        bson_destroy(update);
+        return OGS_ERROR;
+    }
+    ogs_thread_mutex_unlock(&ctx->db_lock);
+
+    bson_destroy(query);
+    bson_destroy(update);
+    return OGS_OK;
+}
+
+/* Restore ocs_db_update_ro_session_granted to previous values.
+ * Sets granted_seconds and current_reservation back to old_granted. */
+int ocs_db_restore_ro_session_granted(const char *session_id,
+        int64_t old_granted)
+{
+    ocs_context_t *ctx = ocs_self();
+    bson_t *query = NULL;
+    bson_t *update = NULL;
+    bson_error_t error;
+
+    if (!db_state.initialized) return OGS_OK;
+    if (!session_id) return OGS_ERROR;
+
+    query = BCON_NEW("session_id", BCON_UTF8(session_id));
+    update = BCON_NEW(
+            "$set",
+            "{",
+                "granted_seconds", BCON_INT64(old_granted),
+                "current_reservation", BCON_INT64(old_granted),
+            "}");
+
+    ogs_thread_mutex_lock(&ctx->db_lock);
+    if (!mongoc_collection_update(
+            (mongoc_collection_t *)db_state.collection.session,
+            MONGOC_UPDATE_NONE, query, update, NULL, &error)) {
+        ogs_error("[ocs] restore ro session granted failed: %s", error.message);
+        ogs_thread_mutex_unlock(&ctx->db_lock);
+        bson_destroy(query);
+        bson_destroy(update);
+        return OGS_ERROR;
+    }
+    ogs_thread_mutex_unlock(&ctx->db_lock);
+
+    bson_destroy(query);
+    bson_destroy(update);
+    return OGS_OK;
+}
+
+/*
+ * CCR-T compensation helpers.
+ * Reverse the exact delta from a successful forward step.
+ * Safe for multi-session: use $inc with negated delta, not absolute overwrite.
+ */
+
+/* Reverse ocs_db_debit_voice: $inc voice_used -= used, voice_reserved += used */
+int ocs_db_rollback_voice_debit_ct(const char *imsi, int64_t used_seconds)
+{
+    ocs_context_t *ctx = ocs_self();
+    bson_t *query = NULL;
+    bson_t *update = NULL;
+    bson_error_t error;
+
+    if (!db_state.initialized) return OGS_OK;
+    if (!imsi) return OGS_ERROR;
+    if (used_seconds == 0) return OGS_OK;
+
+    query = BCON_NEW("imsi", BCON_UTF8(imsi));
+    update = BCON_NEW(
+            "$inc",
+            "{",
+                "voice_used", BCON_INT64(-used_seconds),
+                "voice_reserved", BCON_INT64(used_seconds),
+            "}");
+
+    ogs_thread_mutex_lock(&ctx->db_lock);
+    if (!mongoc_collection_update(
+            (mongoc_collection_t *)db_state.collection.balance,
+            MONGOC_UPDATE_NONE, query, update, NULL, &error)) {
+        ogs_error("[ocs] rollback voice debit CT failed: %s", error.message);
+        ogs_thread_mutex_unlock(&ctx->db_lock);
+        bson_destroy(query);
+        bson_destroy(update);
+        return OGS_ERROR;
+    }
+    ogs_thread_mutex_unlock(&ctx->db_lock);
+
+    bson_destroy(query);
+    bson_destroy(update);
+    return OGS_OK;
+}
+
+/* Reverse ocs_db_release_voice_reservation:
+ * $inc voice_reserved += released, voice_available -= released */
+int ocs_db_rollback_voice_release(const char *imsi, int64_t released_seconds)
+{
+    ocs_context_t *ctx = ocs_self();
+    bson_t *query = NULL;
+    bson_t *update = NULL;
+    bson_error_t error;
+
+    if (!db_state.initialized) return OGS_OK;
+    if (!imsi) return OGS_ERROR;
+    if (released_seconds == 0) return OGS_OK;
+
+    query = BCON_NEW("imsi", BCON_UTF8(imsi));
+    update = BCON_NEW(
+            "$inc",
+            "{",
+                "voice_reserved", BCON_INT64(released_seconds),
+                "voice_available", BCON_INT64(-released_seconds),
+            "}");
+
+    ogs_thread_mutex_lock(&ctx->db_lock);
+    if (!mongoc_collection_update(
+            (mongoc_collection_t *)db_state.collection.balance,
+            MONGOC_UPDATE_NONE, query, update, NULL, &error)) {
+        ogs_error("[ocs] rollback voice release failed: %s", error.message);
+        ogs_thread_mutex_unlock(&ctx->db_lock);
+        bson_destroy(query);
+        bson_destroy(update);
+        return OGS_ERROR;
+    }
+    ogs_thread_mutex_unlock(&ctx->db_lock);
+
+    bson_destroy(query);
+    bson_destroy(update);
+    return OGS_OK;
+}
+
+/* Reopen a voice reservation: set state=active (CAS: only if currently closed) */
+int ocs_db_reopen_voice_reservation(const char *session_id)
+{
+    ocs_context_t *ctx = ocs_self();
+    bson_t *query = NULL;
+    bson_t *update = NULL;
+    bson_error_t error;
+
+    if (!db_state.initialized) return OGS_OK;
+    if (!session_id) return OGS_ERROR;
+
+    query = BCON_NEW(
+            "session_id", BCON_UTF8(session_id),
+            "interface_type", BCON_UTF8("ro"),
+            "state", BCON_UTF8("closed"));
+    update = BCON_NEW(
+            "$set",
+            "{",
+                "state", BCON_UTF8("active"),
+            "}");
+
+    ogs_thread_mutex_lock(&ctx->db_lock);
+    if (!mongoc_collection_update(
+            (mongoc_collection_t *)db_state.collection.reservation,
+            MONGOC_UPDATE_NONE, query, update, NULL, &error)) {
+        ogs_error("[ocs] reopen voice reservation failed: %s", error.message);
+        ogs_thread_mutex_unlock(&ctx->db_lock);
+        bson_destroy(query);
+        bson_destroy(update);
+        return OGS_ERROR;
+    }
+    ogs_thread_mutex_unlock(&ctx->db_lock);
+
+    bson_destroy(query);
+    bson_destroy(update);
+    return OGS_OK;
+}
+
+int ocs_db_insert_usage(const char *session_id, const char *imsi,
+        const char *apn, int cc_request_type, int cc_request_number,
+        uint64_t input_octets, uint64_t output_octets, uint64_t total_octets,
+        const char *charging_type)
+{
+    ocs_context_t *ctx = ocs_self();
+    bson_t *doc = NULL;
+    bson_error_t error;
+    char timestamp[32];
+    const char *type_str;
+    int charged;
+
+    if (!db_state.initialized) return OGS_OK;
+
+    get_iso8601(timestamp, sizeof(timestamp));
+
+    type_str = (cc_request_type == 3) ? "TERMINATION" : "UPDATE";
+    charged = (charging_type && !strcmp(charging_type, "data_volume")) ? 1 : 0;
+
+    doc = BCON_NEW(
+            "session_id", BCON_UTF8(session_id ? session_id : ""),
+            "imsi", BCON_UTF8(imsi ? imsi : ""),
+            "apn", BCON_UTF8(apn ? apn : ""),
+            "cc_request_type", BCON_UTF8(type_str),
+            "cc_request_number", BCON_INT32(cc_request_number),
+            "input_octets", BCON_INT64((int64_t)input_octets),
+            "output_octets", BCON_INT64((int64_t)output_octets),
+            "total_octets", BCON_INT64((int64_t)total_octets),
+            "charging_type", BCON_UTF8(charging_type ? charging_type : ""),
+            "charged", BCON_BOOL(charged),
+            "created_at", BCON_UTF8(timestamp));
+
+    ogs_thread_mutex_lock(&ctx->db_lock);
+    if (!mongoc_collection_insert(
+            (mongoc_collection_t *)db_state.collection.usage,
+            MONGOC_INSERT_NONE, doc, NULL, &error)) {
+        ogs_error("[ocs] MongoDB insert usage failed: %s", error.message);
+    }
+    ogs_thread_mutex_unlock(&ctx->db_lock);
+
+    bson_destroy(doc);
+    return OGS_OK;
+}
+
+int ocs_db_usage_exists(const char *session_id, int cc_request_type,
+        int cc_request_number)
+{
+    ocs_context_t *ctx = ocs_self();
+    bson_t *query = NULL;
+    bson_t *opts = NULL;
+    mongoc_cursor_t *cursor = NULL;
+    const bson_t *doc = NULL;
+    const char *type_str;
+    int found = 0;
+
+    if (!db_state.initialized) return OGS_ERROR;
+    if (!session_id) return OGS_ERROR;
+
+    type_str = (cc_request_type == 3) ? "TERMINATION" : "UPDATE";
+
+    query = BCON_NEW(
+            "session_id", BCON_UTF8(session_id),
+            "cc_request_type", BCON_UTF8(type_str),
+            "cc_request_number", BCON_INT32(cc_request_number));
+    opts = BCON_NEW("limit", BCON_INT64(1),
+            "projection", "{", "_id", BCON_INT32(1), "}");
+
+    ogs_thread_mutex_lock(&ctx->db_lock);
+    cursor = mongoc_collection_find_with_opts(
+            (mongoc_collection_t *)db_state.collection.usage,
+            query, opts, NULL);
+
+    if (mongoc_cursor_next(cursor, &doc))
+        found = 1;
+
+    mongoc_cursor_destroy(cursor);
+    ogs_thread_mutex_unlock(&ctx->db_lock);
+
+    bson_destroy(query);
+    bson_destroy(opts);
+
+    return found ? OGS_OK : OGS_ERROR;
+}
+
+int ocs_db_find_cached_cca(const char *session_id, int cc_request_type,
+        int cc_request_number, ocs_db_cached_cca_t *cached)
+{
+    ocs_context_t *ctx = ocs_self();
+    bson_t *query = NULL;
+    bson_t *opts = NULL;
+    mongoc_cursor_t *cursor = NULL;
+    const bson_t *doc = NULL;
+    bson_iter_t iter;
+    const char *type_str;
+    int found = 0;
+
+    if (!db_state.initialized) return OGS_ERROR;
+    if (!session_id || !cached) return OGS_ERROR;
+
+    memset(cached, 0, sizeof(ocs_db_cached_cca_t));
+
+    type_str = (cc_request_type == 3) ? "TERMINATION" : "UPDATE";
+
+    query = BCON_NEW(
+            "session_id", BCON_UTF8(session_id),
+            "cc_request_type", BCON_UTF8(type_str),
+            "cc_request_number", BCON_INT32(cc_request_number));
+    opts = BCON_NEW("limit", BCON_INT64(1));
+
+    ogs_thread_mutex_lock(&ctx->db_lock);
+    cursor = mongoc_collection_find_with_opts(
+            (mongoc_collection_t *)db_state.collection.usage,
+            query, opts, NULL);
+
+    if (mongoc_cursor_next(cursor, &doc)) {
+        if (bson_iter_init_find(&iter, doc, "result_code") &&
+            BSON_ITER_HOLDS_INT32(&iter))
+            cached->result_code = bson_iter_int32(&iter);
+        if (bson_iter_init_find(&iter, doc, "granted_octets") &&
+            BSON_ITER_HOLDS_INT64(&iter))
+            cached->granted_octets = (uint64_t)bson_iter_int64(&iter);
+        if (bson_iter_init_find(&iter, doc, "validity_time") &&
+            BSON_ITER_HOLDS_INT32(&iter))
+            cached->validity_time = (uint32_t)bson_iter_int32(&iter);
+        if (bson_iter_init_find(&iter, doc, "charging_type") &&
+            BSON_ITER_HOLDS_UTF8(&iter))
+            ogs_cpystrn(cached->charging_type,
+                    bson_iter_utf8(&iter, NULL),
+                    sizeof(cached->charging_type));
+        if (bson_iter_init_find(&iter, doc, "charged") &&
+            BSON_ITER_HOLDS_BOOL(&iter))
+            cached->charged = bson_iter_bool(&iter) ? 1 : 0;
+        if (bson_iter_init_find(&iter, doc, "final_unit") &&
+            BSON_ITER_HOLDS_BOOL(&iter))
+            cached->final_unit = bson_iter_bool(&iter) ? 1 : 0;
+        if (bson_iter_init_find(&iter, doc, "final_unit_action") &&
+            BSON_ITER_HOLDS_INT32(&iter))
+            cached->final_unit_action = bson_iter_int32(&iter);
+
+        /* Consider found only if result_code was saved */
+        if (cached->result_code > 0)
+            found = 1;
+    }
+    mongoc_cursor_destroy(cursor);
+    ogs_thread_mutex_unlock(&ctx->db_lock);
+
+    bson_destroy(query);
+    bson_destroy(opts);
+
+    return found ? OGS_OK : OGS_ERROR;
+}
+
+int ocs_db_insert_usage_with_cca(const char *session_id, const char *imsi,
+        const char *apn, int cc_request_type, int cc_request_number,
+        uint64_t input_octets, uint64_t output_octets, uint64_t total_octets,
+        const char *charging_type,
+        int result_code, uint64_t granted_octets, uint32_t validity_time,
+        int final_unit, int final_unit_action,
+        int rating_group, int service_identifier, const char *tariff_rule_id)
+{
+    ocs_context_t *ctx = ocs_self();
+    bson_t *doc = NULL;
+    bson_error_t error;
+    char timestamp[32];
+    const char *type_str;
+    int charged;
+
+    if (!db_state.initialized) return OGS_OK;
+
+    get_iso8601(timestamp, sizeof(timestamp));
+
+    type_str = (cc_request_type == 3) ? "TERMINATION" : "UPDATE";
+    charged = (charging_type && !strcmp(charging_type, "data_volume")) ? 1 : 0;
+
+    doc = BCON_NEW(
+            "session_id", BCON_UTF8(session_id ? session_id : ""),
+            "imsi", BCON_UTF8(imsi ? imsi : ""),
+            "apn", BCON_UTF8(apn ? apn : ""),
+            "cc_request_type", BCON_UTF8(type_str),
+            "cc_request_number", BCON_INT32(cc_request_number),
+            "input_octets", BCON_INT64((int64_t)input_octets),
+            "output_octets", BCON_INT64((int64_t)output_octets),
+            "total_octets", BCON_INT64((int64_t)total_octets),
+            "charging_type", BCON_UTF8(charging_type ? charging_type : ""),
+            "charged", BCON_BOOL(charged),
+            "result_code", BCON_INT32(result_code),
+            "granted_octets", BCON_INT64((int64_t)granted_octets),
+            "validity_time", BCON_INT32((int32_t)validity_time),
+            "final_unit", BCON_BOOL(final_unit ? true : false),
+            "final_unit_action", BCON_INT32(final_unit_action),
+            "rating_group", BCON_INT64(rating_group),
+            "service_identifier", BCON_INT64(service_identifier),
+            "tariff_rule_id", BCON_UTF8(tariff_rule_id ? tariff_rule_id : ""),
+            "created_at", BCON_UTF8(timestamp));
+
+    ogs_thread_mutex_lock(&ctx->db_lock);
+    if (!mongoc_collection_insert(
+            (mongoc_collection_t *)db_state.collection.usage,
+            MONGOC_INSERT_NONE, doc, NULL, &error)) {
+        /* E11000 = duplicate key error → exact duplicate, idempotent */
+        if (error.code == MONGOC_ERROR_DUPLICATE_KEY) {
+            ogs_debug("[ocs] insert_usage_with_cca duplicate: "
+                     "session=%s type=%s req_num=%d",
+                    session_id, type_str, cc_request_number);
+            ogs_thread_mutex_unlock(&ctx->db_lock);
+            bson_destroy(doc);
+            return OCS_DB_INSERT_DUPLICATE;
+        }
+        ogs_error("[ocs] MongoDB insert usage with CCA failed: %s",
+                error.message);
+        ogs_thread_mutex_unlock(&ctx->db_lock);
+        bson_destroy(doc);
+        return OCS_DB_INSERT_ERROR;
+    }
+    ogs_thread_mutex_unlock(&ctx->db_lock);
+
+    bson_destroy(doc);
+    return OCS_DB_INSERT_OK;
+}
+
+int ocs_db_debit_balance_by_imsi(const char *imsi, uint64_t used_octets,
+        int64_t *new_available, int *exhausted)
+{
+    ocs_context_t *ctx = ocs_self();
+    bson_t *query = NULL;
+    bson_t *update = NULL;
+    bson_t *opts = NULL;
+    mongoc_cursor_t *cursor = NULL;
+    const bson_t *doc = NULL;
+    bson_iter_t iter;
+    bson_error_t error;
+    char timestamp[32];
+
+    int64_t current_available = 0;
+    int64_t current_used = 0;
+    int64_t actual_debit = 0;
+    int64_t after_available = 0;
+    int64_t after_used = 0;
+
+    if (!db_state.initialized) return OGS_ERROR;
+    if (!imsi || !new_available || !exhausted) return OGS_ERROR;
+
+    *new_available = 0;
+    *exhausted = 0;
+
+    get_iso8601(timestamp, sizeof(timestamp));
+
+    /* Step 1: Read current balance */
+    query = BCON_NEW("imsi", BCON_UTF8(imsi));
+    opts = BCON_NEW("limit", BCON_INT64(1));
+
+    ogs_thread_mutex_lock(&ctx->db_lock);
+    cursor = mongoc_collection_find_with_opts(
+            (mongoc_collection_t *)db_state.collection.balance,
+            query, opts, NULL);
+
+    if (mongoc_cursor_next(cursor, &doc)) {
+        if (bson_iter_init_find(&iter, doc, "data_available") &&
+            BSON_ITER_HOLDS_INT64(&iter))
+            current_available = bson_iter_int64(&iter);
+        if (bson_iter_init_find(&iter, doc, "data_used") &&
+            BSON_ITER_HOLDS_INT64(&iter))
+            current_used = bson_iter_int64(&iter);
+    }
+    mongoc_cursor_destroy(cursor);
+    bson_destroy(query);
+    bson_destroy(opts);
+
+    /* Step 2: Calculate actual deduction */
+    if (current_available <= 0) {
+        actual_debit = 0;
+    } else if ((int64_t)used_octets <= current_available) {
+        actual_debit = (int64_t)used_octets;
+    } else {
+        actual_debit = current_available;
+    }
+
+    after_used = current_used + actual_debit;
+    after_available = current_available - actual_debit;
+    if (after_available < 0) after_available = 0;
+
+    /* Step 3: Update balance in MongoDB */
+    query = BCON_NEW("imsi", BCON_UTF8(imsi));
+    update = BCON_NEW(
+            "$set",
+            "{",
+                "data_used", BCON_INT64(after_used),
+                "data_available", BCON_INT64(after_available),
+                "updated_at", BCON_UTF8(timestamp),
+            "}",
+            "$inc",
+            "{",
+                "version", BCON_INT64(1),
+            "}");
+
+    if (!mongoc_collection_update(
+            (mongoc_collection_t *)db_state.collection.balance,
+            MONGOC_UPDATE_NONE, query, update, NULL, &error)) {
+        ogs_error("[ocs] MongoDB debit balance failed: %s", error.message);
+        ogs_thread_mutex_unlock(&ctx->db_lock);
+        bson_destroy(query);
+        bson_destroy(update);
+        return OGS_ERROR;
+    }
+    ogs_thread_mutex_unlock(&ctx->db_lock);
+
+    bson_destroy(query);
+    bson_destroy(update);
+
+    *new_available = after_available;
+    *exhausted = (after_available <= 0) ? 1 : 0;
+
+    ogs_info("[ocs] debit imsi=%s used_octets=%lu "
+             "before_available=%ld after_available=%ld exhausted=%d",
+            imsi, (unsigned long)used_octets,
+            (long)current_available, (long)after_available, *exhausted);
+
+    return OGS_OK;
+}
+
+/*
+ * Find an existing reservation for the given grant request key.
+ * Used for CCR-I idempotency check.
+ */
+int ocs_db_find_reservation_by_grant_request(
+        const char *session_id, const char *apn,
+        const char *grant_cc_request_type, int grant_cc_request_number,
+        int64_t *granted_octets, int *final_unit, int *final_unit_action,
+        uint32_t *validity_time)
+{
+    ocs_context_t *ctx = ocs_self();
+    bson_t *query = NULL;
+    bson_t *opts = NULL;
+    mongoc_cursor_t *cursor = NULL;
+    const bson_t *doc = NULL;
+    bson_iter_t iter;
+    int found = 0;
+
+    if (!db_state.initialized) return OGS_ERROR;
+    if (!session_id || !apn || !grant_cc_request_type) return OGS_ERROR;
+    if (!granted_octets || !final_unit || !final_unit_action || !validity_time)
+        return OGS_ERROR;
+
+    *granted_octets = 0;
+    *final_unit = 0;
+    *final_unit_action = 0;
+    *validity_time = 0;
+
+    query = BCON_NEW(
+            "session_id", BCON_UTF8(session_id),
+            "apn", BCON_UTF8(apn),
+            "grant_cc_request_type", BCON_UTF8(grant_cc_request_type),
+            "grant_cc_request_number", BCON_INT32(grant_cc_request_number));
+    opts = BCON_NEW("limit", BCON_INT64(1));
+
+    ogs_thread_mutex_lock(&ctx->db_lock);
+    cursor = mongoc_collection_find_with_opts(
+            (mongoc_collection_t *)db_state.collection.reservation,
+            query, opts, NULL);
+
+    if (mongoc_cursor_next(cursor, &doc)) {
+        if (bson_iter_init_find(&iter, doc, "granted_octets") &&
+            BSON_ITER_HOLDS_INT64(&iter))
+            *granted_octets = bson_iter_int64(&iter);
+        if (bson_iter_init_find(&iter, doc, "final_unit") &&
+            BSON_ITER_HOLDS_BOOL(&iter))
+            *final_unit = bson_iter_bool(&iter) ? 1 : 0;
+        if (bson_iter_init_find(&iter, doc, "final_unit_action") &&
+            BSON_ITER_HOLDS_INT32(&iter))
+            *final_unit_action = bson_iter_int32(&iter);
+        if (bson_iter_init_find(&iter, doc, "validity_time") &&
+            BSON_ITER_HOLDS_INT32(&iter))
+            *validity_time = (uint32_t)bson_iter_int32(&iter);
+        found = 1;
+    }
+    mongoc_cursor_destroy(cursor);
+    ogs_thread_mutex_unlock(&ctx->db_lock);
+
+    bson_destroy(query);
+    bson_destroy(opts);
+
+    return found ? OGS_OK : OGS_ERROR;
+}
+
+/*
+ * Find Ro session by session_id.
+ * Returns OGS_OK if found, OGS_ERROR if not.
+ */
+int ocs_db_find_ro_session(const char *session_id,
+        ocs_db_session_t *out)
+{
+    ocs_context_t *ctx = ocs_self();
+    bson_t *query = NULL;
+    bson_t *opts = NULL;
+    mongoc_cursor_t *cursor = NULL;
+    const bson_t *doc = NULL;
+    bson_iter_t iter;
+    int found = 0;
+
+    if (!db_state.initialized) return OGS_ERROR;
+    if (!session_id || !out) return OGS_ERROR;
+
+    memset(out, 0, sizeof(*out));
+
+    query = BCON_NEW("session_id", BCON_UTF8(session_id));
+    opts = BCON_NEW("limit", BCON_INT64(1));
+
+    ogs_thread_mutex_lock(&ctx->db_lock);
+    cursor = mongoc_collection_find_with_opts(
+            (mongoc_collection_t *)db_state.collection.session,
+            query, opts, NULL);
+
+    if (mongoc_cursor_next(cursor, &doc)) {
+        if (bson_iter_init_find(&iter, doc, "state") &&
+            BSON_ITER_HOLDS_UTF8(&iter))
+            ogs_cpystrn(out->state, bson_iter_utf8(&iter, NULL),
+                    sizeof(out->state));
+        if (bson_iter_init_find(&iter, doc, "session_id") &&
+            BSON_ITER_HOLDS_UTF8(&iter))
+            ogs_cpystrn(out->session_id, bson_iter_utf8(&iter, NULL),
+                    sizeof(out->session_id));
+        if (bson_iter_init_find(&iter, doc, "interface_type") &&
+            BSON_ITER_HOLDS_UTF8(&iter))
+            ogs_cpystrn(out->interface_type, bson_iter_utf8(&iter, NULL),
+                    sizeof(out->interface_type));
+        if (bson_iter_init_find(&iter, doc, "granted_seconds") &&
+            BSON_ITER_HOLDS_INT64(&iter))
+            out->granted_seconds = bson_iter_int64(&iter);
+        if (bson_iter_init_find(&iter, doc, "used_seconds") &&
+            BSON_ITER_HOLDS_INT64(&iter))
+            out->used_seconds = bson_iter_int64(&iter);
+        if (bson_iter_init_find(&iter, doc, "current_reservation") &&
+            BSON_ITER_HOLDS_INT64(&iter))
+            out->current_reservation = bson_iter_int64(&iter);
+        found = 1;
+    }
+    mongoc_cursor_destroy(cursor);
+    ogs_thread_mutex_unlock(&ctx->db_lock);
+
+    bson_destroy(query);
+    bson_destroy(opts);
+
+    return found ? OGS_OK : OGS_ERROR;
+}
+
+/*
+ * Find Ro voice reservation by session_id + cc_request_type + cc_request_number.
+ * Ro reservations use cc_request_type/cc_request_number (not grant_ prefix).
+ * Returns OGS_OK if found, OGS_ERROR if not.
+ */
+int ocs_db_find_ro_reservation(const char *session_id,
+        const char *cc_request_type, int cc_request_number,
+        int64_t *granted_seconds, int *final_unit, int *final_unit_action,
+        uint32_t *validity_time)
+{
+    ocs_context_t *ctx = ocs_self();
+    bson_t *query = NULL;
+    bson_t *opts = NULL;
+    mongoc_cursor_t *cursor = NULL;
+    const bson_t *doc = NULL;
+    bson_iter_t iter;
+    int found = 0;
+
+    if (!db_state.initialized) return OGS_ERROR;
+    if (!session_id || !cc_request_type) return OGS_ERROR;
+    if (!granted_seconds || !final_unit || !final_unit_action || !validity_time)
+        return OGS_ERROR;
+
+    *granted_seconds = 0;
+    *final_unit = 0;
+    *final_unit_action = 0;
+    *validity_time = 0;
+
+    query = BCON_NEW(
+            "session_id", BCON_UTF8(session_id),
+            "interface_type", BCON_UTF8("ro"),
+            "cc_request_type", BCON_UTF8(cc_request_type),
+            "cc_request_number", BCON_INT32(cc_request_number));
+    opts = BCON_NEW("limit", BCON_INT64(1));
+
+    ogs_thread_mutex_lock(&ctx->db_lock);
+    cursor = mongoc_collection_find_with_opts(
+            (mongoc_collection_t *)db_state.collection.reservation,
+            query, opts, NULL);
+
+    if (mongoc_cursor_next(cursor, &doc)) {
+        if (bson_iter_init_find(&iter, doc, "granted") &&
+            BSON_ITER_HOLDS_INT64(&iter))
+            *granted_seconds = bson_iter_int64(&iter);
+        if (bson_iter_init_find(&iter, doc, "final_unit") &&
+            BSON_ITER_HOLDS_BOOL(&iter))
+            *final_unit = bson_iter_bool(&iter) ? 1 : 0;
+        if (bson_iter_init_find(&iter, doc, "final_unit_action") &&
+            BSON_ITER_HOLDS_INT32(&iter))
+            *final_unit_action = bson_iter_int32(&iter);
+        if (bson_iter_init_find(&iter, doc, "validity_time") &&
+            BSON_ITER_HOLDS_INT32(&iter))
+            *validity_time = (uint32_t)bson_iter_int32(&iter);
+        found = 1;
+    }
+    mongoc_cursor_destroy(cursor);
+    ogs_thread_mutex_unlock(&ctx->db_lock);
+
+    bson_destroy(query);
+    bson_destroy(opts);
+
+    return found ? OGS_OK : OGS_ERROR;
+}
+
+/*
+ * Reserve quota: move grant_octets from data_available to data_reserved.
+ * Creates a new reservation document with state=active.
+ */
+int ocs_db_reserve_quota(const char *session_id, const char *imsi,
+        const char *apn, const char *grant_cc_request_type,
+        int grant_cc_request_number,
+        int64_t grant_octets, int result_code, int32_t validity_time,
+        int final_unit, int final_unit_action,
+        int64_t *before_available, int64_t *after_available,
+        int rating_group, int service_identifier, const char *tariff_rule_id)
+{
+    ocs_context_t *ctx = ocs_self();
+    bson_t *query = NULL;
+    bson_t *update = NULL;
+    bson_t *opts = NULL;
+    bson_t *doc = NULL;
+    mongoc_cursor_t *cursor = NULL;
+    const bson_t *rdoc = NULL;
+    bson_iter_t iter;
+    bson_error_t error;
+    char timestamp[32];
+
+    int64_t current_available = 0;
+    int64_t actual_grant = 0;
+    int64_t new_available = 0;
+
+    if (!db_state.initialized) return OGS_ERROR;
+    if (!session_id || !imsi || !apn || !grant_cc_request_type) return OGS_ERROR;
+    if (before_available) *before_available = 0;
+    if (after_available) *after_available = 0;
+
+    /* If grant is 0, nothing to reserve */
+    if (grant_octets <= 0) return OGS_OK;
+
+    get_iso8601(timestamp, sizeof(timestamp));
+
+    /* Read current balance */
+    query = BCON_NEW("imsi", BCON_UTF8(imsi));
+    opts = BCON_NEW("limit", BCON_INT64(1));
+
+    ogs_thread_mutex_lock(&ctx->db_lock);
+    cursor = mongoc_collection_find_with_opts(
+            (mongoc_collection_t *)db_state.collection.balance,
+            query, opts, NULL);
+
+    if (mongoc_cursor_next(cursor, &rdoc)) {
+        if (bson_iter_init_find(&iter, rdoc, "data_available") &&
+            BSON_ITER_HOLDS_INT64(&iter))
+            current_available = bson_iter_int64(&iter);
+    }
+    mongoc_cursor_destroy(cursor);
+    bson_destroy(query);
+    bson_destroy(opts);
+
+    if (before_available) *before_available = current_available;
+
+    /* Cap grant at available balance */
+    if (grant_octets > current_available)
+        actual_grant = current_available;
+    else
+        actual_grant = grant_octets;
+
+    if (actual_grant <= 0) {
+        ogs_warn("[ocs] reserve_quota imsi=%s session=%s "
+                 "no available balance (available=%ld)",
+                imsi, session_id, (long)current_available);
+        ogs_thread_mutex_unlock(&ctx->db_lock);
+        return OGS_ERROR;
+    }
+
+    new_available = current_available - actual_grant;
+
+    /* Update balance: data_reserved += actual_grant, data_available -= actual_grant */
+    query = BCON_NEW("imsi", BCON_UTF8(imsi));
+    update = BCON_NEW(
+            "$inc",
+            "{",
+                "data_reserved", BCON_INT64(actual_grant),
+                "data_available", BCON_INT64(-actual_grant),
+                "version", BCON_INT64(1),
+            "}",
+            "$set",
+            "{",
+                "updated_at", BCON_UTF8(timestamp),
+            "}");
+
+    if (!mongoc_collection_update(
+            (mongoc_collection_t *)db_state.collection.balance,
+            MONGOC_UPDATE_NONE, query, update, NULL, &error)) {
+        ogs_error("[ocs] reserve_quota balance update failed: %s",
+                error.message);
+        ogs_thread_mutex_unlock(&ctx->db_lock);
+        bson_destroy(query);
+        bson_destroy(update);
+        return OGS_ERROR;
+    }
+    bson_destroy(query);
+    bson_destroy(update);
+
+    /* NOTE: db_lock held across balance update + reservation insert
+     * to prevent concurrent CCR-I from double-reserving. */
+
+    /* Insert reservation document */
+    doc = BCON_NEW(
+            "session_id", BCON_UTF8(session_id),
+            "imsi", BCON_UTF8(imsi),
+            "apn", BCON_UTF8(apn),
+            "charging_type", BCON_UTF8("data_volume"),
+            "grant_cc_request_type", BCON_UTF8(grant_cc_request_type),
+            "grant_cc_request_number", BCON_INT32(grant_cc_request_number),
+            "reserved_octets", BCON_INT64(actual_grant),
+            "used_octets", BCON_INT64(0),
+            "released_octets", BCON_INT64(0),
+            "overuse_octets", BCON_INT64(0),
+            "result_code", BCON_INT32(result_code),
+            "granted_octets", BCON_INT64(actual_grant),
+            "validity_time", BCON_INT32(validity_time),
+            "final_unit", BCON_BOOL(final_unit ? true : false),
+            "final_unit_action", BCON_INT32(final_unit_action),
+            "rating_group", BCON_INT64(rating_group),
+            "service_identifier", BCON_INT64(service_identifier),
+            "tariff_rule_id", BCON_UTF8(tariff_rule_id ? tariff_rule_id : ""),
+            "state", BCON_UTF8("active"),
+            "created_at", BCON_UTF8(timestamp),
+            "updated_at", BCON_UTF8(timestamp),
+            "settled_at", BCON_NULL,
+            "closed_at", BCON_NULL);
+
+    if (!mongoc_collection_insert(
+            (mongoc_collection_t *)db_state.collection.reservation,
+            MONGOC_INSERT_NONE, doc, NULL, &error)) {
+        /*
+         * Reservation insert failed. Two cases:
+         *
+         * 1. E11000 duplicate key: exact duplicate reservation exists.
+         *    Rollback balance reservation, then caller can replay.
+         *
+         * 2. Real DB error: rollback balance reservation, return error.
+         */
+        if (error.code == MONGOC_ERROR_DUPLICATE_KEY) {
+            ogs_warn("[ocs] reserve_quota duplicate reservation: "
+                     "session=%s apn=%s type=%s req_num=%d — rolling back balance",
+                    session_id, apn, grant_cc_request_type,
+                    grant_cc_request_number);
+            /* Rollback: data_reserved -= actual_grant, data_available += actual_grant */
+            bson_t *rb_query = BCON_NEW("imsi", BCON_UTF8(imsi));
+            bson_t *rb_update = BCON_NEW(
+                    "$inc",
+                    "{",
+                        "data_reserved", BCON_INT64(-actual_grant),
+                        "data_available", BCON_INT64(actual_grant),
+                        "version", BCON_INT64(1),
+                    "}");
+            bson_error_t rb_error;
+            if (!mongoc_collection_update(
+                    (mongoc_collection_t *)db_state.collection.balance,
+                    MONGOC_UPDATE_NONE, rb_query, rb_update, NULL, &rb_error)) {
+                ogs_error("[ocs] reserve_quota balance rollback failed: %s "
+                         "BALANCE/RESERVATION INCONSISTENCY POSSIBLE",
+                        rb_error.message);
+            }
+            bson_destroy(rb_query);
+            bson_destroy(rb_update);
+            ogs_thread_mutex_unlock(&ctx->db_lock);
+            bson_destroy(doc);
+            return OCS_DB_INSERT_DUPLICATE;
+        } else {
+            ogs_error("[ocs] reserve_quota insert failed: %s — rolling back balance",
+                    error.message);
+            /* Rollback: data_reserved -= actual_grant, data_available += actual_grant */
+            bson_t *rb_query = BCON_NEW("imsi", BCON_UTF8(imsi));
+            bson_t *rb_update = BCON_NEW(
+                    "$inc",
+                    "{",
+                        "data_reserved", BCON_INT64(-actual_grant),
+                        "data_available", BCON_INT64(actual_grant),
+                        "version", BCON_INT64(1),
+                    "}");
+            bson_error_t rb_error;
+            if (!mongoc_collection_update(
+                    (mongoc_collection_t *)db_state.collection.balance,
+                    MONGOC_UPDATE_NONE, rb_query, rb_update, NULL, &rb_error)) {
+                ogs_error("[ocs] reserve_quota balance rollback failed: %s "
+                         "BALANCE/RESERVATION INCONSISTENCY POSSIBLE",
+                        rb_error.message);
+            }
+            bson_destroy(rb_query);
+            bson_destroy(rb_update);
+            ogs_thread_mutex_unlock(&ctx->db_lock);
+            bson_destroy(doc);
+            return OCS_DB_INSERT_ERROR;
+        }
+    }
+    ogs_thread_mutex_unlock(&ctx->db_lock);
+
+    bson_destroy(doc);
+
+    if (after_available) *after_available = new_available;
+
+    ogs_info("[ocs] reserve_quota imsi=%s session=%s apn=%s "
+             "grant=%ld before_available=%ld after_available=%ld "
+             "final_unit=%s",
+            imsi, session_id, apn,
+            (long)actual_grant,
+            (long)current_available, (long)new_available,
+            final_unit ? "true" : "false");
+
+    return OCS_DB_INSERT_OK;
+}
+
+/*
+ * Get the active reservation for a session + apn.
+ */
+int ocs_db_get_active_reservation(const char *session_id, const char *apn,
+        int64_t *reserved_octets, int64_t *used_octets)
+{
+    ocs_context_t *ctx = ocs_self();
+    bson_t *query = NULL;
+    bson_t *opts = NULL;
+    mongoc_cursor_t *cursor = NULL;
+    const bson_t *doc = NULL;
+    bson_iter_t iter;
+    int found = 0;
+
+    if (!db_state.initialized) return OGS_ERROR;
+    if (!session_id || !apn) return OGS_ERROR;
+    if (reserved_octets) *reserved_octets = 0;
+    if (used_octets) *used_octets = 0;
+
+    query = BCON_NEW(
+            "session_id", BCON_UTF8(session_id),
+            "apn", BCON_UTF8(apn),
+            "state", BCON_UTF8("active"));
+    opts = BCON_NEW(
+            "limit", BCON_INT64(1),
+            "sort", "{", "created_at", BCON_INT32(-1), "}");
+
+    ogs_thread_mutex_lock(&ctx->db_lock);
+    cursor = mongoc_collection_find_with_opts(
+            (mongoc_collection_t *)db_state.collection.reservation,
+            query, opts, NULL);
+
+    if (mongoc_cursor_next(cursor, &doc)) {
+        if (bson_iter_init_find(&iter, doc, "reserved_octets") &&
+            BSON_ITER_HOLDS_INT64(&iter)) {
+            if (reserved_octets) *reserved_octets = bson_iter_int64(&iter);
+        }
+        if (bson_iter_init_find(&iter, doc, "used_octets") &&
+            BSON_ITER_HOLDS_INT64(&iter)) {
+            if (used_octets) *used_octets = bson_iter_int64(&iter);
+        }
+        found = 1;
+    }
+    mongoc_cursor_destroy(cursor);
+    ogs_thread_mutex_unlock(&ctx->db_lock);
+
+    bson_destroy(query);
+    bson_destroy(opts);
+
+    return found ? OGS_OK : OGS_ERROR;
+}
+
+/*
+ * Settle the active reservation for a session + apn.
+ * Calculates actual debit, updates balance, marks reservation as settled.
+ */
+int ocs_db_settle_active_reservation(const char *imsi,
+        const char *session_id, const char *apn,
+        uint64_t used_octets,
+        int64_t *new_available, int *exhausted)
+{
+    ocs_context_t *ctx = ocs_self();
+    bson_t *query = NULL;
+    bson_t *update = NULL;
+    bson_t *opts = NULL;
+    mongoc_cursor_t *cursor = NULL;
+    const bson_t *doc = NULL;
+    bson_iter_t iter;
+    bson_error_t error;
+    char timestamp[32];
+
+    int64_t reserved = 0;
+    int64_t current_used = 0;
+    int64_t current_available = 0;
+    int64_t current_reserved = 0;
+    int64_t actual_debit = 0;
+    int64_t released = 0;
+    int64_t overuse = 0;
+
+    if (!db_state.initialized) return OGS_ERROR;
+    if (!imsi || !session_id || !apn) return OGS_ERROR;
+    if (new_available) *new_available = 0;
+    if (exhausted) *exhausted = 0;
+
+    get_iso8601(timestamp, sizeof(timestamp));
+
+    /* Step 1: Read active reservation */
+    query = BCON_NEW(
+            "session_id", BCON_UTF8(session_id),
+            "apn", BCON_UTF8(apn),
+            "state", BCON_UTF8("active"));
+    opts = BCON_NEW(
+            "limit", BCON_INT64(1),
+            "sort", "{", "created_at", BCON_INT32(-1), "}");
+
+    ogs_thread_mutex_lock(&ctx->db_lock);
+    cursor = mongoc_collection_find_with_opts(
+            (mongoc_collection_t *)db_state.collection.reservation,
+            query, opts, NULL);
+
+    if (mongoc_cursor_next(cursor, &doc)) {
+        if (bson_iter_init_find(&iter, doc, "reserved_octets") &&
+            BSON_ITER_HOLDS_INT64(&iter))
+            reserved = bson_iter_int64(&iter);
+    }
+    mongoc_cursor_destroy(cursor);
+    bson_destroy(query);
+    bson_destroy(opts);
+
+    if (reserved <= 0) {
+        ogs_warn("[ocs] settle_reservation imsi=%s session=%s "
+                 "no active reservation found",
+                imsi, session_id);
+        ogs_thread_mutex_unlock(&ctx->db_lock);
+        return OCS_DB_SETTLE_ALREADY_SETTLED;
+    }
+
+    /* Step 2: Calculate debit, release, overuse */
+    if ((int64_t)used_octets <= reserved) {
+        actual_debit = (int64_t)used_octets;
+        released = reserved - (int64_t)used_octets;
+        overuse = 0;
+    } else {
+        overuse = (int64_t)used_octets - reserved;
+        actual_debit = reserved;  /* will add capped overuse below */
+        released = 0;
+    }
+
+    /* Step 3: Read current balance */
+    query = BCON_NEW("imsi", BCON_UTF8(imsi));
+    opts = BCON_NEW("limit", BCON_INT64(1));
+
+    cursor = mongoc_collection_find_with_opts(
+            (mongoc_collection_t *)db_state.collection.balance,
+            query, opts, NULL);
+
+    if (mongoc_cursor_next(cursor, &doc)) {
+        if (bson_iter_init_find(&iter, doc, "data_used") &&
+            BSON_ITER_HOLDS_INT64(&iter))
+            current_used = bson_iter_int64(&iter);
+        if (bson_iter_init_find(&iter, doc, "data_reserved") &&
+            BSON_ITER_HOLDS_INT64(&iter))
+            current_reserved = bson_iter_int64(&iter);
+        if (bson_iter_init_find(&iter, doc, "data_available") &&
+            BSON_ITER_HOLDS_INT64(&iter))
+            current_available = bson_iter_int64(&iter);
+    }
+    mongoc_cursor_destroy(cursor);
+    bson_destroy(query);
+    bson_destroy(opts);
+
+    /* Handle overuse: cap at available balance */
+    if (overuse > 0) {
+        int64_t overuse_charge = (overuse <= current_available) ?
+                overuse : current_available;
+        actual_debit += overuse_charge;
+        released = -overuse_charge;  /* negative = additional deduction */
+    }
+
+    {
+        int64_t new_used = current_used + actual_debit;
+        int64_t new_reserved = current_reserved - reserved;
+        int64_t new_avail = current_available + released;
+
+        if (new_reserved < 0) new_reserved = 0;
+        if (new_avail < 0) new_avail = 0;
+
+        /* Step 4: Update balance */
+        query = BCON_NEW("imsi", BCON_UTF8(imsi));
+        update = BCON_NEW(
+                "$set",
+                "{",
+                    "data_used", BCON_INT64(new_used),
+                    "data_reserved", BCON_INT64(new_reserved),
+                    "data_available", BCON_INT64(new_avail),
+                    "updated_at", BCON_UTF8(timestamp),
+                "}",
+                "$inc",
+                "{",
+                    "version", BCON_INT64(1),
+                "}");
+
+        if (!mongoc_collection_update(
+                (mongoc_collection_t *)db_state.collection.balance,
+                MONGOC_UPDATE_NONE, query, update, NULL, &error)) {
+            ogs_error("[ocs] settle_reservation balance update failed: %s",
+                    error.message);
+            ogs_thread_mutex_unlock(&ctx->db_lock);
+            bson_destroy(query);
+            bson_destroy(update);
+            return OGS_ERROR;
+        }
+        bson_destroy(query);
+        bson_destroy(update);
+
+        /* Step 5: Update reservation document */
+        query = BCON_NEW(
+                "session_id", BCON_UTF8(session_id),
+                "apn", BCON_UTF8(apn),
+                "state", BCON_UTF8("active"));
+        update = BCON_NEW(
+                "$set",
+                "{",
+                    "state", BCON_UTF8("settled"),
+                    "used_octets", BCON_INT64((int64_t)used_octets),
+                    "released_octets", BCON_INT64(
+                            (released >= 0) ? released : 0),
+                    "overuse_octets", BCON_INT64(overuse),
+                    "updated_at", BCON_UTF8(timestamp),
+                    "settled_at", BCON_UTF8(timestamp),
+                "}");
+
+        if (!mongoc_collection_update(
+                (mongoc_collection_t *)db_state.collection.reservation,
+                MONGOC_UPDATE_NONE, query, update, NULL, &error)) {
+            ogs_error("[ocs] settle_reservation update failed: %s",
+                    error.message);
+        }
+        bson_destroy(query);
+        bson_destroy(update);
+
+        ogs_thread_mutex_unlock(&ctx->db_lock);
+
+        if (new_available) *new_available = new_avail;
+        if (exhausted) *exhausted = (new_avail <= 0) ? 1 : 0;
+
+        ogs_info("[ocs] settle_reservation imsi=%s session=%s apn=%s "
+                 "used=%lu reserved=%ld actual_debit=%ld "
+                 "released=%ld overuse=%ld "
+                 "new_available=%ld exhausted=%d",
+                imsi, session_id, apn,
+                (unsigned long)used_octets, (long)reserved,
+                (long)actual_debit,
+                (long)((released >= 0) ? released : 0),
+                (long)overuse,
+                (long)new_avail, *exhausted);
+    }
+
+    return OGS_OK;
+}
+
+/*
+ * Release an active reservation without settlement.
+ * Returns reserved - used back to data_available.
+ */
+int ocs_db_release_active_reservation(const char *imsi,
+        const char *session_id, const char *apn)
+{
+    ocs_context_t *ctx = ocs_self();
+    bson_t *query = NULL;
+    bson_t *update = NULL;
+    bson_t *opts = NULL;
+    mongoc_cursor_t *cursor = NULL;
+    const bson_t *doc = NULL;
+    bson_iter_t iter;
+    bson_error_t error;
+    char timestamp[32];
+
+    int64_t reserved = 0;
+    int64_t used = 0;
+    int64_t current_available = 0;
+    int64_t current_reserved = 0;
+    int64_t return_amount = 0;
+
+    if (!db_state.initialized) return OGS_ERROR;
+    if (!imsi || !session_id || !apn) return OGS_ERROR;
+
+    get_iso8601(timestamp, sizeof(timestamp));
+
+    /* Read active reservation */
+    query = BCON_NEW(
+            "session_id", BCON_UTF8(session_id),
+            "apn", BCON_UTF8(apn),
+            "state", BCON_UTF8("active"));
+    opts = BCON_NEW(
+            "limit", BCON_INT64(1),
+            "sort", "{", "created_at", BCON_INT32(-1), "}");
+
+    ogs_thread_mutex_lock(&ctx->db_lock);
+    cursor = mongoc_collection_find_with_opts(
+            (mongoc_collection_t *)db_state.collection.reservation,
+            query, opts, NULL);
+
+    if (mongoc_cursor_next(cursor, &doc)) {
+        if (bson_iter_init_find(&iter, doc, "reserved_octets") &&
+            BSON_ITER_HOLDS_INT64(&iter))
+            reserved = bson_iter_int64(&iter);
+        if (bson_iter_init_find(&iter, doc, "used_octets") &&
+            BSON_ITER_HOLDS_INT64(&iter))
+            used = bson_iter_int64(&iter);
+    }
+    mongoc_cursor_destroy(cursor);
+    bson_destroy(query);
+    bson_destroy(opts);
+
+    return_amount = reserved - used;
+    if (return_amount <= 0) {
+        /* Nothing to release, just close the reservation */
+        query = BCON_NEW(
+                "session_id", BCON_UTF8(session_id),
+                "apn", BCON_UTF8(apn),
+                "state", BCON_UTF8("active"));
+        update = BCON_NEW(
+                "$set",
+                "{",
+                    "state", BCON_UTF8("released"),
+                    "updated_at", BCON_UTF8(timestamp),
+                    "closed_at", BCON_UTF8(timestamp),
+                "}");
+        mongoc_collection_update(
+                (mongoc_collection_t *)db_state.collection.reservation,
+                MONGOC_UPDATE_NONE, query, update, NULL, &error);
+        bson_destroy(query);
+        bson_destroy(update);
+        ogs_thread_mutex_unlock(&ctx->db_lock);
+        return OGS_OK;
+    }
+
+    /* Read current balance */
+    query = BCON_NEW("imsi", BCON_UTF8(imsi));
+    opts = BCON_NEW("limit", BCON_INT64(1));
+
+    cursor = mongoc_collection_find_with_opts(
+            (mongoc_collection_t *)db_state.collection.balance,
+            query, opts, NULL);
+
+    if (mongoc_cursor_next(cursor, &doc)) {
+        if (bson_iter_init_find(&iter, doc, "data_available") &&
+            BSON_ITER_HOLDS_INT64(&iter))
+            current_available = bson_iter_int64(&iter);
+        if (bson_iter_init_find(&iter, doc, "data_reserved") &&
+            BSON_ITER_HOLDS_INT64(&iter))
+            current_reserved = bson_iter_int64(&iter);
+    }
+    mongoc_cursor_destroy(cursor);
+    bson_destroy(query);
+    bson_destroy(opts);
+
+    /* Update balance: return unused to available */
+    query = BCON_NEW("imsi", BCON_UTF8(imsi));
+    update = BCON_NEW(
+            "$set",
+            "{",
+                "data_available", BCON_INT64(current_available + return_amount),
+                "data_reserved", BCON_INT64(current_reserved - reserved),
+                "updated_at", BCON_UTF8(timestamp),
+            "}",
+            "$inc",
+            "{",
+                "version", BCON_INT64(1),
+            "}");
+
+    if (!mongoc_collection_update(
+            (mongoc_collection_t *)db_state.collection.balance,
+            MONGOC_UPDATE_NONE, query, update, NULL, &error)) {
+        ogs_error("[ocs] release_reservation balance update failed: %s",
+                error.message);
+        ogs_thread_mutex_unlock(&ctx->db_lock);
+        bson_destroy(query);
+        bson_destroy(update);
+        return OGS_ERROR;
+    }
+    bson_destroy(query);
+    bson_destroy(update);
+
+    /* Mark reservation as released */
+    query = BCON_NEW(
+            "session_id", BCON_UTF8(session_id),
+            "apn", BCON_UTF8(apn),
+            "state", BCON_UTF8("active"));
+    update = BCON_NEW(
+            "$set",
+            "{",
+                "state", BCON_UTF8("released"),
+                "released_octets", BCON_INT64(return_amount),
+                "updated_at", BCON_UTF8(timestamp),
+                "closed_at", BCON_UTF8(timestamp),
+            "}");
+
+    if (!mongoc_collection_update(
+            (mongoc_collection_t *)db_state.collection.reservation,
+            MONGOC_UPDATE_NONE, query, update, NULL, &error)) {
+        ogs_error("[ocs] release_reservation update failed: %s",
+                error.message);
+    }
+    bson_destroy(query);
+    bson_destroy(update);
+
+    ogs_thread_mutex_unlock(&ctx->db_lock);
+
+    ogs_info("[ocs] release_reservation imsi=%s session=%s apn=%s "
+             "reserved=%ld used=%ld returned=%ld",
+            imsi, session_id, apn,
+            (long)reserved, (long)used, (long)return_amount);
+
+    return OGS_OK;
+}
+
+/*
+ * Close all active reservations for a session.
+ * Does not modify balance (settlement should have been done first).
+ */
+int ocs_db_close_reservations_by_session(const char *session_id)
+{
+    ocs_context_t *ctx = ocs_self();
+    bson_error_t error;
+    char timestamp[32];
+    int closed_count = 0;
+    int db_error = 0;
+    int i;
+
+    if (!db_state.initialized) return OCS_DB_CLOSE_ERROR;
+    if (!session_id) return OCS_DB_CLOSE_ERROR;
+
+    get_iso8601(timestamp, sizeof(timestamp));
+
+    /*
+     * Loop: find an active reservation, then close it, repeat.
+     * MONGOC_UPDATE_MULTI is not available in this libmongoc version.
+     * Max 16 iterations as safety bound (normally 0-2 per session).
+     */
+    ogs_thread_mutex_lock(&ctx->db_lock);
+    for (i = 0; i < 16; i++) {
+        bson_t *find_query = BCON_NEW(
+                "session_id", BCON_UTF8(session_id),
+                "state", BCON_UTF8("active"));
+        bson_t *find_opts = BCON_NEW(
+                "limit", BCON_INT64(1),
+                "projection", "{", "_id", BCON_INT32(1), "}");
+        mongoc_cursor_t *cursor = NULL;
+        const bson_t *doc = NULL;
+        int found = 0;
+
+        cursor = mongoc_collection_find_with_opts(
+                (mongoc_collection_t *)db_state.collection.reservation,
+                find_query, find_opts, NULL);
+
+        found = mongoc_cursor_next(cursor, &doc) ? 1 : 0;
+        mongoc_cursor_destroy(cursor);
+        bson_destroy(find_query);
+        bson_destroy(find_opts);
+
+        if (!found) break;
+
+        /* Close this reservation */
+        {
+            bson_t *query = BCON_NEW(
+                    "session_id", BCON_UTF8(session_id),
+                    "state", BCON_UTF8("active"));
+            bson_t *update = BCON_NEW(
+                    "$set",
+                    "{",
+                        "state", BCON_UTF8("closed"),
+                        "updated_at", BCON_UTF8(timestamp),
+                        "closed_at", BCON_UTF8(timestamp),
+                    "}");
+
+            if (!mongoc_collection_update(
+                    (mongoc_collection_t *)db_state.collection.reservation,
+                    MONGOC_UPDATE_NONE, query, update, NULL, &error)) {
+                ogs_error("[ocs] close_reservations update failed: %s",
+                        error.message);
+                bson_destroy(query);
+                bson_destroy(update);
+                db_error = 1;
+                break;
+            }
+            bson_destroy(query);
+            bson_destroy(update);
+            closed_count++;
+        }
+    }
+    ogs_thread_mutex_unlock(&ctx->db_lock);
+
+    ogs_info("[ocs] close_reservations session=%s closed=%d",
+            session_id, closed_count);
+
+    return db_error ? OCS_DB_CLOSE_ERROR : OCS_DB_CLOSE_OK;
+}
+
+/*
+ * Invalidate an orphan reservation (metadata only, no balance change).
+ * Changes reservation state from "active" to "orphaned".
+ * Does NOT modify balance — the reservation was never reflected in balance.
+ * Preserves original reserved_octets for audit.
+ *
+ * Matches on: session_id + imsi + state="active" + reserved_octets.
+ * Sets: state="orphaned", orphaned_at, orphan_reason, cleanup_token,
+ *       original_reserved_octets, balance_adjustment=0.
+ */
+int ocs_db_invalidate_orphan_reservation(
+        const char *session_id, const char *imsi,
+        int64_t expected_reserved_octets, const char *cleanup_token)
+{
+    ocs_context_t *ctx = ocs_self();
+    bson_t *query = NULL;
+    bson_t *update = NULL;
+    bson_error_t error;
+    char timestamp[32];
+
+    if (!db_state.initialized) return OGS_ERROR;
+    if (!session_id || !imsi) return OGS_ERROR;
+
+    get_iso8601(timestamp, sizeof(timestamp));
+
+    query = BCON_NEW(
+            "session_id", BCON_UTF8(session_id),
+            "imsi", BCON_UTF8(imsi),
+            "state", BCON_UTF8("active"),
+            "reserved_octets", BCON_INT64(expected_reserved_octets));
+    update = BCON_NEW(
+            "$set",
+            "{",
+                "state", BCON_UTF8("orphaned"),
+                "orphaned_at", BCON_UTF8(timestamp),
+                "orphan_reason", BCON_UTF8("NOT_REFLECTED_IN_BALANCE"),
+                "cleanup_token", BCON_UTF8(cleanup_token ? cleanup_token : ""),
+                "original_reserved_octets", BCON_INT64(expected_reserved_octets),
+                "balance_adjustment", BCON_INT64(0),
+                "updated_at", BCON_UTF8(timestamp),
+            "}");
+
+    ogs_thread_mutex_lock(&ctx->db_lock);
+    if (!mongoc_collection_update(
+            (mongoc_collection_t *)db_state.collection.reservation,
+            MONGOC_UPDATE_NONE, query, update, NULL, &error)) {
+        ogs_error("[ocs] invalidate_orphan_reservation failed: %s",
+                error.message);
+        ogs_thread_mutex_unlock(&ctx->db_lock);
+        bson_destroy(query);
+        bson_destroy(update);
+        return OGS_ERROR;
+    }
+    ogs_thread_mutex_unlock(&ctx->db_lock);
+
+    bson_destroy(query);
+    bson_destroy(update);
+
+    ogs_info("[ocs] invalidate_orphan_reservation session=%s imsi=%s "
+             "bytes=%ld token=%s",
+            session_id, imsi, (long)expected_reserved_octets,
+            cleanup_token ? cleanup_token : "");
+    return OGS_OK;
+}
+
+/*
+ * Invalidate all active reservations for a session (mark as orphaned).
+ * Used by ORPHAN recovery to mark target reservation without affecting balance.
+ * Loops through all active reservations for the session.
+ */
+int ocs_db_invalidate_reservation_by_session(const char *session_id,
+        const char *cleanup_token)
+{
+    ocs_context_t *ctx = ocs_self();
+    bson_error_t error;
+    char timestamp[32];
+    int invalidated_count = 0;
+    int i;
+
+    if (!db_state.initialized) return OGS_ERROR;
+    if (!session_id) return OGS_ERROR;
+
+    get_iso8601(timestamp, sizeof(timestamp));
+
+    /*
+     * Loop: find an active reservation, then invalidate it, repeat.
+     * Max 16 iterations as safety bound.
+     */
+    ogs_thread_mutex_lock(&ctx->db_lock);
+    for (i = 0; i < 16; i++) {
+        bson_t *find_query = BCON_NEW(
+                "session_id", BCON_UTF8(session_id),
+                "state", BCON_UTF8("active"));
+        bson_t *find_opts = BCON_NEW(
+                "limit", BCON_INT64(1),
+                "projection", "{", "_id", BCON_INT32(1),
+                "reserved_octets", BCON_INT32(1), "}");
+        mongoc_cursor_t *cursor = NULL;
+        const bson_t *doc = NULL;
+        int found = 0;
+        int64_t reserved_octets = 0;
+
+        cursor = mongoc_collection_find_with_opts(
+                (mongoc_collection_t *)db_state.collection.reservation,
+                find_query, find_opts, NULL);
+
+        if (mongoc_cursor_next(cursor, &doc)) {
+            found = 1;
+            bson_iter_t iter;
+            if (bson_iter_init_find(&iter, doc, "reserved_octets") &&
+                BSON_ITER_HOLDS_INT64(&iter))
+                reserved_octets = bson_iter_int64(&iter);
+        }
+        mongoc_cursor_destroy(cursor);
+        bson_destroy(find_query);
+        bson_destroy(find_opts);
+
+        if (!found) break;
+
+        /* Invalidate this reservation */
+        {
+            bson_t *query = BCON_NEW(
+                    "session_id", BCON_UTF8(session_id),
+                    "state", BCON_UTF8("active"));
+            bson_t *update = BCON_NEW(
+                    "$set",
+                    "{",
+                        "state", BCON_UTF8("orphaned"),
+                        "orphaned_at", BCON_UTF8(timestamp),
+                        "orphan_reason", BCON_UTF8("LIFECYCLE_ORPHAN_RECOVERY"),
+                        "cleanup_token", BCON_UTF8(cleanup_token ? cleanup_token : ""),
+                        "original_reserved_octets", BCON_INT64(reserved_octets),
+                        "balance_adjustment", BCON_INT64(0),
+                        "updated_at", BCON_UTF8(timestamp),
+                    "}");
+
+            if (!mongoc_collection_update(
+                    (mongoc_collection_t *)db_state.collection.reservation,
+                    MONGOC_UPDATE_NONE, query, update, NULL, &error)) {
+                ogs_error("[ocs] invalidate_reservation_by_session failed: %s",
+                        error.message);
+                bson_destroy(query);
+                bson_destroy(update);
+                break;
+            }
+            bson_destroy(query);
+            bson_destroy(update);
+            invalidated_count++;
+        }
+    }
+    ogs_thread_mutex_unlock(&ctx->db_lock);
+
+    ogs_info("[ocs] invalidate_reservation_by_session session=%s invalidated=%d token=%s",
+            session_id, invalidated_count,
+            cleanup_token ? cleanup_token : "");
+
+    return OGS_OK;
+}
+
+/*
+ * Helper: copy a BSON string field into a char buffer.
+ * If the field is missing or not UTF-8, dst is left as-is (typically zeroed).
+ */
+static void bson_copy_string(const bson_t *doc, const char *field,
+        char *dst, size_t dst_size)
+{
+    bson_iter_t iter;
+    if (bson_iter_init_find(&iter, doc, field) &&
+        BSON_ITER_HOLDS_UTF8(&iter))
+        ogs_cpystrn(dst, bson_iter_utf8(&iter, NULL), dst_size);
+}
+
+/*
+ * Helper: copy a BSON int64 field. Returns 0 if missing.
+ */
+static int64_t bson_get_int64(const bson_t *doc, const char *field)
+{
+    bson_iter_t iter;
+    if (bson_iter_init_find(&iter, doc, field) &&
+        BSON_ITER_HOLDS_INT64(&iter))
+        return bson_iter_int64(&iter);
+    return 0;
+}
+
+/*
+ * Helper: copy a BSON int32 field. Returns 0 if missing.
+ */
+static int32_t bson_get_int32(const bson_t *doc, const char *field)
+{
+    bson_iter_t iter;
+    if (bson_iter_init_find(&iter, doc, field) &&
+        BSON_ITER_HOLDS_INT32(&iter))
+        return bson_iter_int32(&iter);
+    return 0;
+}
+
+/*
+ * Helper: copy a BSON bool field. Returns false if missing.
+ */
+static bool bson_get_bool(const bson_t *doc, const char *field)
+{
+    bson_iter_t iter;
+    if (bson_iter_init_find(&iter, doc, field) &&
+        BSON_ITER_HOLDS_BOOL(&iter))
+        return bson_iter_bool(&iter);
+    return false;
+}
+
+int ocs_db_list_sessions(const char *imsi, const char *state, const char *apn,
+        const char *interface_type,
+        ocs_db_session_t *out, size_t max_out, size_t *total_count)
+{
+    ocs_context_t *ctx = ocs_self();
+    bson_t *query = NULL;
+    mongoc_cursor_t *cursor = NULL;
+    const bson_t *doc = NULL;
+    size_t count = 0;
+
+    if (!db_state.initialized) return OGS_ERROR;
+    if (!out || !total_count) return OGS_ERROR;
+
+    *total_count = 0;
+
+    /* Build query with optional filters */
+    query = bson_new();
+    bool has_filter = false;
+
+    if (imsi && *imsi) {
+        BSON_APPEND_UTF8(query, "imsi", imsi);
+        has_filter = true;
+    }
+    if (state && *state) {
+        BSON_APPEND_UTF8(query, "state", state);
+        has_filter = true;
+    }
+    if (apn && *apn) {
+        BSON_APPEND_UTF8(query, "apn", apn);
+        has_filter = true;
+    }
+    if (interface_type && *interface_type) {
+        if (strcmp(interface_type, "gy") == 0) {
+            /*
+             * Historical Gy sessions lack interface_type field.
+             * Match: interface_type="gy" OR
+             *        (no interface_type AND no charging_type AND apn exists)
+             * Ro has interface_type="ro" + charging_type="voice_time".
+             * SMS events never create sessions.
+             */
+            bson_t or_arr;
+            bson_t or_doc0, or_doc1, and_arr, and_d0, and_d1, and_d2,
+                    exists_f, ne_obj, apn_exists;
+
+            bson_init(&or_arr);
+
+            /* {interface_type: "gy"} */
+            bson_append_document_begin(&or_arr, "0", -1, &or_doc0);
+            BSON_APPEND_UTF8(&or_doc0, "interface_type", "gy");
+            bson_append_document_end(&or_arr, &or_doc0);
+
+            /* {interface_type: {$exists:false}, charging_type: {$exists:false}, apn: {$ne:""}} */
+            bson_append_document_begin(&or_arr, "1", -1, &or_doc1);
+            BSON_APPEND_ARRAY_BEGIN(&or_doc1, "$and", &and_arr);
+            bson_append_document_begin(&and_arr, "0", -1, &and_d0);
+            bson_append_document_begin(&and_d0, "interface_type", -1, &exists_f);
+            BSON_APPEND_BOOL(&exists_f, "$exists", false);
+            bson_append_document_end(&and_d0, &exists_f);
+            bson_append_document_end(&and_arr, &and_d0);
+            bson_append_document_begin(&and_arr, "1", -1, &and_d1);
+            bson_append_document_begin(&and_d1, "charging_type", -1, &ne_obj);
+            BSON_APPEND_BOOL(&ne_obj, "$exists", false);
+            bson_append_document_end(&and_d1, &ne_obj);
+            bson_append_document_end(&and_arr, &and_d1);
+            bson_append_document_begin(&and_arr, "2", -1, &and_d2);
+            bson_append_document_begin(&and_d2, "apn", -1, &apn_exists);
+            BSON_APPEND_UTF8(&apn_exists, "$ne", "");
+            bson_append_document_end(&and_d2, &apn_exists);
+            bson_append_document_end(&and_arr, &and_d2);
+            bson_append_array_end(&or_doc1, &and_arr);
+            bson_append_document_end(&or_arr, &or_doc1);
+
+            BSON_APPEND_ARRAY(query, "$or", &or_arr);
+            bson_destroy(&or_arr);
+        } else {
+            BSON_APPEND_UTF8(query, "interface_type", interface_type);
+        }
+        has_filter = true;
+    }
+    (void)has_filter;
+
+    ogs_thread_mutex_lock(&ctx->db_lock);
+
+    cursor = mongoc_collection_find_with_opts(
+            (mongoc_collection_t *)db_state.collection.session,
+            query, NULL, NULL);
+
+    while (mongoc_cursor_next(cursor, &doc)) {
+        (*total_count)++;
+        if (count >= max_out) continue;
+
+        ocs_db_session_t *s = &out[count];
+        memset(s, 0, sizeof(*s));
+
+        bson_copy_string(doc, "session_id", s->session_id, sizeof(s->session_id));
+        bson_copy_string(doc, "imsi", s->imsi, sizeof(s->imsi));
+        bson_copy_string(doc, "apn", s->apn, sizeof(s->apn));
+        bson_copy_string(doc, "state", s->state, sizeof(s->state));
+
+        bson_iter_t iter;
+        if (bson_iter_init_find(&iter, doc, "cc_request_number") &&
+            BSON_ITER_HOLDS_INT32(&iter))
+            s->cc_request_number = bson_iter_int32(&iter);
+
+        s->granted_total = bson_get_int64(doc, "granted_total");
+        s->used_total = bson_get_int64(doc, "used_total");
+        s->rating_group = bson_get_int64(doc, "rating_group");
+        s->service_identifier = bson_get_int64(doc, "service_identifier");
+        bson_copy_string(doc, "tariff_rule_id", s->tariff_rule_id, sizeof(s->tariff_rule_id));
+
+        bson_copy_string(doc, "started_at", s->started_at, sizeof(s->started_at));
+        bson_copy_string(doc, "last_update_at", s->last_update_at, sizeof(s->last_update_at));
+        bson_copy_string(doc, "closed_at", s->closed_at, sizeof(s->closed_at));
+
+        /* Ro fields */
+        bson_copy_string(doc, "interface_type", s->interface_type, sizeof(s->interface_type));
+        bson_copy_string(doc, "calling_party", s->calling_party, sizeof(s->calling_party));
+        bson_copy_string(doc, "called_party", s->called_party, sizeof(s->called_party));
+        bson_copy_string(doc, "service_context_id", s->service_context_id, sizeof(s->service_context_id));
+        s->granted_seconds = bson_get_int64(doc, "granted_seconds");
+        s->used_seconds = bson_get_int64(doc, "used_seconds");
+        bson_copy_string(doc, "charging_type", s->charging_type, sizeof(s->charging_type));
+
+        count++;
+    }
+
+    mongoc_cursor_destroy(cursor);
+    ogs_thread_mutex_unlock(&ctx->db_lock);
+
+    bson_destroy(query);
+
+    return OGS_OK;
+}
+
+int ocs_db_list_reservations(const char *imsi, const char *state,
+        const char *apn, const char *session_id,
+        const char *interface_type,
+        ocs_db_reservation_t *out, size_t max_out, size_t *total_count)
+{
+    ocs_context_t *ctx = ocs_self();
+    bson_t *query = NULL;
+    mongoc_cursor_t *cursor = NULL;
+    const bson_t *doc = NULL;
+    size_t count = 0;
+
+    if (!db_state.initialized) return OGS_ERROR;
+    if (!out || !total_count) return OGS_ERROR;
+
+    *total_count = 0;
+
+    /* Build query with optional filters */
+    query = bson_new();
+
+    if (imsi && *imsi)
+        BSON_APPEND_UTF8(query, "imsi", imsi);
+    if (state && *state)
+        BSON_APPEND_UTF8(query, "state", state);
+    if (apn && *apn)
+        BSON_APPEND_UTF8(query, "apn", apn);
+    if (session_id && *session_id)
+        BSON_APPEND_UTF8(query, "session_id", session_id);
+    if (interface_type && *interface_type) {
+        if (strcmp(interface_type, "gy") == 0) {
+            /*
+             * Historical Gy reservations lack interface_type field.
+             * All have charging_type="data_volume".
+             * Ro has interface_type="ro". SMS never creates reservations.
+             */
+            bson_t or_arr;
+            bson_t or_doc0, or_doc1, exists_f;
+
+            bson_init(&or_arr);
+
+            bson_append_document_begin(&or_arr, "0", -1, &or_doc0);
+            BSON_APPEND_UTF8(&or_doc0, "interface_type", "gy");
+            bson_append_document_end(&or_arr, &or_doc0);
+
+            bson_append_document_begin(&or_arr, "1", -1, &or_doc1);
+            bson_append_document_begin(&or_doc1, "interface_type", -1, &exists_f);
+            BSON_APPEND_BOOL(&exists_f, "$exists", false);
+            bson_append_document_end(&or_doc1, &exists_f);
+            BSON_APPEND_UTF8(&or_doc1, "charging_type", "data_volume");
+            bson_append_document_end(&or_arr, &or_doc1);
+
+            BSON_APPEND_ARRAY(query, "$or", &or_arr);
+            bson_destroy(&or_arr);
+        } else {
+            BSON_APPEND_UTF8(query, "interface_type", interface_type);
+        }
+    }
+
+    ogs_thread_mutex_lock(&ctx->db_lock);
+
+    cursor = mongoc_collection_find_with_opts(
+            (mongoc_collection_t *)db_state.collection.reservation,
+            query, NULL, NULL);
+
+    while (mongoc_cursor_next(cursor, &doc)) {
+        (*total_count)++;
+        if (count >= max_out) continue;
+
+        ocs_db_reservation_t *r = &out[count];
+        memset(r, 0, sizeof(*r));
+
+        bson_copy_string(doc, "session_id", r->session_id, sizeof(r->session_id));
+        bson_copy_string(doc, "imsi", r->imsi, sizeof(r->imsi));
+        bson_copy_string(doc, "apn", r->apn, sizeof(r->apn));
+        bson_copy_string(doc, "charging_type", r->charging_type, sizeof(r->charging_type));
+        bson_copy_string(doc, "grant_cc_request_type",
+                r->grant_cc_request_type, sizeof(r->grant_cc_request_type));
+
+        bson_iter_t iter;
+        if (bson_iter_init_find(&iter, doc, "grant_cc_request_number") &&
+            BSON_ITER_HOLDS_INT32(&iter))
+            r->grant_cc_request_number = bson_iter_int32(&iter);
+
+        r->reserved_octets = bson_get_int64(doc, "reserved_octets");
+        r->used_octets = bson_get_int64(doc, "used_octets");
+        r->released_octets = bson_get_int64(doc, "released_octets");
+        r->overuse_octets = bson_get_int64(doc, "overuse_octets");
+        r->granted_octets = bson_get_int64(doc, "granted_octets");
+        r->validity_time = bson_get_int32(doc, "validity_time");
+        r->final_unit = bson_get_bool(doc, "final_unit");
+
+        if (bson_iter_init_find(&iter, doc, "final_unit_action") &&
+            BSON_ITER_HOLDS_INT32(&iter))
+            r->final_unit_action = bson_iter_int32(&iter);
+
+        bson_copy_string(doc, "state", r->state, sizeof(r->state));
+        r->rating_group = bson_get_int64(doc, "rating_group");
+        r->service_identifier = bson_get_int64(doc, "service_identifier");
+        bson_copy_string(doc, "tariff_rule_id", r->tariff_rule_id, sizeof(r->tariff_rule_id));
+        bson_copy_string(doc, "created_at", r->created_at, sizeof(r->created_at));
+        bson_copy_string(doc, "settled_at", r->settled_at, sizeof(r->settled_at));
+        bson_copy_string(doc, "closed_at", r->closed_at, sizeof(r->closed_at));
+
+        count++;
+    }
+
+    mongoc_cursor_destroy(cursor);
+    ogs_thread_mutex_unlock(&ctx->db_lock);
+
+    bson_destroy(query);
+
+    return OGS_OK;
+}
+
+static int db_count_documents(void *coll, bson_t *filter, int64_t *count);
+
+int ocs_db_list_usage_records(const char *imsi, const char *apn,
+        const char *session_id, const char *cc_request_type,
+        int charged_filter, const char *interface_type,
+        const char *charging_type,
+        ocs_db_usage_record_t *out, size_t max_out, size_t *total_count)
+{
+    ocs_context_t *ctx = ocs_self();
+    bson_t *query = NULL;
+    mongoc_cursor_t *cursor = NULL;
+    const bson_t *doc = NULL;
+    bson_iter_t iter;
+    size_t count = 0;
+
+    if (!db_state.initialized) return OGS_ERROR;
+    if (!out || !total_count) return OGS_ERROR;
+
+    *total_count = 0;
+
+    query = bson_new();
+
+    if (imsi && *imsi)
+        BSON_APPEND_UTF8(query, "imsi", imsi);
+    if (apn && *apn)
+        BSON_APPEND_UTF8(query, "apn", apn);
+    if (session_id && *session_id)
+        BSON_APPEND_UTF8(query, "session_id", session_id);
+    if (cc_request_type && *cc_request_type)
+        BSON_APPEND_UTF8(query, "cc_request_type", cc_request_type);
+    if (charged_filter >= 0)
+        BSON_APPEND_BOOL(query, "charged", charged_filter ? true : false);
+    if (charging_type && *charging_type)
+        BSON_APPEND_UTF8(query, "charging_type", charging_type);
+
+    /*
+     * Historical Gy usage records (pre-SMS) lack the interface_type field;
+     * they only have charging_type="data_volume".  When filtering for "gy",
+     * match either interface_type="gy" OR (no interface_type AND
+     * charging_type="data_volume") so the old records are included.
+     */
+    if (interface_type && *interface_type) {
+        if (strcmp(interface_type, "gy") == 0) {
+            bson_t or_arr;
+            bson_t or_doc0, or_doc1, exists_doc;
+            bson_init(&or_arr);
+
+            /* {interface_type: "gy"} */
+            bson_append_document_begin(&or_arr, "0", -1, &or_doc0);
+            BSON_APPEND_UTF8(&or_doc0, "interface_type", "gy");
+            bson_append_document_end(&or_arr, &or_doc0);
+
+            /* {interface_type: {$exists: false}, charging_type: "data_volume"} */
+            bson_append_document_begin(&or_arr, "1", -1, &or_doc1);
+            bson_append_document_begin(&or_doc1, "interface_type", -1, &exists_doc);
+            BSON_APPEND_BOOL(&exists_doc, "$exists", false);
+            bson_append_document_end(&or_doc1, &exists_doc);
+            BSON_APPEND_UTF8(&or_doc1, "charging_type", "data_volume");
+            bson_append_document_end(&or_arr, &or_doc1);
+
+            BSON_APPEND_ARRAY(query, "$or", &or_arr);
+            bson_destroy(&or_arr);
+        } else {
+            BSON_APPEND_UTF8(query, "interface_type", interface_type);
+        }
+    }
+
+    ogs_thread_mutex_lock(&ctx->db_lock);
+
+    /* Get real total count for pagination */
+    {
+        int64_t n = 0;
+        if (db_count_documents(db_state.collection.usage, query, &n) == OGS_OK)
+            *total_count = (size_t)n;
+    }
+
+    cursor = mongoc_collection_find_with_opts(
+            (mongoc_collection_t *)db_state.collection.usage,
+            query, NULL, NULL);
+
+    while (mongoc_cursor_next(cursor, &doc)) {
+        if (count >= max_out) continue;
+
+        ocs_db_usage_record_t *u = &out[count];
+        memset(u, 0, sizeof(*u));
+
+        bson_copy_string(doc, "session_id", u->session_id, sizeof(u->session_id));
+        bson_copy_string(doc, "imsi", u->imsi, sizeof(u->imsi));
+        bson_copy_string(doc, "apn", u->apn, sizeof(u->apn));
+        bson_copy_string(doc, "cc_request_type",
+                u->cc_request_type, sizeof(u->cc_request_type));
+
+        if (bson_iter_init_find(&iter, doc, "cc_request_number") &&
+            BSON_ITER_HOLDS_INT32(&iter))
+            u->cc_request_number = bson_iter_int32(&iter);
+
+        u->input_octets = bson_get_int64(doc, "input_octets");
+        u->output_octets = bson_get_int64(doc, "output_octets");
+        u->total_octets = bson_get_int64(doc, "total_octets");
+
+        bson_copy_string(doc, "charging_type",
+                u->charging_type, sizeof(u->charging_type));
+
+        u->charged = bson_get_bool(doc, "charged");
+
+        if (bson_iter_init_find(&iter, doc, "result_code") &&
+            BSON_ITER_HOLDS_INT32(&iter))
+            u->result_code = bson_iter_int32(&iter);
+
+        u->granted_octets = bson_get_int64(doc, "granted_octets");
+        u->validity_time = bson_get_int32(doc, "validity_time");
+        u->final_unit = bson_get_bool(doc, "final_unit");
+
+        if (bson_iter_init_find(&iter, doc, "final_unit_action") &&
+            BSON_ITER_HOLDS_INT32(&iter))
+            u->final_unit_action = bson_iter_int32(&iter);
+
+        u->rating_group = bson_get_int64(doc, "rating_group");
+        u->service_identifier = bson_get_int64(doc, "service_identifier");
+        bson_copy_string(doc, "tariff_rule_id", u->tariff_rule_id, sizeof(u->tariff_rule_id));
+
+        bson_copy_string(doc, "created_at", u->created_at, sizeof(u->created_at));
+
+        /* Ro fields */
+        bson_copy_string(doc, "interface_type", u->interface_type, sizeof(u->interface_type));
+        bson_copy_string(doc, "service_context_id", u->service_context_id, sizeof(u->service_context_id));
+        u->granted_seconds = bson_get_int64(doc, "granted_seconds");
+        u->used_seconds = bson_get_int64(doc, "used_seconds");
+
+        count++;
+    }
+
+    mongoc_cursor_destroy(cursor);
+    ogs_thread_mutex_unlock(&ctx->db_lock);
+
+    bson_destroy(query);
+
+    return OGS_OK;
+}
+
+int ocs_db_list_events(const char *imsi, const char *event_type,
+        const char *action, const char *operator_name,
+        ocs_db_event_t *out, size_t max_out, size_t *total_count)
+{
+    ocs_context_t *ctx = ocs_self();
+    bson_t *query = NULL;
+    mongoc_cursor_t *cursor = NULL;
+    const bson_t *doc = NULL;
+    bson_iter_t iter;
+    size_t count = 0;
+
+    if (!db_state.initialized) return OGS_ERROR;
+    if (!out || !total_count) return OGS_ERROR;
+
+    *total_count = 0;
+
+    query = bson_new();
+
+    if (imsi && *imsi)
+        BSON_APPEND_UTF8(query, "imsi", imsi);
+    if (event_type && *event_type)
+        BSON_APPEND_UTF8(query, "event_type", event_type);
+    if (action && *action)
+        BSON_APPEND_UTF8(query, "action", action);
+    if (operator_name && *operator_name)
+        BSON_APPEND_UTF8(query, "operator", operator_name);
+
+    ogs_thread_mutex_lock(&ctx->db_lock);
+
+    cursor = mongoc_collection_find_with_opts(
+            (mongoc_collection_t *)db_state.collection.event,
+            query, NULL, NULL);
+
+    while (mongoc_cursor_next(cursor, &doc)) {
+        (*total_count)++;
+        if (count >= max_out) continue;
+
+        ocs_db_event_t *e = &out[count];
+        memset(e, 0, sizeof(*e));
+
+        bson_copy_string(doc, "imsi", e->imsi, sizeof(e->imsi));
+        bson_copy_string(doc, "event_type", e->event_type, sizeof(e->event_type));
+        bson_copy_string(doc, "action", e->action, sizeof(e->action));
+
+        e->delta = bson_get_int64(doc, "delta");
+
+        bson_copy_string(doc, "reason", e->reason, sizeof(e->reason));
+        bson_copy_string(doc, "operator", e->operator_name, sizeof(e->operator_name));
+        bson_copy_string(doc, "source", e->source, sizeof(e->source));
+
+        /* before/after balance snapshots (nested objects) */
+        if (bson_iter_init_find(&iter, doc, "before") &&
+            BSON_ITER_HOLDS_DOCUMENT(&iter)) {
+            bson_t before_doc;
+            const uint8_t *buf;
+            uint32_t len;
+            bson_iter_document(&iter, &len, &buf);
+            if (bson_init_static(&before_doc, buf, len)) {
+                e->before_data_total = bson_get_int64(&before_doc, "data_total");
+                e->before_data_used = bson_get_int64(&before_doc, "data_used");
+                e->before_data_reserved = bson_get_int64(&before_doc, "data_reserved");
+                e->before_data_available = bson_get_int64(&before_doc, "data_available");
+                bson_destroy(&before_doc);
+            }
+        }
+
+        if (bson_iter_init_find(&iter, doc, "after") &&
+            BSON_ITER_HOLDS_DOCUMENT(&iter)) {
+            bson_t after_doc;
+            const uint8_t *buf;
+            uint32_t len;
+            bson_iter_document(&iter, &len, &buf);
+            if (bson_init_static(&after_doc, buf, len)) {
+                e->after_data_total = bson_get_int64(&after_doc, "data_total");
+                e->after_data_used = bson_get_int64(&after_doc, "data_used");
+                e->after_data_reserved = bson_get_int64(&after_doc, "data_reserved");
+                e->after_data_available = bson_get_int64(&after_doc, "data_available");
+                bson_destroy(&after_doc);
+            }
+        }
+
+        /* cycle_reset specific fields */
+        e->data_total = bson_get_int64(doc, "data_total");
+        e->previous_used = bson_get_int64(doc, "previous_used");
+        e->previous_reserved = bson_get_int64(doc, "previous_reserved");
+
+        if (bson_iter_init_find(&iter, doc, "closed_sessions") &&
+            BSON_ITER_HOLDS_INT32(&iter))
+            e->closed_sessions = bson_iter_int32(&iter);
+        if (bson_iter_init_find(&iter, doc, "closed_reservations") &&
+            BSON_ITER_HOLDS_INT32(&iter))
+            e->closed_reservations = bson_iter_int32(&iter);
+
+        /* created_at: could be ISODate or string */
+        if (bson_iter_init_find(&iter, doc, "created_at")) {
+            if (BSON_ITER_HOLDS_UTF8(&iter)) {
+                ogs_cpystrn(e->created_at, bson_iter_utf8(&iter, NULL),
+                        sizeof(e->created_at));
+            } else if (BSON_ITER_HOLDS_DATE_TIME(&iter)) {
+                int64_t ms = bson_iter_date_time(&iter);
+                time_t secs = (time_t)(ms / 1000);
+                struct tm tm_val;
+                gmtime_r(&secs, &tm_val);
+                snprintf(e->created_at, sizeof(e->created_at),
+                        "%04d-%02d-%02dT%02d:%02d:%02dZ",
+                        (int)(tm_val.tm_year + 1900), (int)(tm_val.tm_mon + 1),
+                        (int)tm_val.tm_mday, (int)tm_val.tm_hour,
+                        (int)tm_val.tm_min, (int)tm_val.tm_sec);
+            }
+        }
+
+        count++;
+    }
+
+    mongoc_cursor_destroy(cursor);
+    ogs_thread_mutex_unlock(&ctx->db_lock);
+
+    bson_destroy(query);
+
+    return OGS_OK;
+}
+
+/*
+ * Count documents matching a filter in a collection.
+ * Returns OGS_OK on success, *count receives the result.
+ * Returns OGS_ERROR on failure.
+ */
+static int db_count_documents(void *coll, bson_t *filter, int64_t *count)
+{
+    bson_error_t error;
+    int64_t n;
+
+    if (!coll || !count) return OGS_ERROR;
+
+    n = mongoc_collection_count_documents(
+            (mongoc_collection_t *)coll, filter, NULL, NULL, NULL, &error);
+    if (n < 0) {
+        ogs_warn("[ocs] db_count_documents failed: %s", error.message);
+        return OGS_ERROR;
+    }
+
+    *count = n;
+    return OGS_OK;
+}
+
+int ocs_db_count_active_sessions(int64_t *count)
+{
+    ocs_context_t *ctx = ocs_self();
+    bson_t *query;
+    int ret;
+
+    if (!db_state.initialized || !count) return OGS_ERROR;
+
+    query = BCON_NEW("state", BCON_UTF8("active"));
+
+    ogs_thread_mutex_lock(&ctx->db_lock);
+    ret = db_count_documents(db_state.collection.session, query, count);
+    ogs_thread_mutex_unlock(&ctx->db_lock);
+
+    bson_destroy(query);
+    return ret;
+}
+
+int ocs_db_count_active_reservations(int64_t *count)
+{
+    ocs_context_t *ctx = ocs_self();
+    bson_t *query;
+    int ret;
+
+    if (!db_state.initialized || !count) return OGS_ERROR;
+
+    query = BCON_NEW("state", BCON_UTF8("active"));
+
+    ogs_thread_mutex_lock(&ctx->db_lock);
+    ret = db_count_documents(db_state.collection.reservation, query, count);
+    ogs_thread_mutex_unlock(&ctx->db_lock);
+
+    bson_destroy(query);
+    return ret;
+}
+
+int ocs_db_count_active_subscribers(int64_t *count)
+{
+    ocs_context_t *ctx = ocs_self();
+    bson_t *query;
+    int ret;
+
+    if (!db_state.initialized || !count) return OGS_ERROR;
+
+    query = BCON_NEW("status", BCON_UTF8("active"));
+
+    ogs_thread_mutex_lock(&ctx->db_lock);
+    ret = db_count_documents(db_state.collection.subscriber, query, count);
+    ogs_thread_mutex_unlock(&ctx->db_lock);
+
+    bson_destroy(query);
+    return ret;
+}
+
+int ocs_db_count_active_ro_sessions(int64_t *count)
+{
+    ocs_context_t *ctx = ocs_self();
+    bson_t *query;
+    int ret;
+
+    if (!db_state.initialized || !count) return OGS_ERROR;
+
+    query = BCON_NEW(
+            "interface_type", BCON_UTF8("ro"),
+            "state", BCON_UTF8("active"));
+
+    ogs_thread_mutex_lock(&ctx->db_lock);
+    ret = db_count_documents(db_state.collection.session, query, count);
+    ogs_thread_mutex_unlock(&ctx->db_lock);
+
+    bson_destroy(query);
+    return ret;
+}
+
+int ocs_db_count_active_ro_reservations(int64_t *count)
+{
+    ocs_context_t *ctx = ocs_self();
+    bson_t *query;
+    int ret;
+
+    if (!db_state.initialized || !count) return OGS_ERROR;
+
+    query = BCON_NEW(
+            "interface_type", BCON_UTF8("ro"),
+            "state", BCON_UTF8("active"));
+
+    ogs_thread_mutex_lock(&ctx->db_lock);
+    ret = db_count_documents(db_state.collection.reservation, query, count);
+    ogs_thread_mutex_unlock(&ctx->db_lock);
+
+    bson_destroy(query);
+    return ret;
+}
+
+int ocs_db_get_voice_balance_summary(int64_t *voice_available, int64_t *voice_reserved)
+{
+    ocs_context_t *ctx = ocs_self();
+    mongoc_cursor_t *cursor = NULL;
+    const bson_t *doc = NULL;
+    bson_t *query;
+    int64_t total_avail = 0, total_res = 0;
+
+    if (!db_state.initialized || !voice_available || !voice_reserved)
+        return OGS_ERROR;
+
+    query = bson_new();
+
+    ogs_thread_mutex_lock(&ctx->db_lock);
+
+    cursor = mongoc_collection_find_with_opts(
+            (mongoc_collection_t *)db_state.collection.balance,
+            query, NULL, NULL);
+
+    while (mongoc_cursor_next(cursor, &doc)) {
+        total_avail += bson_get_int64(doc, "voice_available");
+        total_res += bson_get_int64(doc, "voice_reserved");
+    }
+
+    mongoc_cursor_destroy(cursor);
+    ogs_thread_mutex_unlock(&ctx->db_lock);
+
+    bson_destroy(query);
+
+    *voice_available = total_avail;
+    *voice_reserved = total_res;
+    return OGS_OK;
+}
+
+/*
+ * Sum sms_available and sms_used across all subscribers.
+ * Missing fields treated as 0. Supports int32 and int64.
+ */
+int ocs_db_get_sms_balance_summary(int64_t *sms_available, int64_t *sms_used)
+{
+    ocs_context_t *ctx = ocs_self();
+    mongoc_cursor_t *cursor = NULL;
+    const bson_t *doc = NULL;
+    bson_t *query;
+    int64_t total_avail = 0, total_used = 0;
+
+    if (!db_state.initialized || !sms_available || !sms_used)
+        return OGS_ERROR;
+
+    query = bson_new();
+
+    ogs_thread_mutex_lock(&ctx->db_lock);
+
+    cursor = mongoc_collection_find_with_opts(
+            (mongoc_collection_t *)db_state.collection.balance,
+            query, NULL, NULL);
+
+    while (mongoc_cursor_next(cursor, &doc)) {
+        total_avail += bson_get_int64(doc, "sms_available");
+        total_used += bson_get_int64(doc, "sms_used");
+    }
+
+    mongoc_cursor_destroy(cursor);
+    ogs_thread_mutex_unlock(&ctx->db_lock);
+
+    bson_destroy(query);
+
+    *sms_available = total_avail;
+    *sms_used = total_used;
+    return OGS_OK;
+}
+
+/*
+ * SMS event charging: debit sms_used and decrease sms_available atomically.
+ * count is typically 1 (one SMS = one event).
+ */
+int ocs_db_debit_sms(const char *imsi, int64_t count)
+{
+    ocs_context_t *ctx = ocs_self();
+    bson_t *query = NULL;
+    bson_t *update = NULL;
+    bson_error_t error;
+
+    if (!db_state.initialized) return OGS_OK;
+    if (!imsi || !imsi[0] || count <= 0) return OGS_OK;
+
+    query = BCON_NEW("imsi", BCON_UTF8(imsi));
+    update = BCON_NEW(
+            "$inc", "{",
+                "sms_used", BCON_INT64(count),
+                "sms_available", BCON_INT64(-count),
+                "updated_at", BCON_UTF8(""),
+            "}");
+
+    /* Use $set for updated_at instead */
+    bson_destroy(update);
+    char timestamp[32];
+    get_iso8601(timestamp, sizeof(timestamp));
+    update = BCON_NEW(
+            "$inc", "{",
+                "sms_used", BCON_INT64(count),
+                "sms_available", BCON_INT64(-count),
+            "}",
+            "$set", "{",
+                "updated_at", BCON_UTF8(timestamp),
+            "}");
+
+    ogs_thread_mutex_lock(&ctx->db_lock);
+    if (!mongoc_collection_update(
+            (mongoc_collection_t *)db_state.collection.balance,
+            MONGOC_UPDATE_NONE, query, update, NULL, &error)) {
+        ogs_error("[ocs] MongoDB debit_sms failed: %s", error.message);
+        ogs_thread_mutex_unlock(&ctx->db_lock);
+        bson_destroy(query);
+        bson_destroy(update);
+        return OGS_ERROR;
+    }
+    ogs_thread_mutex_unlock(&ctx->db_lock);
+
+    bson_destroy(query);
+    bson_destroy(update);
+    return OGS_OK;
+}
+
+/*
+ * Rollback SMS debit: reverse a prior ocs_db_debit_sms(count).
+ * Delta-based: sms_used -= count, sms_available += count.
+ * Used when usage insert fails after debit succeeded.
+ */
+int ocs_db_rollback_sms_debit(const char *imsi, int64_t count)
+{
+    ocs_context_t *ctx = ocs_self();
+    bson_t *query = NULL;
+    bson_t *update = NULL;
+    bson_error_t error;
+    char timestamp[32];
+
+    if (!db_state.initialized) return OGS_OK;
+    if (!imsi || !imsi[0] || count <= 0) return OGS_OK;
+
+    get_iso8601(timestamp, sizeof(timestamp));
+    query = BCON_NEW("imsi", BCON_UTF8(imsi));
+    update = BCON_NEW(
+            "$inc", "{",
+                "sms_used", BCON_INT64(-count),
+                "sms_available", BCON_INT64(count),
+            "}",
+            "$set", "{",
+                "updated_at", BCON_UTF8(timestamp),
+            "}");
+
+    ogs_thread_mutex_lock(&ctx->db_lock);
+    if (!mongoc_collection_update(
+            (mongoc_collection_t *)db_state.collection.balance,
+            MONGOC_UPDATE_NONE, query, update, NULL, &error)) {
+        ogs_error("[ocs] MongoDB rollback_sms_debit failed: %s", error.message);
+        ogs_thread_mutex_unlock(&ctx->db_lock);
+        bson_destroy(query);
+        bson_destroy(update);
+        return OGS_ERROR;
+    }
+    ogs_thread_mutex_unlock(&ctx->db_lock);
+
+    bson_destroy(query);
+    bson_destroy(update);
+    return OGS_OK;
+}
+
+/*
+ * Insert SMS usage record into ocs_usage_records.
+ */
+int ocs_db_insert_sms_usage(const char *session_id, const char *imsi,
+        int cc_request_type, int cc_request_number,
+        int64_t used_events, int64_t granted_events,
+        const char *charging_type, const char *tariff_rule_id,
+        int rating_group, int service_identifier,
+        const char *calling_party, const char *called_party,
+        int role_of_node, const char *charging_party,
+        const char *imsi_source)
+{
+    ocs_context_t *ctx = ocs_self();
+    bson_t *doc = NULL;
+    bson_error_t error;
+    char timestamp[32];
+    const char *type_str;
+
+    if (!db_state.initialized) return OGS_OK;
+
+    get_iso8601(timestamp, sizeof(timestamp));
+
+    switch (cc_request_type) {
+    case 1: type_str = "INITIAL"; break;
+    case 2: type_str = "UPDATE"; break;
+    case 3: type_str = "TERMINATION"; break;
+    case 4: type_str = "EVENT"; break;
+    default: type_str = "UNKNOWN"; break;
+    }
+
+    doc = BCON_NEW(
+            "session_id", BCON_UTF8(session_id ? session_id : ""),
+            "imsi", BCON_UTF8(imsi ? imsi : ""),
+            "apn", BCON_UTF8(""),
+            "interface_type", BCON_UTF8("ro"),
+            "cc_request_type", BCON_UTF8(type_str),
+            "cc_request_number", BCON_INT32(cc_request_number),
+            "input_octets", BCON_INT64(0),
+            "output_octets", BCON_INT64(0),
+            "total_octets", BCON_INT64(0),
+            "charging_type", BCON_UTF8(charging_type ? charging_type : "sms_event"),
+            "charged", BCON_BOOL(true),
+            "result_code", BCON_INT32(2001),
+            "granted_octets", BCON_INT64(0),
+            "validity_time", BCON_INT32(0),
+            "final_unit", BCON_BOOL(false),
+            "final_unit_action", BCON_INT32(0),
+            "granted_seconds", BCON_INT64(0),
+            "used_seconds", BCON_INT64(0),
+            "used_events", BCON_INT64(used_events),
+            "granted_events", BCON_INT64(granted_events),
+            "service", BCON_UTF8("sms"),
+            "calling_party", BCON_UTF8(calling_party ? calling_party : ""),
+            "called_party", BCON_UTF8(called_party ? called_party : ""),
+            "role_of_node", BCON_UTF8(ocs_db_ro_role_name(role_of_node)),
+            "charging_party", BCON_UTF8(charging_party ? charging_party : "calling"),
+            "imsi_source", BCON_UTF8(imsi_source ? imsi_source : ""),
+            "service_context_id", BCON_UTF8(""),
+            "rating_group", BCON_INT64(rating_group),
+            "service_identifier", BCON_INT64(service_identifier),
+            "tariff_rule_id", BCON_UTF8(tariff_rule_id ? tariff_rule_id : ""),
+            "created_at", BCON_UTF8(timestamp));
+
+    ogs_thread_mutex_lock(&ctx->db_lock);
+    if (!mongoc_collection_insert(
+            (mongoc_collection_t *)db_state.collection.usage,
+            MONGOC_INSERT_NONE, doc, NULL, &error)) {
+        if (error.domain == MONGOC_ERROR_SERVER &&
+            error.code == 11000) {
+            ogs_thread_mutex_unlock(&ctx->db_lock);
+            bson_destroy(doc);
+            return OGS_DUPLICATE;
+        }
+        ogs_error("[ocs] MongoDB insert sms usage failed: %s", error.message);
+        ogs_thread_mutex_unlock(&ctx->db_lock);
+        bson_destroy(doc);
+        return OGS_ERROR;
+    }
+    ogs_thread_mutex_unlock(&ctx->db_lock);
+
+    bson_destroy(doc);
+    return OGS_OK;
+}
+
+/*
+ * Check if an SMS usage record already exists for idempotency.
+ */
+bool ocs_db_find_sms_usage_exists(const char *session_id,
+        const char *cc_request_type, int cc_request_number)
+{
+    ocs_context_t *ctx = ocs_self();
+    bson_t *query = NULL;
+    bson_t *opts = NULL;
+    mongoc_cursor_t *cursor = NULL;
+    const bson_t *doc = NULL;
+    bool found = false;
+
+    if (!db_state.initialized) return false;
+    if (!session_id || !cc_request_type) return false;
+
+    query = BCON_NEW(
+            "session_id", BCON_UTF8(session_id),
+            "cc_request_type", BCON_UTF8(cc_request_type),
+            "cc_request_number", BCON_INT32(cc_request_number),
+            "charging_type", BCON_UTF8("sms_event"));
+    opts = BCON_NEW("limit", BCON_INT64(1));
+
+    ogs_thread_mutex_lock(&ctx->db_lock);
+    cursor = mongoc_collection_find_with_opts(
+            (mongoc_collection_t *)db_state.collection.usage,
+            query, opts, NULL);
+    if (mongoc_cursor_next(cursor, &doc))
+        found = true;
+    mongoc_cursor_destroy(cursor);
+    ogs_thread_mutex_unlock(&ctx->db_lock);
+
+    bson_destroy(query);
+    bson_destroy(opts);
+    return found;
+}
+
+/*
+ * Count active reservations for a specific session.
+ * Also sums reserved_octets across those reservations.
+ * Public wrapper for session-lifecycle use.
+ */
+int ocs_db_count_active_reservations_for_session(
+        const char *session_id, int *count, int64_t *sum_bytes)
+{
+    ocs_context_t *ctx = ocs_self();
+    bson_t *query;
+    mongoc_cursor_t *cursor;
+    const bson_t *doc;
+    bson_iter_t iter;
+    int n = 0;
+    int64_t sum = 0;
+
+    if (!db_state.initialized) return OGS_ERROR;
+    if (!session_id || !count || !sum_bytes) return OGS_ERROR;
+
+    query = BCON_NEW(
+            "session_id", BCON_UTF8(session_id),
+            "state", BCON_UTF8("active"));
+
+    ogs_thread_mutex_lock(&ctx->db_lock);
+    cursor = mongoc_collection_find_with_opts(
+            (mongoc_collection_t *)db_state.collection.reservation,
+            query, NULL, NULL);
+
+    while (mongoc_cursor_next(cursor, &doc)) {
+        n++;
+        if (bson_iter_init_find(&iter, doc, "reserved_octets") &&
+            BSON_ITER_HOLDS_INT64(&iter))
+            sum += bson_iter_int64(&iter);
+    }
+    mongoc_cursor_destroy(cursor);
+    ogs_thread_mutex_unlock(&ctx->db_lock);
+
+    bson_destroy(query);
+
+    *count = n;
+    *sum_bytes = sum;
+    return OGS_OK;
+}
+
+/*
+ * Sum all active reservation reserved_octets for an IMSI.
+ * Public wrapper for session-lifecycle use.
+ */
+int64_t ocs_db_sum_active_reservations_for_imsi(const char *imsi)
+{
+    ocs_context_t *ctx = ocs_self();
+    bson_t *query;
+    mongoc_cursor_t *cursor;
+    const bson_t *doc;
+    bson_iter_t iter;
+    int64_t sum = 0;
+
+    if (!db_state.initialized) return 0;
+    if (!imsi) return 0;
+
+    query = BCON_NEW(
+            "imsi", BCON_UTF8(imsi),
+            "state", BCON_UTF8("active"));
+
+    ogs_thread_mutex_lock(&ctx->db_lock);
+    cursor = mongoc_collection_find_with_opts(
+            (mongoc_collection_t *)db_state.collection.reservation,
+            query, NULL, NULL);
+
+    while (mongoc_cursor_next(cursor, &doc)) {
+        if (bson_iter_init_find(&iter, doc, "reserved_octets") &&
+            BSON_ITER_HOLDS_INT64(&iter))
+            sum += bson_iter_int64(&iter);
+    }
+    mongoc_cursor_destroy(cursor);
+    ogs_thread_mutex_unlock(&ctx->db_lock);
+
+    bson_destroy(query);
+    return sum;
+}
+
+/*
+ * Atomic claim: transition session from "active" to "closing" with cleanup_token.
+ * Uses conditional update: {session_id, state: "active"} → {state: "closing", ...}.
+ * If session is not "active", returns OGS_ERROR.
+ */
+int ocs_db_claim_session_cleanup(const char *session_id,
+        const char *cleanup_token, const char *cleanup_trigger,
+        char *pre_state, size_t pre_state_len)
+{
+    ocs_context_t *ctx = ocs_self();
+    bson_t *query = NULL;
+    bson_t *update = NULL;
+    bson_t *opts = NULL;
+    mongoc_cursor_t *cursor = NULL;
+    const bson_t *doc = NULL;
+    bson_iter_t iter;
+    bson_error_t error;
+    char timestamp[32];
+    bool found = false;
+
+    if (!db_state.initialized) return OGS_ERROR;
+    if (!session_id || !cleanup_token) return OGS_ERROR;
+
+    get_iso8601(timestamp, sizeof(timestamp));
+
+    /* Read current state first */
+    query = BCON_NEW("session_id", BCON_UTF8(session_id));
+    opts = BCON_NEW("limit", BCON_INT64(1),
+            "projection", "{", "state", BCON_INT32(1), "}");
+
+    ogs_thread_mutex_lock(&ctx->db_lock);
+    cursor = mongoc_collection_find_with_opts(
+            (mongoc_collection_t *)db_state.collection.session,
+            query, opts, NULL);
+
+    if (mongoc_cursor_next(cursor, &doc)) {
+        found = true;
+        if (bson_iter_init_find(&iter, doc, "state") &&
+            BSON_ITER_HOLDS_UTF8(&iter)) {
+            const char *st = bson_iter_utf8(&iter, NULL);
+            if (pre_state && pre_state_len > 0)
+                ogs_cpystrn(pre_state, st, pre_state_len);
+        }
+    }
+    mongoc_cursor_destroy(cursor);
+    bson_destroy(query);
+    bson_destroy(opts);
+
+    if (!found) {
+        ogs_thread_mutex_unlock(&ctx->db_lock);
+        return OGS_ERROR;
+    }
+
+    /* Atomic claim: conditional update with state="active" guard */
+    query = BCON_NEW(
+            "session_id", BCON_UTF8(session_id),
+            "state", BCON_UTF8("active"));
+    update = BCON_NEW(
+            "$set",
+            "{",
+                "state", BCON_UTF8("closing"),
+                "cleanup_token", BCON_UTF8(cleanup_token),
+                "cleanup_trigger", BCON_UTF8(cleanup_trigger ? cleanup_trigger : "unknown"),
+                "cleanup_stage", BCON_UTF8("CLAIMED"),
+                "cleanup_updated_at", BCON_UTF8(timestamp),
+            "}");
+
+    if (!mongoc_collection_update(
+            (mongoc_collection_t *)db_state.collection.session,
+            MONGOC_UPDATE_NONE, query, update, NULL, &error)) {
+        ogs_error("[ocs] claim_session_cleanup failed: %s", error.message);
+        ogs_thread_mutex_unlock(&ctx->db_lock);
+        bson_destroy(query);
+        bson_destroy(update);
+        return OGS_ERROR;
+    }
+
+    /* Check if the update actually matched (session was still "active") */
+    {
+        /* Re-read to verify state transition */
+        bson_t *verify_query = BCON_NEW("session_id", BCON_UTF8(session_id));
+        bson_t *verify_opts = BCON_NEW("limit", BCON_INT64(1),
+                "projection", "{", "state", BCON_INT32(1), "cleanup_token", BCON_INT32(1), "}");
+        mongoc_cursor_t *verify_cursor = mongoc_collection_find_with_opts(
+                (mongoc_collection_t *)db_state.collection.session,
+                verify_query, verify_opts, NULL);
+        const bson_t *verify_doc = NULL;
+        bool claim_ok = false;
+
+        if (mongoc_cursor_next(verify_cursor, &verify_doc)) {
+            if (bson_iter_init_find(&iter, verify_doc, "state") &&
+                BSON_ITER_HOLDS_UTF8(&iter) &&
+                strcmp(bson_iter_utf8(&iter, NULL), "closing") == 0 &&
+                bson_iter_init_find(&iter, verify_doc, "cleanup_token") &&
+                BSON_ITER_HOLDS_UTF8(&iter) &&
+                strcmp(bson_iter_utf8(&iter, NULL), cleanup_token) == 0) {
+                claim_ok = true;
+            }
+        }
+        mongoc_cursor_destroy(verify_cursor);
+        bson_destroy(verify_query);
+        bson_destroy(verify_opts);
+
+        if (!claim_ok) {
+            ogs_thread_mutex_unlock(&ctx->db_lock);
+            bson_destroy(query);
+            bson_destroy(update);
+            return OGS_ERROR;
+        }
+    }
+
+    ogs_thread_mutex_unlock(&ctx->db_lock);
+    bson_destroy(query);
+    bson_destroy(update);
+
+    ogs_info("[ocs] claim_session_cleanup session=%s token=%s",
+            session_id, cleanup_token);
+    return OGS_OK;
+}
+
+/*
+ * Atomic claim: transition session from "active" to "closing" for CCR-T.
+ * Lightweight version — does NOT set cleanup_token/cleanup_trigger,
+ * so Lifecycle can still claim the session later if needed.
+ *
+ * If session is not "active", returns OGS_ERROR (caller should reject CCR-T).
+ */
+int ocs_db_claim_session_termination(const char *session_id)
+{
+    ocs_context_t *ctx = ocs_self();
+    bson_t *query = NULL;
+    bson_t *update = NULL;
+    bson_error_t error;
+
+    if (!db_state.initialized) return OGS_ERROR;
+    if (!session_id) return OGS_ERROR;
+
+    ogs_thread_mutex_lock(&ctx->db_lock);
+
+    /* Atomic conditional update: only succeeds if state=="active" */
+    query = BCON_NEW(
+            "session_id", BCON_UTF8(session_id),
+            "state", BCON_UTF8("active"));
+    update = BCON_NEW(
+            "$set",
+            "{",
+                "state", BCON_UTF8("closing"),
+            "}");
+
+    if (!mongoc_collection_update(
+            (mongoc_collection_t *)db_state.collection.session,
+            MONGOC_UPDATE_NONE, query, update, NULL, &error)) {
+        ogs_error("[ocs] claim_session_termination failed: %s",
+                error.message);
+        ogs_thread_mutex_unlock(&ctx->db_lock);
+        bson_destroy(query);
+        bson_destroy(update);
+        return OGS_ERROR;
+    }
+
+    ogs_thread_mutex_unlock(&ctx->db_lock);
+    bson_destroy(query);
+    bson_destroy(update);
+
+    ogs_info("[ocs] claim_session_termination session=%s state=active→closing",
+            session_id);
+    return OGS_OK;
+}
+
+/*
+ * Check if session is in "closing" state owned by Gy (no cleanup_token).
+ * Returns OGS_OK if session is Gy-closing, OGS_ERROR otherwise.
+ *
+ * Gy CCR-T sets state="closing" without cleanup_token.
+ * Lifecycle sets state="closing" WITH cleanup_token.
+ * This distinction allows CCR-T to resume interrupted termination
+ * without interfering with Lifecycle cleanup.
+ */
+int ocs_db_is_gy_closing(const char *session_id)
+{
+    ocs_context_t *ctx = ocs_self();
+    bson_t *query = NULL;
+    bson_t *opts = NULL;
+    mongoc_cursor_t *cursor = NULL;
+    const bson_t *doc = NULL;
+    bson_iter_t iter;
+    int result = OGS_ERROR;
+
+    if (!db_state.initialized) return OGS_ERROR;
+    if (!session_id) return OGS_ERROR;
+
+    query = BCON_NEW(
+            "session_id", BCON_UTF8(session_id),
+            "state", BCON_UTF8("closing"));
+    opts = BCON_NEW(
+            "limit", BCON_INT64(1),
+            "projection", "{",
+                "state", BCON_INT32(1),
+                "cleanup_token", BCON_INT32(1),
+            "}");
+
+    ogs_thread_mutex_lock(&ctx->db_lock);
+    cursor = mongoc_collection_find_with_opts(
+            (mongoc_collection_t *)db_state.collection.session,
+            query, opts, NULL);
+
+    if (mongoc_cursor_next(cursor, &doc)) {
+        /*
+         * Gy closing: cleanup_token is missing or empty string.
+         * Lifecycle closing: cleanup_token is non-empty.
+         */
+        if (bson_iter_init_find(&iter, doc, "cleanup_token")) {
+            const char *token = bson_iter_utf8(&iter, NULL);
+            if (!token || token[0] == '\0') {
+                result = OGS_OK;  /* Gy owns this closing */
+            }
+            /* else: Lifecycle owns it → result stays OGS_ERROR */
+        } else {
+            /* cleanup_token field missing → Gy closing */
+            result = OGS_OK;
+        }
+    }
+
+    mongoc_cursor_destroy(cursor);
+    ogs_thread_mutex_unlock(&ctx->db_lock);
+
+    bson_destroy(query);
+    bson_destroy(opts);
+
+    return result;
+}
+
+/*
+ * Update cleanup_stage on a session.
+ * Filters by session_id and cleanup_token for concurrency safety.
+ */
+int ocs_db_update_cleanup_stage(const char *session_id,
+        const char *cleanup_token, const char *stage)
+{
+    ocs_context_t *ctx = ocs_self();
+    bson_t *query = NULL;
+    bson_t *update = NULL;
+    bson_error_t error;
+    char timestamp[32];
+
+    if (!db_state.initialized) return OGS_ERROR;
+    if (!session_id || !cleanup_token || !stage) return OGS_ERROR;
+
+    get_iso8601(timestamp, sizeof(timestamp));
+
+    query = BCON_NEW(
+            "session_id", BCON_UTF8(session_id),
+            "cleanup_token", BCON_UTF8(cleanup_token));
+    update = BCON_NEW(
+            "$set",
+            "{",
+                "cleanup_stage", BCON_UTF8(stage),
+                "cleanup_updated_at", BCON_UTF8(timestamp),
+            "}");
+
+    ogs_thread_mutex_lock(&ctx->db_lock);
+    if (!mongoc_collection_update(
+            (mongoc_collection_t *)db_state.collection.session,
+            MONGOC_UPDATE_NONE, query, update, NULL, &error)) {
+        ogs_error("[ocs] update_cleanup_stage failed: %s", error.message);
+        ogs_thread_mutex_unlock(&ctx->db_lock);
+        bson_destroy(query);
+        bson_destroy(update);
+        return OGS_ERROR;
+    }
+    ogs_thread_mutex_unlock(&ctx->db_lock);
+
+    bson_destroy(query);
+    bson_destroy(update);
+    return OGS_OK;
+}
+
+/*
+ * Write frozen decision fields on a claimed session.
+ * Called after claim to persist decision evidence for recovery.
+ * Filters by session_id and cleanup_token for concurrency safety.
+ */
+int ocs_db_write_claim_frozen_fields(const char *session_id,
+        const char *cleanup_token,
+        const char *cleanup_trigger,
+        const char *cleanup_decision,
+        const char *cleanup_apn,
+        const char *cleanup_apn_policy_name,
+        int cleanup_apn_policy_version,
+        bool cleanup_apn_allowed,
+        int expected_reservation_count,
+        int64_t expected_reserved_octets,
+        int64_t expected_balance_version)
+{
+    ocs_context_t *ctx = ocs_self();
+    bson_t *query = NULL;
+    bson_t *update = NULL;
+    bson_error_t error;
+
+    if (!db_state.initialized) return OGS_ERROR;
+    if (!session_id || !cleanup_token) return OGS_ERROR;
+
+    query = BCON_NEW(
+            "session_id", BCON_UTF8(session_id),
+            "cleanup_token", BCON_UTF8(cleanup_token));
+
+    bson_t set_doc;
+    bson_init(&set_doc);
+    if (cleanup_trigger)
+        BSON_APPEND_UTF8(&set_doc, "cleanup_trigger", cleanup_trigger);
+    if (cleanup_decision)
+        BSON_APPEND_UTF8(&set_doc, "cleanup_decision", cleanup_decision);
+    if (cleanup_apn)
+        BSON_APPEND_UTF8(&set_doc, "cleanup_apn", cleanup_apn);
+    if (cleanup_apn_policy_name)
+        BSON_APPEND_UTF8(&set_doc, "cleanup_apn_policy_name", cleanup_apn_policy_name);
+    BSON_APPEND_INT32(&set_doc, "cleanup_apn_policy_version", cleanup_apn_policy_version);
+    BSON_APPEND_BOOL(&set_doc, "cleanup_apn_allowed", cleanup_apn_allowed);
+    BSON_APPEND_INT32(&set_doc, "cleanup_expected_reservation_count", expected_reservation_count);
+    BSON_APPEND_INT64(&set_doc, "cleanup_expected_reserved_octets", expected_reserved_octets);
+    BSON_APPEND_INT64(&set_doc, "cleanup_expected_balance_version", expected_balance_version);
+
+    update = BCON_NEW("$set", BCON_DOCUMENT(&set_doc));
+
+    ogs_thread_mutex_lock(&ctx->db_lock);
+    if (!mongoc_collection_update(
+            (mongoc_collection_t *)db_state.collection.session,
+            MONGOC_UPDATE_NONE, query, update, NULL, &error)) {
+        ogs_error("[ocs] write_claim_frozen_fields failed: %s", error.message);
+        ogs_thread_mutex_unlock(&ctx->db_lock);
+        bson_destroy(query);
+        bson_destroy(update);
+        bson_destroy(&set_doc);
+        return OGS_ERROR;
+    }
+    ogs_thread_mutex_unlock(&ctx->db_lock);
+
+    bson_destroy(query);
+    bson_destroy(update);
+    bson_destroy(&set_doc);
+    return OGS_OK;
+}
+
+/*
+ * Find sessions in "closing" state (for recovery of interrupted cleanups).
+ */
+int ocs_db_find_closing_sessions(ocs_db_session_t *out,
+        size_t max_out, size_t *total_count)
+{
+    ocs_context_t *ctx = ocs_self();
+    bson_t *query = NULL;
+    mongoc_cursor_t *cursor = NULL;
+    const bson_t *doc = NULL;
+    bson_iter_t iter;
+    size_t n = 0, filled = 0;
+
+    if (!db_state.initialized) return OGS_ERROR;
+    if (!out || !total_count) return OGS_ERROR;
+
+    query = BCON_NEW(
+            "state", BCON_UTF8("closing"),
+            "cleanup_token", "{", "$exists", BCON_BOOL(true), "}");
+
+    ogs_thread_mutex_lock(&ctx->db_lock);
+    cursor = mongoc_collection_find_with_opts(
+            (mongoc_collection_t *)db_state.collection.session,
+            query, NULL, NULL);
+
+    while (mongoc_cursor_next(cursor, &doc)) {
+        n++;
+        if (filled >= max_out) continue;
+
+        ocs_db_session_t *s = &out[filled];
+        memset(s, 0, sizeof(*s));
+
+        if (bson_iter_init_find(&iter, doc, "session_id") &&
+            BSON_ITER_HOLDS_UTF8(&iter))
+            ogs_cpystrn(s->session_id, bson_iter_utf8(&iter, NULL), sizeof(s->session_id));
+        if (bson_iter_init_find(&iter, doc, "imsi") &&
+            BSON_ITER_HOLDS_UTF8(&iter))
+            ogs_cpystrn(s->imsi, bson_iter_utf8(&iter, NULL), sizeof(s->imsi));
+        if (bson_iter_init_find(&iter, doc, "apn") &&
+            BSON_ITER_HOLDS_UTF8(&iter))
+            ogs_cpystrn(s->apn, bson_iter_utf8(&iter, NULL), sizeof(s->apn));
+        if (bson_iter_init_find(&iter, doc, "state") &&
+            BSON_ITER_HOLDS_UTF8(&iter))
+            ogs_cpystrn(s->state, bson_iter_utf8(&iter, NULL), sizeof(s->state));
+        if (bson_iter_init_find(&iter, doc, "started_at") &&
+            BSON_ITER_HOLDS_UTF8(&iter))
+            ogs_cpystrn(s->started_at, bson_iter_utf8(&iter, NULL), sizeof(s->started_at));
+        if (bson_iter_init_find(&iter, doc, "last_update_at") &&
+            BSON_ITER_HOLDS_UTF8(&iter))
+            ogs_cpystrn(s->last_update_at, bson_iter_utf8(&iter, NULL), sizeof(s->last_update_at));
+
+        filled++;
+    }
+    mongoc_cursor_destroy(cursor);
+    ogs_thread_mutex_unlock(&ctx->db_lock);
+
+    bson_destroy(query);
+
+    *total_count = n;
+    return OGS_OK;
+}
+
+/*
+ * Find closed sessions with SESSION_CLOSED stage but no lifecycle event.
+ * Query: state="closed", cleanup_stage="SESSION_CLOSED",
+ *        cleanup_token exists, cleanup_decision exists, cleanup_trigger exists.
+ */
+int ocs_db_find_sessions_pending_lifecycle_event(ocs_db_session_t *out,
+        size_t max_out, size_t *total_count)
+{
+    ocs_context_t *ctx = ocs_self();
+    bson_t *query = NULL;
+    mongoc_cursor_t *cursor = NULL;
+    const bson_t *doc = NULL;
+    bson_iter_t iter;
+    size_t n = 0, filled = 0;
+
+    if (!db_state.initialized) return OGS_ERROR;
+    if (!out || !total_count) return OGS_ERROR;
+
+    query = BCON_NEW(
+            "state", BCON_UTF8("closed"),
+            "cleanup_stage", BCON_UTF8("SESSION_CLOSED"),
+            "cleanup_token", "{", "$exists", BCON_BOOL(true), "}",
+            "cleanup_decision", "{", "$exists", BCON_BOOL(true), "}",
+            "cleanup_trigger", "{", "$exists", BCON_BOOL(true), "}");
+
+    ogs_thread_mutex_lock(&ctx->db_lock);
+    cursor = mongoc_collection_find_with_opts(
+            (mongoc_collection_t *)db_state.collection.session,
+            query, NULL, NULL);
+
+    while (mongoc_cursor_next(cursor, &doc)) {
+        n++;
+        if (filled >= max_out) continue;
+
+        ocs_db_session_t *s = &out[filled];
+        memset(s, 0, sizeof(*s));
+
+        if (bson_iter_init_find(&iter, doc, "session_id") &&
+            BSON_ITER_HOLDS_UTF8(&iter))
+            ogs_cpystrn(s->session_id, bson_iter_utf8(&iter, NULL), sizeof(s->session_id));
+        if (bson_iter_init_find(&iter, doc, "imsi") &&
+            BSON_ITER_HOLDS_UTF8(&iter))
+            ogs_cpystrn(s->imsi, bson_iter_utf8(&iter, NULL), sizeof(s->imsi));
+        if (bson_iter_init_find(&iter, doc, "apn") &&
+            BSON_ITER_HOLDS_UTF8(&iter))
+            ogs_cpystrn(s->apn, bson_iter_utf8(&iter, NULL), sizeof(s->apn));
+        if (bson_iter_init_find(&iter, doc, "state") &&
+            BSON_ITER_HOLDS_UTF8(&iter))
+            ogs_cpystrn(s->state, bson_iter_utf8(&iter, NULL), sizeof(s->state));
+        if (bson_iter_init_find(&iter, doc, "cleanup_stage") &&
+            BSON_ITER_HOLDS_UTF8(&iter))
+            ogs_cpystrn(s->cleanup_stage, bson_iter_utf8(&iter, NULL), sizeof(s->cleanup_stage));
+        if (bson_iter_init_find(&iter, doc, "cleanup_token") &&
+            BSON_ITER_HOLDS_UTF8(&iter))
+            ogs_cpystrn(s->cleanup_token, bson_iter_utf8(&iter, NULL), sizeof(s->cleanup_token));
+        if (bson_iter_init_find(&iter, doc, "cleanup_decision") &&
+            BSON_ITER_HOLDS_UTF8(&iter))
+            ogs_cpystrn(s->cleanup_decision, bson_iter_utf8(&iter, NULL), sizeof(s->cleanup_decision));
+        if (bson_iter_init_find(&iter, doc, "cleanup_trigger") &&
+            BSON_ITER_HOLDS_UTF8(&iter))
+            ogs_cpystrn(s->cleanup_trigger, bson_iter_utf8(&iter, NULL), sizeof(s->cleanup_trigger));
+
+        filled++;
+    }
+    mongoc_cursor_destroy(cursor);
+    ogs_thread_mutex_unlock(&ctx->db_lock);
+
+    bson_destroy(query);
+
+    *total_count = n;
+    return OGS_OK;
+}
+
+/*
+ * Write a lifecycle event to ocs_events.
+ */
+int ocs_db_write_lifecycle_event(const char *imsi,
+        const char *session_id, const char *cleanup_token,
+        const char *event_type, const char *trigger,
+        const char *decision, const char *close_reason,
+        int64_t released_bytes, const char *result,
+        const char *error_msg)
+{
+    ocs_context_t *ctx = ocs_self();
+    bson_t *doc = NULL;
+    bson_error_t error;
+    char timestamp[32];
+
+    if (!db_state.initialized) return OGS_ERROR;
+    if (!imsi || !session_id || !event_type) return OGS_ERROR;
+
+    get_iso8601(timestamp, sizeof(timestamp));
+
+    doc = BCON_NEW(
+            "event_type", BCON_UTF8(event_type),
+            "action", BCON_UTF8("cleanup"),
+            "trigger", BCON_UTF8(trigger ? trigger : "periodic"),
+            "imsi", BCON_UTF8(imsi),
+            "session_id", BCON_UTF8(session_id),
+            "cleanup_token", BCON_UTF8(cleanup_token ? cleanup_token : ""),
+            "decision", BCON_UTF8(decision ? decision : ""),
+            "close_reason", BCON_UTF8(close_reason ? close_reason : ""),
+            "released_bytes", BCON_INT64(released_bytes),
+            "result", BCON_UTF8(result ? result : "success"),
+            "error", BCON_UTF8(error_msg ? error_msg : ""),
+            "created_at", BCON_UTF8(timestamp));
+
+    ogs_thread_mutex_lock(&ctx->db_lock);
+    if (!mongoc_collection_insert(
+            (mongoc_collection_t *)db_state.collection.event,
+            MONGOC_INSERT_NONE, doc, NULL, &error)) {
+        ogs_error("[ocs] write_lifecycle_event failed: %s", error.message);
+        ogs_thread_mutex_unlock(&ctx->db_lock);
+        bson_destroy(doc);
+        return OGS_ERROR;
+    }
+    ogs_thread_mutex_unlock(&ctx->db_lock);
+
+    bson_destroy(doc);
+    return OGS_OK;
+}
+
+int ocs_db_write_lifecycle_event_v2(const char *imsi,
+        const char *session_id, const char *cleanup_token,
+        const char *event_type, const char *trigger,
+        const char *decision, const char *close_reason,
+        int64_t released_bytes, const char *result,
+        const char *error_msg,
+        const char *session_apn,
+        bool cleanup_apn_allowed,
+        const char *cleanup_apn_policy_name,
+        int cleanup_apn_policy_version,
+        bool session_updated,
+        bool reservation_updated,
+        bool balance_update_performed,
+        bool usage_created,
+        int64_t balance_adjustment,
+        const char *classification,
+        const char *last_activity_at,
+        int64_t stale_age_seconds)
+{
+    ocs_context_t *ctx = ocs_self();
+    bson_t *doc = NULL;
+    bson_error_t error;
+    char timestamp[32];
+
+    if (!db_state.initialized) return OGS_ERROR;
+    if (!imsi || !session_id || !event_type) return OGS_ERROR;
+
+    get_iso8601(timestamp, sizeof(timestamp));
+
+    doc = BCON_NEW(
+            "event_type", BCON_UTF8(event_type),
+            "action", BCON_UTF8("cleanup"),
+            "trigger", BCON_UTF8(trigger ? trigger : "periodic"),
+            "imsi", BCON_UTF8(imsi),
+            "session_id", BCON_UTF8(session_id),
+            "cleanup_token", BCON_UTF8(cleanup_token ? cleanup_token : ""),
+            "decision", BCON_UTF8(decision ? decision : ""),
+            "classification", BCON_UTF8(classification ? classification : ""),
+            "close_reason", BCON_UTF8(close_reason ? close_reason : ""),
+            "last_activity_at", BCON_UTF8(last_activity_at ? last_activity_at : ""),
+            "stale_age_seconds", BCON_INT64(stale_age_seconds),
+            "released_bytes", BCON_INT64(released_bytes),
+            "result", BCON_UTF8(result ? result : "success"),
+            "error", BCON_UTF8(error_msg ? error_msg : ""),
+            "session_apn", BCON_UTF8(session_apn ? session_apn : ""),
+            "cleanup_apn_allowed", BCON_BOOL(cleanup_apn_allowed),
+            "cleanup_apn_policy_name",
+                BCON_UTF8(cleanup_apn_policy_name ? cleanup_apn_policy_name : ""),
+            "cleanup_apn_policy_version", BCON_INT32(cleanup_apn_policy_version),
+            "session_updated", BCON_BOOL(session_updated),
+            "reservation_updated", BCON_BOOL(reservation_updated),
+            "balance_update_performed", BCON_BOOL(balance_update_performed),
+            "usage_created", BCON_BOOL(usage_created),
+            "balance_adjustment", BCON_INT64(balance_adjustment),
+            "created_at", BCON_UTF8(timestamp));
+
+    ogs_thread_mutex_lock(&ctx->db_lock);
+    if (!mongoc_collection_insert(
+            (mongoc_collection_t *)db_state.collection.event,
+            MONGOC_INSERT_NONE, doc, NULL, &error)) {
+        ogs_error("[ocs] write_lifecycle_event_v2 failed: %s", error.message);
+        ogs_thread_mutex_unlock(&ctx->db_lock);
+        bson_destroy(doc);
+        return OGS_ERROR;
+    }
+    ogs_thread_mutex_unlock(&ctx->db_lock);
+
+    bson_destroy(doc);
+    return OGS_OK;
+}
+
+/*
+ * Find auto-cleanup candidates: active Gy sessions with inactivity > threshold.
+ * Only returns sessions old enough to be candidates.
+ * Sorted by last_update_at ascending (oldest first).
+ */
+int ocs_db_find_auto_cleanup_candidates(
+        int64_t inactivity_seconds,
+        ocs_db_session_t *out, size_t max_out, size_t *total_count)
+{
+    ocs_context_t *ctx = ocs_self();
+    bson_t *query = NULL;
+    bson_t *opts = NULL;
+    mongoc_cursor_t *cursor = NULL;
+    const bson_t *doc = NULL;
+    bson_iter_t iter;
+    size_t n = 0, filled = 0;
+    char cutoff[32];
+    time_t cutoff_time;
+
+    if (!db_state.initialized) return OGS_ERROR;
+    if (!out || !total_count) return OGS_ERROR;
+
+    /* Calculate cutoff timestamp: now - inactivity_seconds */
+    cutoff_time = time(NULL) - (time_t)inactivity_seconds;
+    {
+        struct tm tm;
+        gmtime_r(&cutoff_time, &tm);
+        strftime(cutoff, sizeof(cutoff), "%Y-%m-%dT%H:%M:%SZ", &tm);
+    }
+
+    /* Query: state=active, last_update_at < cutoff */
+    query = BCON_NEW(
+            "state", BCON_UTF8("active"),
+            "last_update_at", "{", "$lt", BCON_UTF8(cutoff), "}");
+
+    /* Sort by last_update_at ascending (oldest first) */
+    opts = BCON_NEW("sort", "{", "last_update_at", BCON_INT32(1), "}");
+
+    ogs_thread_mutex_lock(&ctx->db_lock);
+    cursor = mongoc_collection_find_with_opts(
+            (mongoc_collection_t *)db_state.collection.session,
+            query, opts, NULL);
+
+    while (mongoc_cursor_next(cursor, &doc)) {
+        n++;
+        if (filled >= max_out) continue;
+
+        ocs_db_session_t *s = &out[filled];
+        memset(s, 0, sizeof(*s));
+
+        if (bson_iter_init_find(&iter, doc, "session_id") &&
+            BSON_ITER_HOLDS_UTF8(&iter))
+            ogs_cpystrn(s->session_id, bson_iter_utf8(&iter, NULL), sizeof(s->session_id));
+        if (bson_iter_init_find(&iter, doc, "imsi") &&
+            BSON_ITER_HOLDS_UTF8(&iter))
+            ogs_cpystrn(s->imsi, bson_iter_utf8(&iter, NULL), sizeof(s->imsi));
+        if (bson_iter_init_find(&iter, doc, "apn") &&
+            BSON_ITER_HOLDS_UTF8(&iter))
+            ogs_cpystrn(s->apn, bson_iter_utf8(&iter, NULL), sizeof(s->apn));
+        if (bson_iter_init_find(&iter, doc, "state") &&
+            BSON_ITER_HOLDS_UTF8(&iter))
+            ogs_cpystrn(s->state, bson_iter_utf8(&iter, NULL), sizeof(s->state));
+        if (bson_iter_init_find(&iter, doc, "started_at") &&
+            BSON_ITER_HOLDS_UTF8(&iter))
+            ogs_cpystrn(s->started_at, bson_iter_utf8(&iter, NULL), sizeof(s->started_at));
+        if (bson_iter_init_find(&iter, doc, "last_update_at") &&
+            BSON_ITER_HOLDS_UTF8(&iter))
+            ogs_cpystrn(s->last_update_at, bson_iter_utf8(&iter, NULL), sizeof(s->last_update_at));
+        if (bson_iter_init_find(&iter, doc, "interface_type") &&
+            BSON_ITER_HOLDS_UTF8(&iter))
+            ogs_cpystrn(s->interface_type, bson_iter_utf8(&iter, NULL), sizeof(s->interface_type));
+        if (bson_iter_init_find(&iter, doc, "cleanup_stage") &&
+            BSON_ITER_HOLDS_UTF8(&iter))
+            ogs_cpystrn(s->cleanup_stage, bson_iter_utf8(&iter, NULL), sizeof(s->cleanup_stage));
+
+        filled++;
+    }
+    mongoc_cursor_destroy(cursor);
+    ogs_thread_mutex_unlock(&ctx->db_lock);
+
+    bson_destroy(query);
+    bson_destroy(opts);
+
+    *total_count = n;
+    return OGS_OK;
+}
+
+/*
+ * Sum current_reservation of all active Ro Voice sessions for an IMSI.
+ * Used by CCR-I gap guard to detect unattributed reservation from crash.
+ * Returns OGS_OK and sets *out_sum, or OGS_ERROR on failure.
+ */
+int ocs_db_sum_active_session_reservations(const char *imsi, int64_t *out_sum)
+{
+    ocs_context_t *ctx = ocs_self();
+    bson_t *query = NULL;
+    mongoc_cursor_t *cursor = NULL;
+    const bson_t *doc = NULL;
+    bson_iter_t iter;
+    int64_t sum = 0;
+
+    if (!db_state.initialized) return OGS_ERROR;
+    if (!imsi || !out_sum) return OGS_ERROR;
+
+    *out_sum = 0;
+
+    query = BCON_NEW(
+            "imsi", BCON_UTF8(imsi),
+            "state", BCON_UTF8("active"),
+            "interface_type", BCON_UTF8("ro"));
+
+    ogs_thread_mutex_lock(&ctx->db_lock);
+    cursor = mongoc_collection_find_with_opts(
+            (mongoc_collection_t *)db_state.collection.session,
+            query, NULL, NULL);
+    while (cursor && mongoc_cursor_next(cursor, &doc)) {
+        if (bson_iter_init_find(&iter, doc, "current_reservation") &&
+            BSON_ITER_HOLDS_INT64(&iter))
+            sum += bson_iter_int64(&iter);
+    }
+    if (cursor) mongoc_cursor_destroy(cursor);
+    ogs_thread_mutex_unlock(&ctx->db_lock);
+
+    bson_destroy(query);
+
+    *out_sum = sum;
+    return OGS_OK;
+}
+
+/*
+ * Find an INITIAL reservation document and extract fields needed
+ * to reconstruct a missing session (I-CRASH2 resume).
+ *
+ * Returns OGS_OK if found, OGS_ERROR if not.
+ * Out parameters are set only on OGS_OK.
+ */
+int ocs_db_find_reservation_for_resume(
+        const char *session_id, int cc_request_number,
+        int64_t *out_granted, char *out_imsi, size_t imsi_buf_size)
+{
+    ocs_context_t *ctx = ocs_self();
+    bson_t *query = NULL;
+    bson_t *opts = NULL;
+    mongoc_cursor_t *cursor = NULL;
+    const bson_t *doc = NULL;
+    bson_iter_t iter;
+    int found = 0;
+
+    if (!db_state.initialized) return OGS_ERROR;
+    if (!session_id || !out_granted || !out_imsi) return OGS_ERROR;
+
+    *out_granted = 0;
+    out_imsi[0] = '\0';
+
+    query = BCON_NEW(
+            "session_id", BCON_UTF8(session_id),
+            "interface_type", BCON_UTF8("ro"),
+            "cc_request_type", BCON_UTF8("INITIAL"),
+            "cc_request_number", BCON_INT32(cc_request_number));
+    opts = BCON_NEW("limit", BCON_INT64(1));
+
+    ogs_thread_mutex_lock(&ctx->db_lock);
+    cursor = mongoc_collection_find_with_opts(
+            (mongoc_collection_t *)db_state.collection.reservation,
+            query, opts, NULL);
+    if (cursor && mongoc_cursor_next(cursor, &doc)) {
+        if (bson_iter_init_find(&iter, doc, "granted") &&
+            BSON_ITER_HOLDS_INT64(&iter))
+            *out_granted = bson_iter_int64(&iter);
+        if (bson_iter_init_find(&iter, doc, "imsi") &&
+            BSON_ITER_HOLDS_UTF8(&iter)) {
+            const char *s = bson_iter_utf8(&iter, NULL);
+            if (s) ogs_cpystrn(out_imsi, s, imsi_buf_size);
+        }
+        found = 1;
+    }
+    if (cursor) mongoc_cursor_destroy(cursor);
+    ogs_thread_mutex_unlock(&ctx->db_lock);
+
+    bson_destroy(query);
+    bson_destroy(opts);
+
+    return found ? OGS_OK : OGS_ERROR;
+}
