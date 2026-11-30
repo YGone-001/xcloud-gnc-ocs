@@ -583,8 +583,8 @@ static int ocs_gy_ccr_cb(
                     cc_request_type, cc_request_number);
         }
 
-        /* Step 2: Check subscriber status */
-        if (strcmp(subscriber.status, "active") != 0) {
+        /* Step 2: Check subscriber status (shared eligibility policy) */
+        if (!ocs_db_subscriber_is_active(&subscriber)) {
             ogs_warn("[ocs] CCR-I subscriber not active: "
                      "imsi=%s status=%s",
                     imsi, subscriber.status);

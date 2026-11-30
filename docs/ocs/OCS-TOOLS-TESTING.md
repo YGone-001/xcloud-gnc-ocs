@@ -55,29 +55,54 @@ OCS 运维工具与自动化测试脚本的完整参考。
 
 ---
 
-## 运行前提
+## 运行前提：隔离数据库（强制）
+
+测试**不得**连接生产 `xcloud` 数据库。旧的"连生产库 + 测试 IMSI 前缀"做法已废弃。
 
 ```text
-运行目录：/usr/local/src/xcloud
-数据库：xcloud（使用生产 DB，测试 IMSI 隔离）
-OCS 进程：ocsd 必须运行（test 脚本复用生产进程）
-网络：127.0.0.17:9090（HTTP metrics endpoint）
+数据库：必须显式提供 OCS_TEST_MONGODB_URI，且指向 loopback 上的可丢弃实例
+隔离确认：OCS_TEST_ISOLATION_CONFIRMED=1（由 runner 在核验 dbPath 后设置）
+无隐式回退：未设置 URI 时脚本以退出码 3 直接终止
+拒绝：数据库名为 xcloud / xcloud_*
 ```
 
-所有测试脚本使用测试 IMSI 前缀（如 `99999000000200*`、`00101000099*`），cleanup 时删除测试数据，不影响生产 IMSI。
+隔离逻辑集中在 `misc/tools/ocs/lib/ocs-test-env.sh`（`ocs_test_env_require`）。
 
 ---
 
 ## 运行方式
 
-```bash
-# 运行单个测试
-cd /usr/local/src/xcloud
-bash misc/tools/ocs/test-<name>.sh
+### 1. C 代码路径（推荐）
 
-# 运行所有测试
-for f in misc/tools/ocs/test-*.sh; do echo "=== $f ==="; bash "$f" || true; done
+`ocs-charging-harness` 链接真实的 `libocs` 静态库，直接调用生产环境使用的计费 DB 函数，
+不是 MongoDB shell 模拟。
+
+```bash
+./compile.sh
+ninja -C build src/ocs/ocs-charging-harness
+./misc/tools/ocs/test-charging-integrity.sh      # 自带一次性 mongod
 ```
+
+覆盖场景：voice-ok / voice-zero / voice-missing / voice-capped、
+sms-ok / sms-insufficient / sms-concurrent-last / sms-rollback / sms-rollback-guard /
+sms-usage-idempotent、settle-ok / settle-retry / settle-overuse /
+settle-crash-recovery / settle-no-reservation、eligibility，
+以及数据库不可用故障注入（voice/sms/settle-db-outage）。
+
+### 2. 旧脚本（mongosh 模拟）
+
+`test-sms-event-safety.sh`、`test-ccrt-failure-safe.sh`、`test-ccru-failure-safe.sh`、
+`test-ccri-crash-durability.sh`、`test-cross-path-concurrency.sh`、`test-ro-fault-matrix.sh`
+已改为读取 `OCS_TEST_MONGODB_URI`。用 runner 启动一次性 mongod 后执行：
+
+```bash
+./misc/tools/ocs/run-legacy-isolated.sh misc/tools/ocs/test-sms-event-safety.sh
+```
+
+runner 会先校验实例 dbPath，再按 `ocs-seed-subscriber.js` 建立唯一索引。
+
+> 其余脚本仍是纯 mongosh 序列模拟，**不能**作为 C 代码正确性的证据；
+> 只在与隔离实例配合时才可运行。
 
 所有测试脚本遵循统一输出格式：
 

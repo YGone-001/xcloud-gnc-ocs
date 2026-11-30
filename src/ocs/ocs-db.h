@@ -40,6 +40,10 @@ extern "C" {
 #define OCS_DB_CLOSE_OK               OGS_OK
 #define OCS_DB_CLOSE_ERROR            OGS_ERROR  /* real DB error */
 
+/* Atomic conditional debit rejected: balance below the requested amount,
+ * or the balance document no longer satisfies the debit predicate. */
+#define OCS_DB_DEBIT_INSUFFICIENT     4
+
 /* Subscriber info from ocs_subscribers */
 typedef struct ocs_db_subscriber_s {
     char imsi[16];
@@ -230,6 +234,14 @@ void ocs_db_final(void);
 
 int ocs_db_find_subscriber_by_imsi(const char *imsi,
         ocs_db_subscriber_t *sub);
+
+/*
+ * Authoritative eligibility policy for NEW charging authorization
+ * (Gy CCR-I, Ro CCR-I, Ro CCR-E): only subscribers with status "active"
+ * may start a chargeable session or event. Ongoing sessions are not gated
+ * by this helper so that they can always be settled or terminated.
+ */
+bool ocs_db_subscriber_is_active(const ocs_db_subscriber_t *sub);
 int ocs_db_find_subscriber_by_msisdn(const char *msisdn,
         ocs_db_subscriber_t *sub);
 int ocs_db_find_balance_by_imsi(const char *imsi,

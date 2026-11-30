@@ -45,6 +45,66 @@ static void get_iso8601(char *buf, size_t len)
     strftime(buf, len, "%Y-%m-%dT%H:%M:%SZ", &tm);
 }
 
+/*
+ * Single-document update helper that reports how many documents matched.
+ *
+ * mongoc_collection_update() only signals transport/server errors: an update
+ * whose selector matched nothing is still reported as success. Charging paths
+ * must distinguish "applied" from "nothing changed", so they use this helper
+ * and treat a zero match as a failed conditional operation.
+ *
+ * Returns the matched document count (0 or 1 for a single-document update),
+ * or -1 when the driver/server reported an error.
+ */
+static int ocs_db_update_one_count(mongoc_collection_t *collection,
+        const bson_t *query, const bson_t *update, bson_error_t *error)
+{
+    bson_t reply;
+    bson_iter_t iter;
+    int64_t matched = -1;
+    bool ok;
+
+    bson_init(&reply);
+
+    ok = mongoc_collection_update_one(
+            collection, query, update, NULL, &reply, error);
+    if (!ok) {
+        bson_destroy(&reply);
+        return -1;
+    }
+
+    /*
+     * libmongoc reports the write outcome as a result document
+     * (matchedCount), with nMatched / n used by older servers and drivers.
+     */
+    if (bson_iter_init_find(&iter, &reply, "matchedCount") &&
+        BSON_ITER_HOLDS_NUMBER(&iter)) {
+        matched = bson_iter_as_int64(&iter);
+    } else if (bson_iter_init_find(&iter, &reply, "nMatched") &&
+        BSON_ITER_HOLDS_NUMBER(&iter)) {
+        matched = bson_iter_as_int64(&iter);
+    } else if (bson_iter_init_find(&iter, &reply, "n") &&
+        BSON_ITER_HOLDS_NUMBER(&iter)) {
+        matched = bson_iter_as_int64(&iter);
+    } else {
+        ogs_error("[ocs] update reply has no matched count");
+        if (error) {
+            error->domain = MONGOC_ERROR_COMMAND;
+            error->code = MONGOC_ERROR_COMMAND_INVALID_ARG;
+            strncpy(error->message,
+                    "update reply has no matched count",
+                    sizeof(error->message) - 1);
+            error->message[sizeof(error->message) - 1] = '\0';
+        }
+        bson_destroy(&reply);
+        return -1;
+    }
+
+    bson_destroy(&reply);
+
+    return (int)matched;
+}
+
 int ocs_db_init(void)
 {
     mongoc_client_t *client = NULL;
@@ -170,6 +230,12 @@ void ocs_db_final(void)
                 (mongoc_collection_t *)db_state.collection.recon_anomaly);
 
     db_state.initialized = false;
+}
+
+bool ocs_db_subscriber_is_active(const ocs_db_subscriber_t *sub)
+{
+    if (!sub) return false;
+    return strcmp(sub->status, "active") == 0;
 }
 
 int ocs_db_find_subscriber_by_imsi(const char *imsi,
@@ -2326,8 +2392,9 @@ int ocs_db_reserve_voice_delta(const char *imsi,
     int64_t voice_reserved = 0;
     int64_t actual_grant;
     int found = 0;
+    int matched;
 
-    if (!db_state.initialized) return OGS_OK;
+    if (!db_state.initialized) return OGS_ERROR;
     if (!imsi) return OGS_ERROR;
     if (out_granted) *out_granted = 0;
 
@@ -2384,8 +2451,17 @@ int ocs_db_reserve_voice_delta(const char *imsi,
         return OGS_OK;
     }
 
-    /* UPDATE: $inc voice_reserved += actual_grant, voice_available -= actual_grant */
-    query = BCON_NEW("imsi", BCON_UTF8(imsi));
+    /*
+     * UPDATE: $inc voice_reserved += actual_grant, voice_available -= actual_grant
+     *
+     * Conditional on the quota that was just read: another process (or a
+     * writer outside db_lock) must not let voice_available go negative.
+     * A zero match means the reservation was NOT persisted, so no grant may
+     * be reported.
+     */
+    query = BCON_NEW(
+            "imsi", BCON_UTF8(imsi),
+            "voice_available", "{", "$gte", BCON_INT64(actual_grant), "}");
     update = BCON_NEW(
             "$inc",
             "{",
@@ -2397,17 +2473,31 @@ int ocs_db_reserve_voice_delta(const char *imsi,
                 "updated_at", BCON_UTF8(timestamp),
             "}");
 
-    if (!mongoc_collection_update(
+    matched = ocs_db_update_one_count(
             (mongoc_collection_t *)db_state.collection.balance,
-            MONGOC_UPDATE_NONE, query, update, NULL, &error)) {
-        ogs_error("[ocs] MongoDB reserve voice delta failed: %s",
-                error.message);
-    }
+            query, update, &error);
 
     ogs_thread_mutex_unlock(&ctx->db_lock);
 
     bson_destroy(query);
     bson_destroy(update);
+
+    if (matched < 0) {
+        ogs_error("[ocs] reserve_voice_delta: MongoDB update failed: "
+                  "imsi=%s requested=%ld error=%s",
+                imsi, (long)requested_seconds, error.message);
+        if (out_granted) *out_granted = 0;
+        return OGS_ERROR;
+    }
+
+    if (matched == 0) {
+        ogs_error("[ocs] reserve_voice_delta: conditional update matched no "
+                  "balance document (concurrent modification?) imsi=%s "
+                  "requested=%ld available=%ld",
+                imsi, (long)requested_seconds, (long)voice_available);
+        if (out_granted) *out_granted = 0;
+        return OGS_ERROR;
+    }
 
     if (out_granted) *out_granted = actual_grant;
 
@@ -2439,6 +2529,7 @@ int ocs_db_reserve_voice_swap_session(const char *imsi,
     int64_t voice_reserved = 0;
     int64_t actual_grant, delta, session_available;
     int found = 0;
+    int matched;
 
     if (!db_state.initialized) return OGS_OK;
     if (!imsi) return OGS_ERROR;
@@ -2507,8 +2598,20 @@ int ocs_db_reserve_voice_swap_session(const char *imsi,
         return OGS_OK;
     }
 
-    /* UPDATE: $inc voice_reserved += delta, voice_available -= delta */
-    query = BCON_NEW("imsi", BCON_UTF8(imsi));
+    /*
+     * UPDATE: $inc voice_reserved += delta, voice_available -= delta
+     *
+     * When the swap grows the reservation, the extra seconds must still be
+     * available; a zero match means the swap was not persisted and no grant
+     * may be reported for it.
+     */
+    if (delta > 0) {
+        query = BCON_NEW(
+                "imsi", BCON_UTF8(imsi),
+                "voice_available", "{", "$gte", BCON_INT64(delta), "}");
+    } else {
+        query = BCON_NEW("imsi", BCON_UTF8(imsi));
+    }
     update = BCON_NEW(
             "$inc",
             "{",
@@ -2520,21 +2623,32 @@ int ocs_db_reserve_voice_swap_session(const char *imsi,
                 "updated_at", BCON_UTF8(timestamp),
             "}");
 
-    if (!mongoc_collection_update(
+    matched = ocs_db_update_one_count(
             (mongoc_collection_t *)db_state.collection.balance,
-            MONGOC_UPDATE_NONE, query, update, NULL, &error)) {
-        ogs_error("[ocs] MongoDB reserve voice swap session failed: %s",
-                error.message);
-        ogs_thread_mutex_unlock(&ctx->db_lock);
-        bson_destroy(query);
-        bson_destroy(update);
-        return OGS_ERROR;
-    }
+            query, update, &error);
 
     ogs_thread_mutex_unlock(&ctx->db_lock);
 
     bson_destroy(query);
     bson_destroy(update);
+
+    if (matched < 0) {
+        ogs_error("[ocs] MongoDB reserve voice swap session failed: "
+                  "imsi=%s old_remaining=%ld new_grant=%ld delta=%ld error=%s",
+                imsi, (long)old_remaining, (long)new_grant_seconds,
+                (long)delta, error.message);
+        if (out_granted) *out_granted = 0;
+        return OGS_ERROR;
+    }
+
+    if (matched == 0) {
+        ogs_error("[ocs] reserve voice swap session matched no balance: "
+                  "imsi=%s old_remaining=%ld new_grant=%ld delta=%ld",
+                imsi, (long)old_remaining, (long)new_grant_seconds,
+                (long)delta);
+        if (out_granted) *out_granted = 0;
+        return OGS_ERROR;
+    }
 
     if (out_granted) *out_granted = actual_grant;
 
@@ -3618,12 +3732,16 @@ int ocs_db_settle_active_reservation(const char *imsi,
     char timestamp[32];
 
     int64_t reserved = 0;
-    int64_t current_used = 0;
     int64_t current_available = 0;
     int64_t current_reserved = 0;
     int64_t actual_debit = 0;
     int64_t released = 0;
     int64_t overuse = 0;
+    int64_t new_avail = 0;
+    bson_oid_t resv_oid;
+    char token[25];
+    int have_token = 0;
+    int matched;
 
     if (!db_state.initialized) return OGS_ERROR;
     if (!imsi || !session_id || !apn) return OGS_ERROR;
@@ -3650,6 +3768,27 @@ int ocs_db_settle_active_reservation(const char *imsi,
         if (bson_iter_init_find(&iter, doc, "reserved_octets") &&
             BSON_ITER_HOLDS_INT64(&iter))
             reserved = bson_iter_int64(&iter);
+        if (bson_iter_init_find(&iter, doc, "_id") &&
+            BSON_ITER_HOLDS_OID(&iter)) {
+            bson_oid_copy(bson_iter_oid(&iter), &resv_oid);
+            bson_oid_to_string(&resv_oid, token);
+            have_token = 1;
+        }
+    }
+    /*
+     * A read error must not be mistaken for "no active reservation":
+     * that would report a successful settlement while nothing is known
+     * about the durable state.
+     */
+    if (mongoc_cursor_error(cursor, &error)) {
+        mongoc_cursor_destroy(cursor);
+        bson_destroy(query);
+        bson_destroy(opts);
+        ogs_error("[ocs] settle_reservation reservation read failed: "
+                  "imsi=%s session=%s error=%s",
+                imsi, session_id, error.message);
+        ogs_thread_mutex_unlock(&ctx->db_lock);
+        return OCS_DB_SETTLE_ERROR;
     }
     mongoc_cursor_destroy(cursor);
     bson_destroy(query);
@@ -3661,6 +3800,14 @@ int ocs_db_settle_active_reservation(const char *imsi,
                 imsi, session_id);
         ogs_thread_mutex_unlock(&ctx->db_lock);
         return OCS_DB_SETTLE_ALREADY_SETTLED;
+    }
+
+    if (!have_token) {
+        ogs_error("[ocs] settle_reservation imsi=%s session=%s "
+                 "active reservation has no _id, cannot settle safely",
+                imsi, session_id);
+        ogs_thread_mutex_unlock(&ctx->db_lock);
+        return OCS_DB_SETTLE_ERROR;
     }
 
     /* Step 2: Calculate debit, release, overuse */
@@ -3682,16 +3829,28 @@ int ocs_db_settle_active_reservation(const char *imsi,
             (mongoc_collection_t *)db_state.collection.balance,
             query, opts, NULL);
 
-    if (mongoc_cursor_next(cursor, &doc)) {
-        if (bson_iter_init_find(&iter, doc, "data_used") &&
-            BSON_ITER_HOLDS_INT64(&iter))
-            current_used = bson_iter_int64(&iter);
-        if (bson_iter_init_find(&iter, doc, "data_reserved") &&
-            BSON_ITER_HOLDS_INT64(&iter))
-            current_reserved = bson_iter_int64(&iter);
-        if (bson_iter_init_find(&iter, doc, "data_available") &&
-            BSON_ITER_HOLDS_INT64(&iter))
-            current_available = bson_iter_int64(&iter);
+    {
+        int balance_found = 0;
+        if (mongoc_cursor_next(cursor, &doc)) {
+            balance_found = 1;
+            if (bson_iter_init_find(&iter, doc, "data_reserved") &&
+                BSON_ITER_HOLDS_INT64(&iter))
+                current_reserved = bson_iter_int64(&iter);
+            if (bson_iter_init_find(&iter, doc, "data_available") &&
+                BSON_ITER_HOLDS_INT64(&iter))
+                current_available = bson_iter_int64(&iter);
+        }
+        if (mongoc_cursor_error(cursor, &error) || !balance_found) {
+            mongoc_cursor_destroy(cursor);
+            bson_destroy(query);
+            bson_destroy(opts);
+            ogs_error("[ocs] settle_reservation balance read failed: "
+                      "imsi=%s session=%s found=%d error=%s",
+                    imsi, session_id, balance_found,
+                    balance_found ? "none" : error.message);
+            ogs_thread_mutex_unlock(&ctx->db_lock);
+            return OCS_DB_SETTLE_ERROR;
+        }
     }
     mongoc_cursor_destroy(cursor);
     bson_destroy(query);
@@ -3706,50 +3865,103 @@ int ocs_db_settle_active_reservation(const char *imsi,
     }
 
     {
-        int64_t new_used = current_used + actual_debit;
-        int64_t new_reserved = current_reserved - reserved;
-        int64_t new_avail = current_available + released;
+        int64_t delta_reserved;
 
-        if (new_reserved < 0) new_reserved = 0;
+        if (current_reserved < reserved)
+            delta_reserved = -current_reserved;
+        else
+            delta_reserved = -reserved;
+
+        new_avail = current_available + released;
         if (new_avail < 0) new_avail = 0;
 
-        /* Step 4: Update balance */
-        query = BCON_NEW("imsi", BCON_UTF8(imsi));
+        /*
+         * Step 4: Apply the balance delta exactly once.
+         *
+         * The write is guarded by the reservation _id: a retry after a crash
+         * between the balance write and the reservation write re-uses the same
+         * token, matches nothing, and therefore cannot debit twice.
+         */
+        query = BCON_NEW(
+                "imsi", BCON_UTF8(imsi),
+                "settle_tokens", "{", "$ne", BCON_UTF8(token), "}");
         update = BCON_NEW(
-                "$set",
-                "{",
-                    "data_used", BCON_INT64(new_used),
-                    "data_reserved", BCON_INT64(new_reserved),
-                    "data_available", BCON_INT64(new_avail),
-                    "updated_at", BCON_UTF8(timestamp),
-                "}",
                 "$inc",
                 "{",
+                    "data_used", BCON_INT64(actual_debit),
+                    "data_reserved", BCON_INT64(delta_reserved),
+                    "data_available", BCON_INT64(released),
                     "version", BCON_INT64(1),
+                "}",
+                "$set",
+                "{",
+                    "updated_at", BCON_UTF8(timestamp),
+                "}",
+                "$push",
+                "{",
+                    "settle_tokens", "{",
+                        "$each", "[", BCON_UTF8(token), "]",
+                        "$slice", BCON_INT64(-64),
+                    "}",
                 "}");
 
-        if (!mongoc_collection_update(
+        matched = ocs_db_update_one_count(
                 (mongoc_collection_t *)db_state.collection.balance,
-                MONGOC_UPDATE_NONE, query, update, NULL, &error)) {
-            ogs_error("[ocs] settle_reservation balance update failed: %s",
-                    error.message);
-            ogs_thread_mutex_unlock(&ctx->db_lock);
-            bson_destroy(query);
-            bson_destroy(update);
-            return OGS_ERROR;
-        }
+                query, update, &error);
         bson_destroy(query);
         bson_destroy(update);
 
-        /* Step 5: Update reservation document */
+        if (matched < 0) {
+            ogs_error("[ocs] settle_reservation balance update failed: "
+                      "imsi=%s session=%s token=%s error=%s",
+                    imsi, session_id, token, error.message);
+            ogs_thread_mutex_unlock(&ctx->db_lock);
+            return OCS_DB_SETTLE_ERROR;
+        }
+
+        if (matched == 0) {
+            /*
+             * Either the delta was applied by an earlier attempt of this same
+             * settlement (token already recorded), or the subscriber has no
+             * balance document at all.
+             */
+            int balance_exists = 0;
+            query = BCON_NEW("imsi", BCON_UTF8(imsi));
+            opts = BCON_NEW("limit", BCON_INT64(1));
+            cursor = mongoc_collection_find_with_opts(
+                    (mongoc_collection_t *)db_state.collection.balance,
+                    query, opts, NULL);
+            if (cursor && mongoc_cursor_next(cursor, &doc))
+                balance_exists = 1;
+            if (cursor) mongoc_cursor_destroy(cursor);
+            bson_destroy(query);
+            bson_destroy(opts);
+
+            if (!balance_exists) {
+                ogs_error("[ocs] settle_reservation: balance not found: "
+                          "imsi=%s session=%s", imsi, session_id);
+                ogs_thread_mutex_unlock(&ctx->db_lock);
+                return OCS_DB_SETTLE_ERROR;
+            }
+
+            ogs_warn("[ocs] settle_reservation: token=%s already applied, "
+                     "skipping balance write imsi=%s session=%s",
+                    token, imsi, session_id);
+        }
+
+        /*
+         * Step 5: Finalise the reservation document. Only reached once the
+         * balance delta is durable. A zero match is only acceptable when the
+         * reservation is already settled.
+         */
         query = BCON_NEW(
-                "session_id", BCON_UTF8(session_id),
-                "apn", BCON_UTF8(apn),
+                "_id", BCON_OID(&resv_oid),
                 "state", BCON_UTF8("active"));
         update = BCON_NEW(
                 "$set",
                 "{",
                     "state", BCON_UTF8("settled"),
+                    "settle_token", BCON_UTF8(token),
                     "used_octets", BCON_INT64((int64_t)used_octets),
                     "released_octets", BCON_INT64(
                             (released >= 0) ? released : 0),
@@ -3758,33 +3970,70 @@ int ocs_db_settle_active_reservation(const char *imsi,
                     "settled_at", BCON_UTF8(timestamp),
                 "}");
 
-        if (!mongoc_collection_update(
+        matched = ocs_db_update_one_count(
                 (mongoc_collection_t *)db_state.collection.reservation,
-                MONGOC_UPDATE_NONE, query, update, NULL, &error)) {
-            ogs_error("[ocs] settle_reservation update failed: %s",
-                    error.message);
-        }
+                query, update, &error);
         bson_destroy(query);
         bson_destroy(update);
 
+        if (matched < 0) {
+            ogs_error("[ocs] settle_reservation reservation update failed: "
+                      "imsi=%s session=%s token=%s error=%s",
+                    imsi, session_id, token, error.message);
+            ogs_thread_mutex_unlock(&ctx->db_lock);
+            return OCS_DB_SETTLE_ERROR;
+        }
+
+        if (matched == 0) {
+            int already_settled = 0;
+            query = BCON_NEW("_id", BCON_OID(&resv_oid));
+            opts = BCON_NEW("limit", BCON_INT64(1));
+            cursor = mongoc_collection_find_with_opts(
+                    (mongoc_collection_t *)db_state.collection.reservation,
+                    query, opts, NULL);
+            if (cursor && mongoc_cursor_next(cursor, &doc) &&
+                bson_iter_init_find(&iter, doc, "state") &&
+                BSON_ITER_HOLDS_UTF8(&iter) &&
+                !strcmp(bson_iter_utf8(&iter, NULL), "settled"))
+                already_settled = 1;
+            if (cursor) mongoc_cursor_destroy(cursor);
+            bson_destroy(query);
+            bson_destroy(opts);
+
+            if (!already_settled) {
+                ogs_error("[ocs] settle_reservation: reservation not settled "
+                          "after balance write: imsi=%s session=%s token=%s",
+                        imsi, session_id, token);
+                ogs_thread_mutex_unlock(&ctx->db_lock);
+                return OCS_DB_SETTLE_ERROR;
+            }
+        }
+
         ogs_thread_mutex_unlock(&ctx->db_lock);
-
-        if (new_available) *new_available = new_avail;
-        if (exhausted) *exhausted = (new_avail <= 0) ? 1 : 0;
-
-        ogs_info("[ocs] settle_reservation imsi=%s session=%s apn=%s "
-                 "used=%lu reserved=%ld actual_debit=%ld "
-                 "released=%ld overuse=%ld "
-                 "new_available=%ld exhausted=%d",
-                imsi, session_id, apn,
-                (unsigned long)used_octets, (long)reserved,
-                (long)actual_debit,
-                (long)((released >= 0) ? released : 0),
-                (long)overuse,
-                (long)new_avail, *exhausted);
     }
 
-    return OGS_OK;
+    /* Report the durable balance, not a value derived from the pre-read. */
+    {
+        ocs_db_balance_t balance;
+        if (ocs_db_find_balance_by_imsi(imsi, &balance) == OGS_OK)
+            new_avail = balance.data_available;
+    }
+
+    if (new_available) *new_available = new_avail;
+    if (exhausted) *exhausted = (new_avail <= 0) ? 1 : 0;
+
+    ogs_info("[ocs] settle_reservation imsi=%s session=%s apn=%s "
+             "used=%lu reserved=%ld actual_debit=%ld "
+             "released=%ld overuse=%ld "
+             "new_available=%ld exhausted=%d token=%s",
+            imsi, session_id, apn,
+            (unsigned long)used_octets, (long)reserved,
+            (long)actual_debit,
+            (long)((released >= 0) ? released : 0),
+            (long)overuse,
+            (long)new_avail, exhausted ? *exhausted : 0, token);
+
+    return OCS_DB_SETTLE_OK;
 }
 
 /*
@@ -4942,22 +5191,25 @@ int ocs_db_debit_sms(const char *imsi, int64_t count)
     bson_t *query = NULL;
     bson_t *update = NULL;
     bson_error_t error;
-
-    if (!db_state.initialized) return OGS_OK;
-    if (!imsi || !imsi[0] || count <= 0) return OGS_OK;
-
-    query = BCON_NEW("imsi", BCON_UTF8(imsi));
-    update = BCON_NEW(
-            "$inc", "{",
-                "sms_used", BCON_INT64(count),
-                "sms_available", BCON_INT64(-count),
-                "updated_at", BCON_UTF8(""),
-            "}");
-
-    /* Use $set for updated_at instead */
-    bson_destroy(update);
     char timestamp[32];
+    int matched;
+
+    if (!db_state.initialized) return OGS_ERROR;
+    if (!imsi || !imsi[0] || count <= 0) return OGS_ERROR;
+
     get_iso8601(timestamp, sizeof(timestamp));
+
+    /*
+     * Conditional atomic debit.
+     *
+     * The selector requires sms_available >= count, so MongoDB itself rejects
+     * a debit that would overdraw the balance. This is the only serialization
+     * point that also covers two different Session-Ids of the same IMSI, or a
+     * second OCS process: the Session-Id lock pool does not.
+     */
+    query = BCON_NEW(
+            "imsi", BCON_UTF8(imsi),
+            "sms_available", "{", "$gte", BCON_INT64(count), "}");
     update = BCON_NEW(
             "$inc", "{",
                 "sms_used", BCON_INT64(count),
@@ -4968,19 +5220,33 @@ int ocs_db_debit_sms(const char *imsi, int64_t count)
             "}");
 
     ogs_thread_mutex_lock(&ctx->db_lock);
-    if (!mongoc_collection_update(
+    matched = ocs_db_update_one_count(
             (mongoc_collection_t *)db_state.collection.balance,
-            MONGOC_UPDATE_NONE, query, update, NULL, &error)) {
-        ogs_error("[ocs] MongoDB debit_sms failed: %s", error.message);
-        ogs_thread_mutex_unlock(&ctx->db_lock);
-        bson_destroy(query);
-        bson_destroy(update);
-        return OGS_ERROR;
-    }
+            query, update, &error);
     ogs_thread_mutex_unlock(&ctx->db_lock);
 
     bson_destroy(query);
     bson_destroy(update);
+
+    if (matched < 0) {
+        ogs_error("[ocs] MongoDB debit_sms failed: imsi=%s count=%ld error=%s",
+                imsi, (long)count, error.message);
+        return OGS_ERROR;
+    }
+
+    if (matched == 0) {
+        ocs_db_balance_t balance;
+        if (ocs_db_find_balance_by_imsi(imsi, &balance) != OGS_OK) {
+            ogs_error("[ocs] debit_sms: balance document missing: imsi=%s",
+                    imsi);
+            return OGS_ERROR;
+        }
+        ogs_warn("[ocs] debit_sms rejected: imsi=%s count=%ld "
+                 "sms_available=%ld",
+                imsi, (long)count, (long)balance.sms_available);
+        return OCS_DB_DEBIT_INSUFFICIENT;
+    }
+
     return OGS_OK;
 }
 
@@ -4996,12 +5262,22 @@ int ocs_db_rollback_sms_debit(const char *imsi, int64_t count)
     bson_t *update = NULL;
     bson_error_t error;
     char timestamp[32];
+    int matched;
 
-    if (!db_state.initialized) return OGS_OK;
-    if (!imsi || !imsi[0] || count <= 0) return OGS_OK;
+    if (!db_state.initialized) return OGS_ERROR;
+    if (!imsi || !imsi[0] || count <= 0) return OGS_ERROR;
 
     get_iso8601(timestamp, sizeof(timestamp));
-    query = BCON_NEW("imsi", BCON_UTF8(imsi));
+
+    /*
+     * Reverse exactly one debit: sms_used must still cover it, otherwise the
+     * debit was never applied (or is no longer ours) and reversing it would
+     * manufacture quota. A zero match is therefore reported as a failure so
+     * the caller can raise a reconciliation finding instead of hiding it.
+     */
+    query = BCON_NEW(
+            "imsi", BCON_UTF8(imsi),
+            "sms_used", "{", "$gte", BCON_INT64(count), "}");
     update = BCON_NEW(
             "$inc", "{",
                 "sms_used", BCON_INT64(-count),
@@ -5012,19 +5288,27 @@ int ocs_db_rollback_sms_debit(const char *imsi, int64_t count)
             "}");
 
     ogs_thread_mutex_lock(&ctx->db_lock);
-    if (!mongoc_collection_update(
+    matched = ocs_db_update_one_count(
             (mongoc_collection_t *)db_state.collection.balance,
-            MONGOC_UPDATE_NONE, query, update, NULL, &error)) {
-        ogs_error("[ocs] MongoDB rollback_sms_debit failed: %s", error.message);
-        ogs_thread_mutex_unlock(&ctx->db_lock);
-        bson_destroy(query);
-        bson_destroy(update);
-        return OGS_ERROR;
-    }
+            query, update, &error);
     ogs_thread_mutex_unlock(&ctx->db_lock);
 
     bson_destroy(query);
     bson_destroy(update);
+
+    if (matched < 0) {
+        ogs_error("[ocs] MongoDB rollback_sms_debit failed: imsi=%s count=%ld "
+                  "error=%s", imsi, (long)count, error.message);
+        return OGS_ERROR;
+    }
+
+    if (matched == 0) {
+        ogs_error("[ocs] rollback_sms_debit matched no balance: imsi=%s "
+                  "count=%ld — debit not applied, rollback not performed",
+                imsi, (long)count);
+        return OGS_ERROR;
+    }
+
     return OGS_OK;
 }
 

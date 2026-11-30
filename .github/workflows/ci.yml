@@ -1,0 +1,84 @@
+name: ci
+
+on:
+  push:
+    branches: [develop]
+  pull_request:
+    branches: [develop]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  MONGODB_VERSION: "7.0"
+
+jobs:
+  shell-syntax:
+    name: shell syntax
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: bash -n on every test script
+        run: |
+          set -e
+          fail=0
+          while IFS= read -r f; do
+            bash -n "$f" || fail=1
+          done < <(find misc/tools/ocs -name '*.sh' -type f)
+          exit $fail
+
+  build-and-test:
+    name: build and charging integrity tests
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential meson ninja-build pkg-config \
+            libsctp-dev libssl-dev libgcrypt20-dev libmongoc-dev libbson-dev \
+            libyaml-dev libmicrohttpd-dev libcurl4-gnutls-dev \
+            libnghttp2-dev libtins-dev libtalloc-dev
+
+      - name: Install isolated MongoDB server (for integration tests)
+        run: |
+          curl -fsSL "https://www.mongodb.org/static/pgp/server-${MONGODB_VERSION}.asc" \
+            | sudo gpg --dearmor -o /usr/share/keyrings/mongodb-server.gpg
+          echo "deb [signed-by=/usr/share/keyrings/mongodb-server.gpg] https://repo.mongodb.org/apt/ubuntu noble/mongodb-org/${MONGODB_VERSION} multiverse" \
+            | sudo tee /etc/apt/sources.list.d/mongodb-org.list
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            "mongodb-org-server=${MONGODB_VERSION}.*" \
+            "mongodb-mongosh=${MONGODB_VERSION}.*"
+          mongod --version
+
+      - name: Build
+        run: ./compile.sh
+
+      - name: Build charging integrity harness
+        run: ninja -C build src/ocs/ocs-charging-harness
+
+      - name: Charging integrity suite (isolated disposable MongoDB)
+        run: ./misc/tools/ocs/test-charging-integrity.sh
+
+      - name: Legacy charged-path simulations (isolated disposable MongoDB)
+        run: |
+          set -e
+          for s in test-sms-event-safety.sh test-ccrt-failure-safe.sh \
+                   test-ccru-failure-safe.sh test-ccri-crash-durability.sh \
+                   test-cross-path-concurrency.sh; do
+            echo "=== $s"
+            ./misc/tools/ocs/run-legacy-isolated.sh "misc/tools/ocs/$s"
+          done
+
+      - name: Show build metadata
+        if: always()
+        run: |
+          ./build/src/ocs/ocsd -v || true

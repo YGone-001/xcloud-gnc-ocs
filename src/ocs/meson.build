@@ -121,3 +121,18 @@ executable('ocsd',
                  '-Wl,--as-needed'],
     install_rpath : libdir,
     install : true)
+
+# Charging integrity harness: links the production libocs and calls the real
+# charging database helpers against an isolated MongoDB. Development and CI
+# only — not installed and not part of the default build.
+# Build with: ninja -C build ocs-charging-harness
+executable('ocs-charging-harness',
+    sources : files('../../misc/tools/ocs/harness/ocs-charging-harness.c'),
+    include_directories : [srcinc, lic_inc],
+    c_args : lic_c_args,
+    dependencies : [libocs_dep],
+    link_args : ['-Wl,--no-as-needed',
+                 libproto.full_path(),
+                 '-Wl,--as-needed'],
+    build_by_default : false,
+    install : false)

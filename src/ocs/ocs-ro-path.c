@@ -824,6 +824,21 @@ int ocs_ro_handle_ccr(struct msg **msg, struct avp *avp,
                     cc_request_type, cc_request_number);
         }
 
+        /*
+         * Subscriber eligibility: identical policy to Gy CCR-I.
+         * Only new-session authorization is gated here; CCR-U/CCR-T of an
+         * existing session are not, so an ongoing session can always be
+         * settled and released.
+         */
+        if (!ocs_db_subscriber_is_active(&subscriber)) {
+            ogs_warn("[ocs] Ro CCR-I subscriber not active: "
+                     "imsi=%s status=%s",
+                    imsi, subscriber.status);
+            return ocs_ro_send_error_cca(msg,
+                    "DIAMETER_UNABLE_TO_COMPLY",
+                    cc_request_type, cc_request_number);
+        }
+
         /* Find balance */
         if (ocs_db_find_balance_by_imsi(imsi, &balance) != OGS_OK) {
             ogs_warn("[ocs] Ro CCR-I balance not found: imsi=%s", imsi);
@@ -1006,8 +1021,27 @@ int ocs_ro_handle_ccr(struct msg **msg, struct avp *avp,
             /* Reserve voice quota using delta-based approach */
             {
                 int64_t actual_granted = 0;
-                ocs_db_reserve_voice_delta(imsi,
+                int reserve_rc = ocs_db_reserve_voice_delta(imsi,
                         (int64_t)granted_seconds, &actual_granted);
+
+                /*
+                 * Fail closed: a positive grant may only be advertised after
+                 * the quota reservation is durably persisted. A database
+                 * failure or a conditional update that matched nothing is an
+                 * error, not a zero grant.
+                 */
+                if (reserve_rc != OGS_OK) {
+                    ogs_error("[ocs] Ro CCR-I voice reserve error: imsi=%s "
+                              "session=%s grant=%u rc=%d actual_granted=%ld "
+                              "result_code=DIAMETER_UNABLE_TO_COMPLY",
+                            imsi, sid ? (char *)sid : "unknown",
+                            granted_seconds, reserve_rc,
+                            (long)actual_granted);
+                    ogs_thread_mutex_unlock(&ctx->ccri_lock);
+                    return ocs_ro_send_error_cca(msg,
+                            "DIAMETER_UNABLE_TO_COMPLY",
+                            cc_request_type, cc_request_number);
+                }
                 if (actual_granted <= 0) {
                     ogs_warn("[ocs] Ro CCR-I voice reserve failed: imsi=%s "
                              "grant=%u actual_granted=%ld",
@@ -1997,6 +2031,16 @@ int ocs_ro_handle_ccr(struct msg **msg, struct avp *avp,
                     cc_request_type, cc_request_number);
         }
 
+        /* Subscriber eligibility: identical policy to Gy CCR-I. */
+        if (!ocs_db_subscriber_is_active(&subscriber)) {
+            ogs_warn("[ocs] Ro CCR-E subscriber not active: "
+                     "imsi=%s status=%s",
+                    imsi, subscriber.status);
+            return ocs_ro_send_error_cca(msg,
+                    "DIAMETER_UNABLE_TO_COMPLY",
+                    cc_request_type, cc_request_number);
+        }
+
         /* Find tariff rule */
         if (ocs_db_find_tariff_rule(subscriber.plan_id,
                 "ims", rating_group, service_identifier,
@@ -2082,16 +2126,35 @@ int ocs_ro_handle_ccr(struct msg **msg, struct avp *avp,
                     cc_request_type, cc_request_number);
         }
 
-        /* Debit 1 SMS */
-        if (ocs_db_debit_sms(imsi, 1) != OGS_OK) {
-            ogs_thread_mutex_unlock(slock);
-            ogs_error("[ocs] Ro CCR-E debit failed: imsi=%s session=%s "
-                      "cc_request_number=%d",
-                    imsi, sid ? (char *)sid : "unknown",
-                    cc_request_number);
-            return ocs_ro_send_error_cca(msg,
-                    "DIAMETER_UNABLE_TO_COMPLY",
-                    cc_request_type, cc_request_number);
+        /* Debit 1 SMS (atomic conditional debit on sms_available) */
+        {
+            int debit_rc = ocs_db_debit_sms(imsi, 1);
+            if (debit_rc == OCS_DB_DEBIT_INSUFFICIENT) {
+                ogs_thread_mutex_unlock(slock);
+                ogs_warn("[ocs] Ro CCR-E debit rejected: imsi=%s "
+                         "session=%s cc_request_number=%d "
+                         "result_code=DIAMETER_CREDIT_LIMIT_REACHED",
+                        imsi, sid ? (char *)sid : "unknown",
+                        cc_request_number);
+                ocs_metrics_inst_global_inc(
+                        OCS_METR_GLOB_CTR_RO_SMS_CREDIT_LIMIT_REACHED);
+                ocs_metrics_inst_global_inc(
+                        OCS_METR_GLOB_CTR_RO_CREDIT_LIMIT_REACHED);
+                return ocs_ro_send_error_cca(msg,
+                        "DIAMETER_CREDIT_LIMIT_REACHED",
+                        cc_request_type, cc_request_number);
+            }
+            if (debit_rc != OGS_OK) {
+                ogs_thread_mutex_unlock(slock);
+                ogs_error("[ocs] Ro CCR-E debit failed: imsi=%s session=%s "
+                          "cc_request_number=%d rc=%d "
+                          "result_code=DIAMETER_UNABLE_TO_COMPLY",
+                        imsi, sid ? (char *)sid : "unknown",
+                        cc_request_number, debit_rc);
+                return ocs_ro_send_error_cca(msg,
+                        "DIAMETER_UNABLE_TO_COMPLY",
+                        cc_request_type, cc_request_number);
+            }
         }
         ocs_metrics_inst_global_inc(OCS_METR_GLOB_CTR_RO_SMS_EVENTS_CHARGED);
 

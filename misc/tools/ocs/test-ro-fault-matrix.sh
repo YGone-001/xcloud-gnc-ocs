@@ -5,7 +5,12 @@
 
 set -uo pipefail
 
-MONGO="mongosh xcloud --quiet --eval"
+# Isolated test database only (see lib/ocs-test-env.sh). No fallback.
+. "$(dirname "$0")/lib/ocs-test-env.sh"
+ocs_test_env_require
+
+DB="$OCS_TEST_MONGODB_URI"
+MONGO="mongosh $DB --quiet --eval"
 TEST_IMSI="001010000990008"
 SID="test-fault-$$-$(date +%s)"
 

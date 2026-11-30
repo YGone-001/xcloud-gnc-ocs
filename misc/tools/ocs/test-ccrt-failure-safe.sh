@@ -16,8 +16,12 @@
 
 set -euo pipefail
 
+# Isolated test database only (see lib/ocs-test-env.sh). No fallback.
+. "$(dirname "$0")/lib/ocs-test-env.sh"
+ocs_test_env_require
+
 MONGO="mongosh --quiet"
-DB="xcloud"
+DB="$OCS_TEST_MONGODB_URI"
 PREFIX="99999000000500"
 PASS=0
 FAIL=0

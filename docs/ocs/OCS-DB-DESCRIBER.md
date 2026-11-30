@@ -270,6 +270,23 @@ db.ocs_subscribers.find({ status: "active" })
 | `sms_available` | int64 | | SMS 可用条数 | `95` |
 | `version` | int64 | | 乐观锁版本号，每次更新 +1 | `5` |
 | `updated_at` | string | | 最后更新时间 | `"2026-07-12T10:30:00Z"` |
+| `settle_tokens` | array<string> | | Gy 结算幂等标记（见下文） | `["64b7f0c2a1d3e4f5a6b7c8d9"]` |
+
+#### 结算幂等标记 `settle_tokens`
+
+Gy 结算（`ocs_db_settle_active_reservation`）把余额增量写入与 reservation 状态更新拆成
+两次单文档写。为消除"余额已扣、reservation 仍是 active"时的重复扣费，余额文档记录最近
+64 次结算所用的 reservation `_id`：
+
+```
+$inc  { data_used: debit, data_reserved: -reserved, data_available: +released }
+$push { settle_tokens: { $each: [<reservation_id>], $slice: -64 } }
+查询条件：{ imsi: <imsi>, settle_tokens: { $ne: <reservation_id> } }
+```
+
+- 同一次结算重试时 token 不变，更新匹配 0 条 → 不会二次扣费；
+- 结算完成后 reservation 置为 `settled` 并记录同一 token；
+- 该字段只由 OCS 写入，运维工具无需维护，可安全缺席。
 
 ### 核心不变量
 
