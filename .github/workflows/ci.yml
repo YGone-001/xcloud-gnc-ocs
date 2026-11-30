@@ -15,7 +15,9 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  MONGODB_VERSION: "7.0"
+  # The MongoDB apt channel that still publishes a noble (24.04) repository.
+  # The 7.0 channel has no noble repo (dists/noble/mongodb-org/7.0 -> 404).
+  MONGODB_VERSION: "8.0"
 
 jobs:
   shell-syntax:
@@ -54,10 +56,13 @@ jobs:
           echo "deb [signed-by=/usr/share/keyrings/mongodb-server.gpg] https://repo.mongodb.org/apt/ubuntu noble/mongodb-org/${MONGODB_VERSION} multiverse" \
             | sudo tee /etc/apt/sources.list.d/mongodb-org.list
           sudo apt-get update
+          # The server is pinned to the CI channel; mongosh has its own major
+          # version line (2.x), so it must not be pinned to the server version.
           sudo apt-get install -y --no-install-recommends \
             "mongodb-org-server=${MONGODB_VERSION}.*" \
-            "mongodb-mongosh=${MONGODB_VERSION}.*"
+            "mongodb-mongosh=2.*"
           mongod --version
+          mongosh --version
 
       - name: Build
         run: ./compile.sh
