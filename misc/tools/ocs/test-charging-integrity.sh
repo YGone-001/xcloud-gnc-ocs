@@ -175,12 +175,24 @@ run_case sms-rollback-guard
 run_case sms-usage-idempotent
 
 echo
+echo "== Ro SMS operation ledger =="
+run_case sms-op-charge
+run_case sms-op-replay
+run_case sms-ab-compensate
+run_case sms-compensate-complete
+run_case sms-reject-retry
+run_case sms-op-concurrent
+
+echo
 echo "== Gy settlement =="
 run_case settle-ok
 run_case settle-retry
 run_case settle-overuse
 run_case settle-crash-recovery
 run_case settle-no-reservation
+run_case settle-eviction
+run_case settle-resume-plan
+run_case settle-no-plan-double
 
 echo
 echo "== Subscriber eligibility =="

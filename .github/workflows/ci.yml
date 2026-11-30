@@ -93,6 +93,9 @@ jobs:
       - name: Charging integrity suite (isolated disposable MongoDB)
         run: ./misc/tools/ocs/test-charging-integrity.sh
 
+      - name: Cross-process and crash-recovery suite (isolated disposable MongoDB)
+        run: ./misc/tools/ocs/test-charging-cross-process.sh
+
       - name: Legacy charged-path simulations (isolated disposable MongoDB)
         run: |
           set -e

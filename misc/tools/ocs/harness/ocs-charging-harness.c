@@ -23,6 +23,7 @@
 
 #include "ocs-context.h"
 #include "ocs-db.h"
+#include "ocs-sms-op.h"
 
 #undef OGS_LOG_DOMAIN
 #define OGS_LOG_DOMAIN __ocs_log_domain
@@ -66,7 +67,7 @@ static void drop_collections(void)
 {
     static const char *names[] = {
         "ocs_subscribers", "ocs_balances", "ocs_sessions",
-        "ocs_reservations", "ocs_usage_records",
+        "ocs_reservations", "ocs_usage_records", "ocs_charging_operations",
     };
     bson_error_t error;
     size_t i;
@@ -679,6 +680,617 @@ static void shutdown_isolated_server(void)
     ogs_msleep(500);
 }
 
+
+/* ------------------------------------------------------------------ */
+/* SMS operation ledger scenarios                                      */
+/* ------------------------------------------------------------------ */
+
+static void sms_op_init(ocs_sms_op_t *op, const char *sid, int number)
+{
+    memset(op, 0, sizeof(*op));
+    snprintf(op->imsi, sizeof(op->imsi), "%s", IMSI);
+    snprintf(op->session_id, sizeof(op->session_id), "%s", sid);
+    op->cc_request_type = 4;   /* EVENT_REQUEST */
+    op->cc_request_number = number;
+    op->count = 1;
+    ocs_sms_op_make_id(op->imsi, op->session_id, op->cc_request_type,
+            op->cc_request_number, op->id);
+}
+
+static void sms_fixture(int64_t total, int64_t used, int64_t avail)
+{
+    balance_fixture_t f = { 1000, 0, 0, 1000, 3600, 0, 0, 3600,
+                            total, used, avail };
+    put_subscriber(IMSI, "active");
+    put_balance(IMSI, &f);
+}
+
+static int sms_charge(ocs_sms_op_t *op, ocs_sms_op_begin_t *how_out)
+{
+    ocs_sms_op_begin_t how = OCS_SMS_OP_BEGIN_ERROR;
+    int rc;
+
+    rc = ocs_sms_op_begin(op, &how);
+    if (how_out) *how_out = how;
+    if (rc != OGS_OK) return OGS_ERROR;
+    if (how == OCS_SMS_OP_BEGIN_CHARGED) return OGS_OK;
+    if (how == OCS_SMS_OP_BEGIN_BLOCKED) return OGS_ERROR;
+
+    rc = ocs_sms_op_apply_debit(op);
+    if (rc == OCS_DB_DEBIT_INSUFFICIENT) {
+        (void)ocs_sms_op_reject(op, "insufficient_quota");
+        return rc;
+    }
+    if (rc != OGS_OK) return rc;
+
+    if (ocs_sms_op_complete_with_usage(op, "rule-sms", 3001, 1,
+                "calling", "called", 0, "calling", "") != OGS_OK)
+        return OGS_ERROR;
+
+    return OGS_OK;
+}
+
+static int64_t usage_count(void)
+{
+    mongoc_collection_t *c = coll("ocs_usage_records");
+    int64_t n = mongoc_collection_count_documents(c, bson_new(), NULL,
+            NULL, NULL, NULL);
+    mongoc_collection_destroy(c);
+    return n;
+}
+
+static char *op_state_of(const ocs_sms_op_t *op, char *buf, size_t len)
+{
+    mongoc_collection_t *c = coll("ocs_charging_operations");
+    bson_t *query = BCON_NEW("_id", BCON_UTF8(op->id));
+    mongoc_cursor_t *cursor = mongoc_collection_find_with_opts(
+            c, query, NULL, NULL);
+    const bson_t *doc;
+    bson_iter_t iter;
+
+    buf[0] = '\0';
+    if (mongoc_cursor_next(cursor, &doc) &&
+        bson_iter_init_find(&iter, doc, "state") &&
+        BSON_ITER_HOLDS_UTF8(&iter))
+        snprintf(buf, len, "%s", bson_iter_utf8(&iter, NULL));
+
+    mongoc_cursor_destroy(cursor);
+    bson_destroy(query);
+    mongoc_collection_destroy(c);
+    return buf;
+}
+
+static void scenario_sms_op_charge(void)
+{
+    ocs_sms_op_t op;
+    ocs_db_balance_t bal;
+    char state[32];
+    ocs_sms_op_begin_t how;
+    int rc;
+
+    sms_fixture(10, 0, 10);
+    sms_op_init(&op, "sess-sms-1", 1);
+
+    rc = sms_charge(&op, &how);
+    CHECK(rc == OGS_OK, "charge rc=OGS_OK (got %d)", rc);
+    CHECK(how == OCS_SMS_OP_BEGIN_NEW, "first attempt is NEW (got %d)", how);
+
+    ocs_db_find_balance_by_imsi(IMSI, &bal);
+    CHECK(bal.sms_used == 1, "sms_used=1 (got %ld)", (long)bal.sms_used);
+    CHECK(bal.sms_available == 9, "sms_available=9 (got %ld)",
+            (long)bal.sms_available);
+    CHECK(usage_count() == 1, "one usage record (got %ld)",
+            (long)usage_count());
+    CHECK(!strcmp(op_state_of(&op, state, sizeof(state)), "COMPLETE"),
+            "operation COMPLETE (got %s)", state);
+}
+
+static void scenario_sms_op_replay(void)
+{
+    ocs_sms_op_t op;
+    ocs_db_balance_t bal;
+    ocs_sms_op_begin_t how;
+    int rc;
+
+    sms_fixture(10, 0, 10);
+    sms_op_init(&op, "sess-sms-1", 1);
+
+    rc = sms_charge(&op, &how);
+    CHECK(rc == OGS_OK, "first charge ok (got %d)", rc);
+
+    rc = sms_charge(&op, &how);
+    CHECK(rc == OGS_OK, "replay rc=OGS_OK (got %d)", rc);
+    CHECK(how == OCS_SMS_OP_BEGIN_CHARGED,
+            "replay recognised as CHARGED (got %d)", how);
+
+    ocs_db_find_balance_by_imsi(IMSI, &bal);
+    CHECK(bal.sms_used == 1, "replay does not charge twice (got %ld)",
+            (long)bal.sms_used);
+    CHECK(usage_count() == 1, "replay does not duplicate usage (got %ld)",
+            (long)usage_count());
+}
+
+/* A charged, B charged, compensate A twice: B must stay charged. */
+static void scenario_sms_ab_compensate(void)
+{
+    ocs_sms_op_t a, b;
+    ocs_db_balance_t bal;
+    int rc;
+
+    sms_fixture(10, 0, 10);
+
+    /* A: debit applied, usage insert "failed" -> DEBITED, then B completes. */
+    sms_op_init(&a, "sess-A", 1);
+    rc = ocs_sms_op_begin(&a, NULL);
+    CHECK(rc == OGS_OK, "A registered (got %d)", rc);
+    rc = ocs_sms_op_apply_debit(&a);
+    CHECK(rc == OGS_OK, "A debited (got %d)", rc);
+
+    sms_op_init(&b, "sess-B", 1);
+    CHECK(sms_charge(&b, NULL) == OGS_OK, "B charged");
+
+    ocs_db_find_balance_by_imsi(IMSI, &bal);
+    CHECK(bal.sms_used == 2, "A+B charged (got %ld)", (long)bal.sms_used);
+
+    rc = ocs_sms_op_compensate(&a, "usage_insert_failed");
+    CHECK(rc == OGS_OK, "first compensation of A ok (got %d)", rc);
+    ocs_db_find_balance_by_imsi(IMSI, &bal);
+    CHECK(bal.sms_used == 1, "A refunded, B intact (got %ld)",
+            (long)bal.sms_used);
+
+    rc = ocs_sms_op_compensate(&a, "duplicate_compensation");
+    CHECK(rc == OGS_OK, "second compensation of A is a no-op (got %d)", rc);
+    ocs_db_find_balance_by_imsi(IMSI, &bal);
+    CHECK(bal.sms_used == 1, "B still charged after second refund (got %ld)",
+            (long)bal.sms_used);
+    CHECK(bal.sms_available == 9, "quota not minted (got %ld)",
+            (long)bal.sms_available);
+    CHECK(bal.sms_used + bal.sms_available == bal.sms_total,
+            "sms invariant holds");
+}
+
+/* Compensating a COMPLETE operation must be refused. */
+static void scenario_sms_compensate_complete(void)
+{
+    ocs_sms_op_t op;
+    ocs_db_balance_t bal;
+    int rc;
+
+    sms_fixture(10, 0, 10);
+    sms_op_init(&op, "sess-sms-c", 1);
+    CHECK(sms_charge(&op, NULL) == OGS_OK, "charge ok");
+
+    rc = ocs_sms_op_compensate(&op, "should_be_refused");
+    CHECK(rc != OGS_OK, "compensation of a COMPLETE op refused (got %d)", rc);
+
+    ocs_db_find_balance_by_imsi(IMSI, &bal);
+    CHECK(bal.sms_used == 1, "no refund applied (got %ld)",
+            (long)bal.sms_used);
+}
+
+/* Refusal is terminal but retryable once quota exists. */
+static void scenario_sms_reject_retry(void)
+{
+    ocs_sms_op_t op;
+    ocs_db_balance_t bal;
+    char state[32];
+    int rc;
+
+    sms_fixture(10, 10, 0);
+    sms_op_init(&op, "sess-sms-r", 1);
+
+    rc = sms_charge(&op, NULL);
+    CHECK(rc == OCS_DB_DEBIT_INSUFFICIENT,
+            "no quota -> INSUFFICIENT (got %d)", rc);
+    CHECK(!strcmp(op_state_of(&op, state, sizeof(state)), "REJECTED"),
+            "operation REJECTED (got %s)", state);
+
+    ocs_db_find_balance_by_imsi(IMSI, &bal);
+    CHECK(bal.sms_used == 10, "no charge on refusal (got %ld)",
+            (long)bal.sms_used);
+
+    /* Subscriber tops up; the same event is retried. */
+    {
+        balance_fixture_t f = { 1000, 0, 0, 1000, 3600, 0, 0, 3600,
+                                20, 10, 10 };
+        mongoc_collection_t *c = coll("ocs_balances");
+        mongoc_collection_drop(c, NULL);
+        mongoc_collection_destroy(c);
+        put_balance(IMSI, &f);
+    }
+
+    rc = sms_charge(&op, NULL);
+    CHECK(rc == OGS_OK, "retry after top-up charges (got %d)", rc);
+    ocs_db_find_balance_by_imsi(IMSI, &bal);
+    CHECK(bal.sms_used == 11, "exactly one charge (got %ld)",
+            (long)bal.sms_used);
+    CHECK(usage_count() == 1, "one usage record (got %ld)",
+            (long)usage_count());
+}
+
+/* N threads, N distinct events, one SMS left: exactly one charge. */
+typedef struct {
+    const char *sid;
+    int number;
+    int rc;
+} sms_thread_arg_t;
+
+static void *sms_thread_fn(void *p)
+{
+    sms_thread_arg_t *arg = p;
+    ocs_sms_op_t op;
+
+    memset(&op, 0, sizeof(op));
+    snprintf(op.imsi, sizeof(op.imsi), "%s", IMSI);
+    snprintf(op.session_id, sizeof(op.session_id), "%s", arg->sid);
+    op.cc_request_type = 4;
+    op.cc_request_number = arg->number;
+    op.count = 1;
+
+    arg->rc = sms_charge(&op, NULL);
+    return NULL;
+}
+
+static void scenario_sms_op_concurrent(void)
+{
+    enum { N = 8 };
+    pthread_t t[N];
+    sms_thread_arg_t args[N];
+    ocs_db_balance_t bal;
+    int ok = 0, i;
+
+    sms_fixture(1, 0, 1);
+
+    for (i = 0; i < N; i++) {
+        char sid[32];
+        snprintf(sid, sizeof(sid), "sess-multi-%d", i);
+        args[i].sid = strdup(sid);
+        args[i].number = 1;
+        args[i].rc = -999;
+    }
+    for (i = 0; i < N; i++)
+        pthread_create(&t[i], NULL, sms_thread_fn, &args[i]);
+    for (i = 0; i < N; i++)
+        pthread_join(t[i], NULL);
+
+    for (i = 0; i < N; i++) {
+        if (args[i].rc == OGS_OK) ok++;
+    }
+
+    CHECK(ok == 1, "exactly one of %d distinct events charged (got %d)",
+            N, ok);
+
+    ocs_db_find_balance_by_imsi(IMSI, &bal);
+    CHECK(bal.sms_used == 1, "sms_used=1 (got %ld)", (long)bal.sms_used);
+    CHECK(bal.sms_available == 0, "sms_available=0 (got %ld)",
+            (long)bal.sms_available);
+    CHECK(usage_count() == 1, "one usage record (got %ld)",
+            (long)usage_count());
+}
+
+/* Phase commands: perform a prefix of the real flow, then exit. */
+static void scenario_sms_phase_debit(void)
+{
+    ocs_sms_op_t op;
+
+    sms_op_init(&op, "sess-phase", 1);
+    if (ocs_sms_op_begin(&op, NULL) != OGS_OK) exit(2);
+    if (ocs_sms_op_apply_debit(&op) != OGS_OK) exit(2);
+    printf("phase=debit op=%s\n", op.id);
+}
+
+static void scenario_sms_phase_debit_usage(void)
+{
+    ocs_sms_op_t op;
+
+    sms_op_init(&op, "sess-phase", 1);
+    if (ocs_sms_op_begin(&op, NULL) != OGS_OK) exit(2);
+    if (ocs_sms_op_apply_debit(&op) != OGS_OK) exit(2);
+    if (ocs_sms_op_complete_with_usage(&op, "rule-sms", 3001, 1,
+                "calling", "called", 0, "calling", "") != OGS_OK) exit(2);
+    printf("phase=debit+usage op=%s\n", op.id);
+}
+
+static void scenario_sms_phase_compensated(void)
+{
+    ocs_sms_op_t op;
+
+    sms_op_init(&op, "sess-phase", 1);
+    if (ocs_sms_op_begin(&op, NULL) != OGS_OK) exit(2);
+    if (ocs_sms_op_apply_debit(&op) != OGS_OK) exit(2);
+    if (ocs_sms_op_compensate(&op, "phase_emulation") != OGS_OK) exit(2);
+    printf("phase=compensated op=%s\n", op.id);
+}
+
+/* Resume the operation started by a crashed process and verify the outcome. */
+static void scenario_sms_resume(void)
+{
+    ocs_sms_op_t op;
+    ocs_db_balance_t bal;
+    char state[32];
+    ocs_sms_op_begin_t how;
+    int rc;
+
+    sms_op_init(&op, "sess-phase", 1);
+    rc = sms_charge(&op, &how);
+    CHECK(rc == OGS_OK, "resume completes the charge (got %d)", rc);
+
+    ocs_db_find_balance_by_imsi(IMSI, &bal);
+    CHECK(bal.sms_used == 1, "charged exactly once (got %ld)",
+            (long)bal.sms_used);
+    CHECK(bal.sms_available == 9, "available=9 (got %ld)",
+            (long)bal.sms_available);
+    CHECK(usage_count() == 1, "one usage record (got %ld)",
+            (long)usage_count());
+    CHECK(!strcmp(op_state_of(&op, state, sizeof(state)), "COMPLETE"),
+            "operation COMPLETE (got %s)", state);
+    CHECK(bal.sms_used + bal.sms_available == bal.sms_total,
+            "sms invariant holds");
+}
+
+/* Same request charged by two independent processes. */
+static void scenario_sms_cross_process_charge(void)
+{
+    ocs_sms_op_t op;
+    ocs_db_balance_t bal;
+    int rc;
+
+    sms_op_init(&op, "sess-xproc", 1);
+    rc = sms_charge(&op, NULL);
+    printf("process charge rc=%d\n", rc);
+    if (rc != OGS_OK && rc != OCS_DB_DEBIT_INSUFFICIENT)
+        exit(2);
+
+    ocs_db_find_balance_by_imsi(IMSI, &bal);
+    printf("balance sms_used=%ld sms_available=%ld\n",
+            (long)bal.sms_used, (long)bal.sms_available);
+}
+
+static void scenario_fixture_sms(void)
+{
+    create_usage_unique_index();
+    sms_fixture(10, 0, 10);
+    printf("fixture=sms imsi=%s total=10 used=0 available=10\n", IMSI);
+}
+
+static void scenario_fixture_gy(void)
+{
+    settle_fixture();
+    printf("fixture=gy imsi=%s\n", IMSI);
+}
+
+static void scenario_sms_verify_charged_once(void)
+{
+    ocs_db_balance_t bal;
+    char state[32];
+    ocs_sms_op_t op;
+
+    sms_op_init(&op, "sess-xproc", 1);
+    ocs_db_find_balance_by_imsi(IMSI, &bal);
+    CHECK(bal.sms_used == 1, "cross-process charge counted once (got %ld)",
+            (long)bal.sms_used);
+    CHECK(usage_count() == 1, "one usage record (got %ld)",
+            (long)usage_count());
+    CHECK(!strcmp(op_state_of(&op, state, sizeof(state)), "COMPLETE"),
+            "operation COMPLETE (got %s)", state);
+}
+
+/* ------------------------------------------------------------------ */
+/* Gy settlement lifecycle scenarios                                   */
+/* ------------------------------------------------------------------ */
+
+/*
+ * More than 64 later settlements of the same IMSI must not remove the
+ * protection of an older in-flight settlement.
+ */
+static void shift_reserved(const char *imsi, int64_t delta)
+{
+    mongoc_collection_t *c = coll("ocs_balances");
+    bson_t *query = BCON_NEW("imsi", BCON_UTF8(imsi));
+    bson_t *update = BCON_NEW(
+            "$inc", "{",
+                "data_reserved", BCON_INT64(delta),
+                "data_available", BCON_INT64(-delta),
+            "}");
+    bson_error_t error;
+
+    if (!mongoc_collection_update(c, MONGOC_UPDATE_NONE, query, update,
+                NULL, &error)) {
+        fprintf(stderr, "harness: reserved shift failed: %s\n", error.message);
+        exit(2);
+    }
+    bson_destroy(query);
+    bson_destroy(update);
+    mongoc_collection_destroy(c);
+}
+
+static void scenario_settle_eviction(void)
+{
+    balance_fixture_t f = { 100000, 100, 200, 99700, 3600, 0, 0, 3600,
+                            10, 0, 10 };
+    ocs_db_balance_t bal;
+    int64_t new_available = 0;
+    int64_t used_after_a;
+    int exhausted = 0;
+    int rc, i;
+
+    put_subscriber(IMSI, "active");
+    put_balance(IMSI, &f);
+    put_data_reservation(IMSI, "sess-gy-1", "internet", 200);
+
+    rc = ocs_db_settle_active_reservation(IMSI, "sess-gy-1", "internet",
+            150, &new_available, &exhausted);
+    CHECK(rc == OGS_OK, "A settled (got %d)", rc);
+
+    ocs_db_find_balance_by_imsi(IMSI, &bal);
+    CHECK(bal.data_used == 250, "A debited once (got %ld)",
+            (long)bal.data_used);
+    used_after_a = bal.data_used;
+
+    /* 100 later settlements of the same subscriber (other sessions). */
+    for (i = 0; i < 100; i++) {
+        char sid[32];
+        snprintf(sid, sizeof(sid), "sess-gy-bulk-%d", i);
+        put_data_reservation(IMSI, sid, "internet", 10);
+        shift_reserved(IMSI, 10);
+        rc = ocs_db_settle_active_reservation(IMSI, sid, "internet",
+                10, &new_available, &exhausted);
+        if (rc != OGS_OK) {
+            CHECK(0, "bulk settlement %d failed rc=%d", i, rc);
+            return;
+        }
+    }
+
+    ocs_db_find_balance_by_imsi(IMSI, &bal);
+    CHECK(bal.data_used == used_after_a + 1000,
+            "100 later settlements charged normally (got %ld)",
+            (long)bal.data_used);
+
+    /* Retry A: recognised as settled, never re-debited. */
+    rc = ocs_db_settle_active_reservation(IMSI, "sess-gy-1", "internet",
+            150, &new_available, &exhausted);
+    CHECK(rc == OCS_DB_SETTLE_ALREADY_SETTLED,
+            "retry of A after 100 settlements = ALREADY_SETTLED (got %d)", rc);
+
+    ocs_db_find_balance_by_imsi(IMSI, &bal);
+    CHECK(bal.data_used == used_after_a + 1000,
+            "A not re-debited (used=%ld)", (long)bal.data_used);
+    CHECK(bal.data_used + bal.data_reserved + bal.data_available ==
+            bal.data_total, "invariant data_total holds");
+}
+
+/*
+ * Crash after the claim (plan recorded, balance not written): the retry must
+ * apply the *recorded* deltas exactly once.
+ */
+static void scenario_settle_resume_plan(void)
+{
+    ocs_db_balance_t bal;
+    char state[16];
+    int64_t new_available = 0;
+    int exhausted = 0;
+    int rc;
+
+    settle_fixture();
+
+    /* Emulate the claim of a crashed attempt: plan recorded, no balance write. */
+    {
+        mongoc_collection_t *c = coll("ocs_reservations");
+        bson_t *query = BCON_NEW("session_id", BCON_UTF8("sess-gy-1"));
+        bson_t *update = BCON_NEW(
+                "$set", "{",
+                    "settle_token", BCON_UTF8("aaaaaaaaaaaaaaaaaaaaaaaa"),
+                    "settle_state", BCON_UTF8("pending"),
+                    "settle_used", BCON_INT64(150),
+                    "settle_debit", BCON_INT64(150),
+                    "settle_reserved", BCON_INT64(200),
+                    "settle_released", BCON_INT64(50),
+                    "settle_overuse", BCON_INT64(0),
+                "}");
+        bson_error_t error;
+        if (!mongoc_collection_update(c, MONGOC_UPDATE_NONE, query, update,
+                    NULL, &error)) {
+            fprintf(stderr, "harness: claim fixture failed: %s\n",
+                    error.message);
+            exit(2);
+        }
+        bson_destroy(query);
+        bson_destroy(update);
+        mongoc_collection_destroy(c);
+    }
+
+    rc = ocs_db_settle_active_reservation(IMSI, "sess-gy-1", "internet",
+            150, &new_available, &exhausted);
+    CHECK(rc == OGS_OK, "resume settles (got %d)", rc);
+
+    ocs_db_find_balance_by_imsi(IMSI, &bal);
+    CHECK(bal.data_used == 250, "recorded debit applied once (got %ld)",
+            (long)bal.data_used);
+    CHECK(bal.data_reserved == 0, "reserved released (got %ld)",
+            (long)bal.data_reserved);
+    CHECK(bal.data_available == 750, "available=750 (got %ld)",
+            (long)bal.data_available);
+    CHECK(!strcmp(reservation_state("sess-gy-1", state, sizeof(state)),
+            "settled"), "reservation settled (got %s)", state);
+    CHECK(bal.data_used + bal.data_reserved + bal.data_available ==
+            bal.data_total, "invariant data_total holds");
+}
+
+/* A missing settlement plan must not be invented on a retry. */
+static void scenario_settle_no_plan_double(void)
+{
+    ocs_db_balance_t bal;
+    int64_t new_available = 0;
+    int exhausted = 0;
+    int rc;
+
+    settle_fixture();
+    rc = ocs_db_settle_active_reservation(IMSI, "sess-gy-1", "internet",
+            150, &new_available, &exhausted);
+    CHECK(rc == OGS_OK, "first settle ok (got %d)", rc);
+
+    /* Force the reservation back to active while the balance keeps the debit:
+     * the retry must not settle it a second time. */
+    {
+        mongoc_collection_t *c = coll("ocs_reservations");
+        bson_t *query = BCON_NEW("session_id", BCON_UTF8("sess-gy-1"));
+        bson_t *update = BCON_NEW("$set", "{",
+                "state", BCON_UTF8("active"),
+                "settle_state", BCON_UTF8("applied"), "}");
+        bson_error_t error;
+        if (!mongoc_collection_update(c, MONGOC_UPDATE_NONE, query, update,
+                    NULL, &error)) {
+            fprintf(stderr, "harness: revert fixture failed\n");
+            exit(2);
+        }
+        bson_destroy(query);
+        bson_destroy(update);
+        mongoc_collection_destroy(c);
+    }
+
+    rc = ocs_db_settle_active_reservation(IMSI, "sess-gy-1", "internet",
+            150, &new_available, &exhausted);
+    CHECK(rc == OCS_DB_SETTLE_ERROR,
+            "contradictory plan fails closed (got %d)", rc);
+
+    ocs_db_find_balance_by_imsi(IMSI, &bal);
+    CHECK(bal.data_used == 250, "no second debit (got %ld)",
+            (long)bal.data_used);
+    CHECK(bal.data_used + bal.data_reserved + bal.data_available ==
+            bal.data_total, "invariant data_total holds");
+}
+
+/* One settlement attempt from an independent process. */
+static void scenario_settle_xproc(void)
+{
+    int64_t new_available = 0;
+    int exhausted = 0;
+    int rc = ocs_db_settle_active_reservation(IMSI, "sess-gy-1", "internet",
+            150, &new_available, &exhausted);
+
+    printf("settle rc=%d new_available=%ld\n", rc, (long)new_available);
+    fflush(stdout);
+}
+
+/* Verify the reservation was settled exactly once by the racing processes. */
+static void scenario_settle_verify_once(void)
+{
+    ocs_db_balance_t bal;
+    char state[16];
+
+    ocs_db_find_balance_by_imsi(IMSI, &bal);
+    CHECK(bal.data_used == 250, "settled exactly once (used=%ld)",
+            (long)bal.data_used);
+    CHECK(bal.data_reserved == 0, "reserved released (got %ld)",
+            (long)bal.data_reserved);
+    CHECK(bal.data_available == 750, "available=750 (got %ld)",
+            (long)bal.data_available);
+    CHECK(!strcmp(reservation_state("sess-gy-1", state, sizeof(state)),
+            "settled"), "reservation settled (got %s)", state);
+    CHECK(bal.data_used + bal.data_reserved + bal.data_available ==
+            bal.data_total, "invariant data_total holds");
+}
+
 /* ------------------------------------------------------------------ */
 /* Main                                                                */
 /* ------------------------------------------------------------------ */
@@ -797,6 +1409,55 @@ int main(int argc, char **argv)
     } else if (!strcmp(scenario, "eligibility")) {
         drop_collections();
         scenario_eligibility();
+    } else if (!strcmp(scenario, "sms-op-charge")) {
+        drop_collections();
+        scenario_sms_op_charge();
+    } else if (!strcmp(scenario, "sms-op-replay")) {
+        drop_collections();
+        scenario_sms_op_replay();
+    } else if (!strcmp(scenario, "sms-ab-compensate")) {
+        drop_collections();
+        scenario_sms_ab_compensate();
+    } else if (!strcmp(scenario, "sms-compensate-complete")) {
+        drop_collections();
+        scenario_sms_compensate_complete();
+    } else if (!strcmp(scenario, "sms-reject-retry")) {
+        drop_collections();
+        scenario_sms_reject_retry();
+    } else if (!strcmp(scenario, "sms-op-concurrent")) {
+        drop_collections();
+        scenario_sms_op_concurrent();
+    } else if (!strcmp(scenario, "sms-phase-debit")) {
+        scenario_sms_phase_debit();
+    } else if (!strcmp(scenario, "sms-phase-debit-usage")) {
+        scenario_sms_phase_debit_usage();
+    } else if (!strcmp(scenario, "sms-phase-compensated")) {
+        scenario_sms_phase_compensated();
+    } else if (!strcmp(scenario, "sms-resume")) {
+        scenario_sms_resume();
+    } else if (!strcmp(scenario, "sms-xproc-charge")) {
+        scenario_sms_cross_process_charge();
+    } else if (!strcmp(scenario, "sms-verify-charged-once")) {
+        scenario_sms_verify_charged_once();
+    } else if (!strcmp(scenario, "fixture-sms")) {
+        drop_collections();
+        scenario_fixture_sms();
+    } else if (!strcmp(scenario, "fixture-gy")) {
+        drop_collections();
+        scenario_fixture_gy();
+    } else if (!strcmp(scenario, "settle-eviction")) {
+        drop_collections();
+        scenario_settle_eviction();
+    } else if (!strcmp(scenario, "settle-resume-plan")) {
+        drop_collections();
+        scenario_settle_resume_plan();
+    } else if (!strcmp(scenario, "settle-no-plan-double")) {
+        drop_collections();
+        scenario_settle_no_plan_double();
+    } else if (!strcmp(scenario, "settle-xproc")) {
+        scenario_settle_xproc();
+    } else if (!strcmp(scenario, "settle-verify-once")) {
+        scenario_settle_verify_once();
     } else {
         fprintf(stderr, "harness: unknown scenario '%s'\n", scenario);
         usage();

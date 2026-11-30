@@ -85,9 +85,33 @@ ninja -C build src/ocs/ocs-charging-harness
 
 覆盖场景：voice-ok / voice-zero / voice-missing / voice-capped、
 sms-ok / sms-insufficient / sms-concurrent-last / sms-rollback / sms-rollback-guard /
-sms-usage-idempotent、settle-ok / settle-retry / settle-overuse /
-settle-crash-recovery / settle-no-reservation、eligibility，
+sms-usage-idempotent、sms-op-charge / sms-op-replay / sms-ab-compensate /
+sms-compensate-complete / sms-reject-retry / sms-op-concurrent、
+settle-ok / settle-retry / settle-overuse / settle-crash-recovery /
+settle-no-reservation / settle-eviction / settle-resume-plan /
+settle-no-plan-double、eligibility，
 以及数据库不可用故障注入（voice/sms/settle-db-outage）。
+
+### 1.1 跨进程与崩溃恢复
+
+```bash
+./misc/tools/ocs/test-charging-cross-process.sh
+```
+
+真正的多进程测试：多个独立 harness 进程连同一个一次性数据库。
+
+```text
+1. 4 个进程同时提交同一 CCR-E        → 只扣 1 条，只有 1 条 Usage
+2. 进程在扣费后退出（sms-phase-debit）→ 重启后续跑，恰好扣 1 条
+3. 进程在 Usage 写入后退出           → 重启后幂等重放，不重复扣费
+4. 进程在退款后退出                  → 重启后重新计费，仍只扣 1 条
+5. 4 个进程同时结算同一 reservation  → 只结算一次
+6. 结算期间数据库不可用 → 恢复后重试成功
+7. SMS 扣费期间数据库不可用 → 恢复后续跑成功
+```
+
+crash 注入方式：harness 的 `sms-phase-*` 子命令执行真实代码的前缀后立即退出，
+生产代码中没有任何测试开关。
 
 ### 2. 旧脚本（mongosh 模拟）
 

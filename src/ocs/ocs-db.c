@@ -56,7 +56,7 @@ static void get_iso8601(char *buf, size_t len)
  * Returns the matched document count (0 or 1 for a single-document update),
  * or -1 when the driver/server reported an error.
  */
-static int ocs_db_update_one_count(mongoc_collection_t *collection,
+int ocs_db_update_one_count(mongoc_collection_t *collection,
         const bson_t *query, const bson_t *update, bson_error_t *error)
 {
     bson_t reply;
@@ -3713,6 +3713,64 @@ int ocs_db_get_active_reservation(const char *session_id, const char *apn,
 }
 
 /*
+ * Is this settlement token currently recorded on the subscriber balance?
+ * The token set holds only settlements that are still in flight, so its
+ * presence is the authoritative evidence that a delta was applied.
+ *
+ * Caller must hold ctx->db_lock.
+ */
+static int ocs_db_balance_has_settle_token(const char *imsi,
+        const char *token, int *present)
+{
+    ocs_context_t *ctx = ocs_self();
+    mongoc_collection_t *coll =
+            (mongoc_collection_t *)db_state.collection.balance;
+    mongoc_cursor_t *cursor = NULL;
+    bson_t *query = NULL;
+    const bson_t *doc = NULL;
+    bson_iter_t iter;
+    bson_error_t error;
+    int found = 0;
+
+    *present = 0;
+
+    (void)ctx;
+    query = BCON_NEW("imsi", BCON_UTF8(imsi));
+    cursor = mongoc_collection_find_with_opts(coll, query, NULL, NULL);
+    if (mongoc_cursor_next(cursor, &doc)) {
+        found = 1;
+        if (bson_iter_init_find(&iter, doc, "settle_tokens") &&
+            BSON_ITER_HOLDS_ARRAY(&iter)) {
+            const uint8_t *buf = NULL;
+            uint32_t len = 0;
+            bson_t array;
+            bson_iter_t elem;
+
+            bson_iter_array(&iter, &len, &buf);
+            bson_init_static(&array, buf, len);
+            bson_iter_init(&elem, &array);
+            while (bson_iter_next(&elem)) {
+                if (BSON_ITER_HOLDS_UTF8(&elem) &&
+                    !strcmp(bson_iter_utf8(&elem, NULL), token))
+                    *present = 1;
+            }
+            bson_destroy(&array);
+        }
+    }
+    if (mongoc_cursor_error(cursor, &error)) {
+        ogs_error("[ocs] settle token read failed: imsi=%s error=%s",
+                imsi, error.message);
+        mongoc_cursor_destroy(cursor);
+        bson_destroy(query);
+        return OGS_ERROR;
+    }
+    mongoc_cursor_destroy(cursor);
+    bson_destroy(query);
+
+    return found ? OGS_OK : OGS_ERROR;
+}
+
+/*
  * Settle the active reservation for a session + apn.
  * Calculates actual debit, updates balance, marks reservation as settled.
  */
@@ -3738,8 +3796,16 @@ int ocs_db_settle_active_reservation(const char *imsi,
     int64_t released = 0;
     int64_t overuse = 0;
     int64_t new_avail = 0;
+    int64_t settle_used = 0;
     bson_oid_t resv_oid;
     char token[25];
+    char plan_token[25] = "";
+    char plan_state[24] = "";
+    int64_t plan_debit = 0;
+    int64_t plan_reserved = 0;
+    int64_t plan_released = 0;
+    int64_t plan_overuse = 0;
+    int resumed = 0;
     int have_token = 0;
     int matched;
 
@@ -3774,6 +3840,31 @@ int ocs_db_settle_active_reservation(const char *imsi,
             bson_oid_to_string(&resv_oid, token);
             have_token = 1;
         }
+        if (bson_iter_init_find(&iter, doc, "settle_token") &&
+            BSON_ITER_HOLDS_UTF8(&iter)) {
+            ogs_cpystrn(plan_token, bson_iter_utf8(&iter, NULL),
+                    sizeof(plan_token));
+        }
+        if (bson_iter_init_find(&iter, doc, "settle_state") &&
+            BSON_ITER_HOLDS_UTF8(&iter)) {
+            ogs_cpystrn(plan_state, bson_iter_utf8(&iter, NULL),
+                    sizeof(plan_state));
+        }
+        if (bson_iter_init_find(&iter, doc, "settle_used") &&
+            BSON_ITER_HOLDS_NUMBER(&iter))
+            settle_used = bson_iter_as_int64(&iter);
+        if (bson_iter_init_find(&iter, doc, "settle_debit") &&
+            BSON_ITER_HOLDS_NUMBER(&iter))
+            plan_debit = bson_iter_as_int64(&iter);
+        if (bson_iter_init_find(&iter, doc, "settle_reserved") &&
+            BSON_ITER_HOLDS_NUMBER(&iter))
+            plan_reserved = bson_iter_as_int64(&iter);
+        if (bson_iter_init_find(&iter, doc, "settle_released") &&
+            BSON_ITER_HOLDS_NUMBER(&iter))
+            plan_released = bson_iter_as_int64(&iter);
+        if (bson_iter_init_find(&iter, doc, "settle_overuse") &&
+            BSON_ITER_HOLDS_NUMBER(&iter))
+            plan_overuse = bson_iter_as_int64(&iter);
     }
     /*
      * A read error must not be mistaken for "no active reservation":
@@ -3810,18 +3901,7 @@ int ocs_db_settle_active_reservation(const char *imsi,
         return OCS_DB_SETTLE_ERROR;
     }
 
-    /* Step 2: Calculate debit, release, overuse */
-    if ((int64_t)used_octets <= reserved) {
-        actual_debit = (int64_t)used_octets;
-        released = reserved - (int64_t)used_octets;
-        overuse = 0;
-    } else {
-        overuse = (int64_t)used_octets - reserved;
-        actual_debit = reserved;  /* will add capped overuse below */
-        released = 0;
-    }
-
-    /* Step 3: Read current balance */
+    /* Step 2: Read current balance */
     query = BCON_NEW("imsi", BCON_UTF8(imsi));
     opts = BCON_NEW("limit", BCON_INT64(1));
 
@@ -3856,12 +3936,175 @@ int ocs_db_settle_active_reservation(const char *imsi,
     bson_destroy(query);
     bson_destroy(opts);
 
-    /* Handle overuse: cap at available balance */
-    if (overuse > 0) {
-        int64_t overuse_charge = (overuse <= current_available) ?
-                overuse : current_available;
-        actual_debit += overuse_charge;
-        released = -overuse_charge;  /* negative = additional deduction */
+    /*
+     * Step 3: Resume the recorded settlement plan, or create one.
+     *
+     * The plan lives on the reservation document, so a retry after a crash
+     * uses the exact deltas of the original attempt instead of recomputing
+     * them against an already-changed balance.
+     */
+    if (plan_token[0]) {
+        resumed = 1;
+        ogs_cpystrn(token, plan_token, sizeof(token));
+        if (plan_reserved > 0) reserved = plan_reserved;
+        actual_debit = plan_debit;
+        released = plan_released;
+        overuse = plan_overuse;
+        ogs_warn("[ocs] settle_reservation: resuming recorded settlement "
+                 "imsi=%s session=%s token=%s settle_state=%s "
+                 "debit=%ld released=%ld overuse=%ld",
+                imsi, session_id, token,
+                plan_state[0] ? plan_state : "-",
+                (long)actual_debit, (long)released, (long)overuse);
+    } else {
+        if ((int64_t)used_octets <= reserved) {
+            actual_debit = (int64_t)used_octets;
+            released = reserved - (int64_t)used_octets;
+            overuse = 0;
+        } else {
+            overuse = (int64_t)used_octets - reserved;
+            actual_debit = reserved;
+            released = 0;
+        }
+
+        /* Handle overuse: cap at available balance */
+        if (overuse > 0) {
+            int64_t overuse_charge = (overuse <= current_available) ?
+                    overuse : current_available;
+            actual_debit += overuse_charge;
+            released = -overuse_charge;  /* negative = additional deduction */
+        }
+
+        settle_used = (int64_t)used_octets;
+
+        /*
+         * Claim the settlement: exactly one attempt may own it. A concurrent
+         * CCR-T (another thread or another OCS process) loses this update and
+         * adopts the plan of the winner.
+         */
+        query = BCON_NEW(
+                "_id", BCON_OID(&resv_oid),
+                "state", BCON_UTF8("active"),
+                "settle_token", "{", "$exists", BCON_BOOL(false), "}");
+        update = BCON_NEW(
+                "$set",
+                "{",
+                    "settle_token", BCON_UTF8(token),
+                    "settle_state", BCON_UTF8("pending"),
+                    "settle_used", BCON_INT64(settle_used),
+                    "settle_debit", BCON_INT64(actual_debit),
+                    "settle_reserved", BCON_INT64(reserved),
+                    "settle_released", BCON_INT64(released),
+                    "settle_overuse", BCON_INT64(overuse),
+                    "settle_started_at", BCON_UTF8(timestamp),
+                    "updated_at", BCON_UTF8(timestamp),
+                "}");
+
+        matched = ocs_db_update_one_count(
+                (mongoc_collection_t *)db_state.collection.reservation,
+                query, update, &error);
+        bson_destroy(query);
+        bson_destroy(update);
+
+        if (matched < 0) {
+            ogs_error("[ocs] settle_reservation claim failed: "
+                      "imsi=%s session=%s error=%s",
+                    imsi, session_id, error.message);
+            ogs_thread_mutex_unlock(&ctx->db_lock);
+            return OCS_DB_SETTLE_ERROR;
+        }
+
+        if (matched == 0) {
+            int adopted = 0;
+            query = BCON_NEW("_id", BCON_OID(&resv_oid));
+            opts = BCON_NEW("limit", BCON_INT64(1));
+            cursor = mongoc_collection_find_with_opts(
+                    (mongoc_collection_t *)db_state.collection.reservation,
+                    query, opts, NULL);
+            if (cursor && mongoc_cursor_next(cursor, &doc)) {
+                if (bson_iter_init_find(&iter, doc, "settle_token") &&
+                    BSON_ITER_HOLDS_UTF8(&iter)) {
+                    ogs_cpystrn(token, bson_iter_utf8(&iter, NULL),
+                            sizeof(token));
+                    resumed = 1;
+                    adopted = 1;
+                    actual_debit = 0;
+                    released = 0;
+                    overuse = 0;
+                    if (bson_iter_init_find(&iter, doc, "settle_debit") &&
+                        BSON_ITER_HOLDS_NUMBER(&iter))
+                        actual_debit = bson_iter_as_int64(&iter);
+                    if (bson_iter_init_find(&iter, doc, "settle_reserved") &&
+                        BSON_ITER_HOLDS_NUMBER(&iter) &&
+                        bson_iter_as_int64(&iter) > 0)
+                        reserved = bson_iter_as_int64(&iter);
+                    if (bson_iter_init_find(&iter, doc, "settle_released") &&
+                        BSON_ITER_HOLDS_NUMBER(&iter))
+                        released = bson_iter_as_int64(&iter);
+                    if (bson_iter_init_find(&iter, doc, "settle_overuse") &&
+                        BSON_ITER_HOLDS_NUMBER(&iter))
+                        overuse = bson_iter_as_int64(&iter);
+                    if (bson_iter_init_find(&iter, doc, "settle_used") &&
+                        BSON_ITER_HOLDS_NUMBER(&iter))
+                        settle_used = bson_iter_as_int64(&iter);
+                    if (bson_iter_init_find(&iter, doc, "settle_state") &&
+                        BSON_ITER_HOLDS_UTF8(&iter)) {
+                        ogs_cpystrn(plan_state, bson_iter_utf8(&iter, NULL),
+                                sizeof(plan_state));
+                    }
+                }
+            }
+            if (cursor) mongoc_cursor_destroy(cursor);
+            bson_destroy(query);
+            bson_destroy(opts);
+
+            if (!adopted) {
+                ogs_error("[ocs] settle_reservation: reservation is no "
+                          "longer claimable: imsi=%s session=%s",
+                        imsi, session_id);
+                ogs_thread_mutex_unlock(&ctx->db_lock);
+                return OCS_DB_SETTLE_ERROR;
+            }
+            ogs_warn("[ocs] settle_reservation: adopted concurrent plan "
+                     "imsi=%s session=%s token=%s", imsi, session_id, token);
+        }
+    }
+
+    /*
+     * A recorded plan that claims the delta is durable must be backed by the
+     * token on the balance document. If it is not, the durable state
+     * contradicts itself (for example a settled reservation moved back to
+     * active by a repair) and re-applying would debit twice. Fail closed and
+     * mark the plan for review instead of guessing.
+     */
+    if (resumed && (!strcmp(plan_state, "applied") ||
+                    !strcmp(plan_state, "settled"))) {
+        int token_present = 0;
+
+        if (ocs_db_balance_has_settle_token(imsi, token,
+                    &token_present) != OGS_OK) {
+            ogs_thread_mutex_unlock(&ctx->db_lock);
+            return OCS_DB_SETTLE_ERROR;
+        }
+        if (!token_present) {
+            query = BCON_NEW("_id", BCON_OID(&resv_oid));
+            update = BCON_NEW(
+                    "$set", "{",
+                        "settle_state", BCON_UTF8("recovery_required"),
+                        "updated_at", BCON_UTF8(timestamp),
+                    "}");
+            (void)ocs_db_update_one_count(
+                    (mongoc_collection_t *)db_state.collection.reservation,
+                    query, update, &error);
+            bson_destroy(query);
+            bson_destroy(update);
+            ogs_error("[ocs] settle_reservation: plan says %s but balance "
+                      "has no token: imsi=%s session=%s token=%s "
+                      "RECOVERY_REQUIRED",
+                    plan_state, imsi, session_id, token);
+            ogs_thread_mutex_unlock(&ctx->db_lock);
+            return OCS_DB_SETTLE_ERROR;
+        }
     }
 
     {
@@ -3878,9 +4121,15 @@ int ocs_db_settle_active_reservation(const char *imsi,
         /*
          * Step 4: Apply the balance delta exactly once.
          *
-         * The write is guarded by the reservation _id: a retry after a crash
+         * The write is guarded by the reservation _id; a retry after a crash
          * between the balance write and the reservation write re-uses the same
          * token, matches nothing, and therefore cannot debit twice.
+         *
+         * The token set is NOT a bounded history: it holds exactly the
+         * settlements that are still in flight for this subscriber and the
+         * entry is removed in step 6 once the reservation is settled. There is
+         * therefore no eviction window in which a stuck reservation loses its
+         * protection, however many later settlements complete.
          */
         query = BCON_NEW(
                 "imsi", BCON_UTF8(imsi),
@@ -3899,10 +4148,7 @@ int ocs_db_settle_active_reservation(const char *imsi,
                 "}",
                 "$push",
                 "{",
-                    "settle_tokens", "{",
-                        "$each", "[", BCON_UTF8(token), "]",
-                        "$slice", BCON_INT64(-64),
-                    "}",
+                    "settle_tokens", BCON_UTF8(token),
                 "}");
 
         matched = ocs_db_update_one_count(
@@ -3949,6 +4195,20 @@ int ocs_db_settle_active_reservation(const char *imsi,
                     token, imsi, session_id);
         }
 
+        /* Record that the delta is durable. A failure here is harmless: the
+         * token in the balance document is the authoritative evidence. */
+        query = BCON_NEW("_id", BCON_OID(&resv_oid));
+        update = BCON_NEW(
+                "$set", "{",
+                    "settle_state", BCON_UTF8("applied"),
+                    "updated_at", BCON_UTF8(timestamp),
+                "}");
+        (void)ocs_db_update_one_count(
+                (mongoc_collection_t *)db_state.collection.reservation,
+                query, update, &error);
+        bson_destroy(query);
+        bson_destroy(update);
+
         /*
          * Step 5: Finalise the reservation document. Only reached once the
          * balance delta is durable. A zero match is only acceptable when the
@@ -3961,8 +4221,9 @@ int ocs_db_settle_active_reservation(const char *imsi,
                 "$set",
                 "{",
                     "state", BCON_UTF8("settled"),
+                    "settle_state", BCON_UTF8("settled"),
                     "settle_token", BCON_UTF8(token),
-                    "used_octets", BCON_INT64((int64_t)used_octets),
+                    "used_octets", BCON_INT64(settle_used),
                     "released_octets", BCON_INT64(
                             (released >= 0) ? released : 0),
                     "overuse_octets", BCON_INT64(overuse),
@@ -4001,13 +4262,47 @@ int ocs_db_settle_active_reservation(const char *imsi,
             bson_destroy(opts);
 
             if (!already_settled) {
+                /*
+                 * The delta is durable but the reservation could not be
+                 * closed. Record the contradiction instead of guessing on the
+                 * next attempt.
+                 */
+                query = BCON_NEW("_id", BCON_OID(&resv_oid));
+                update = BCON_NEW(
+                        "$set", "{",
+                            "settle_state", BCON_UTF8("recovery_required"),
+                            "updated_at", BCON_UTF8(timestamp),
+                        "}");
+                (void)ocs_db_update_one_count(
+                        (mongoc_collection_t *)
+                            db_state.collection.reservation,
+                        query, update, &error);
+                bson_destroy(query);
+                bson_destroy(update);
                 ogs_error("[ocs] settle_reservation: reservation not settled "
-                          "after balance write: imsi=%s session=%s token=%s",
-                        imsi, session_id, token);
+                          "after balance write: imsi=%s session=%s token=%s "
+                          "RECOVERY_REQUIRED", imsi, session_id, token);
                 ogs_thread_mutex_unlock(&ctx->db_lock);
                 return OCS_DB_SETTLE_ERROR;
             }
         }
+
+        /*
+         * Step 6: the settlement is closed, so the in-flight marker is no
+         * longer needed. Leaving it behind (crash between step 5 and here)
+         * only leaves an inert entry: the reservation is already settled and
+         * no code path consults the marker again.
+         */
+        query = BCON_NEW("imsi", BCON_UTF8(imsi));
+        update = BCON_NEW(
+                "$pull", "{",
+                    "settle_tokens", BCON_UTF8(token),
+                "}");
+        (void)ocs_db_update_one_count(
+                (mongoc_collection_t *)db_state.collection.balance,
+                query, update, &error);
+        bson_destroy(query);
+        bson_destroy(update);
 
         ogs_thread_mutex_unlock(&ctx->db_lock);
     }
@@ -4023,15 +4318,15 @@ int ocs_db_settle_active_reservation(const char *imsi,
     if (exhausted) *exhausted = (new_avail <= 0) ? 1 : 0;
 
     ogs_info("[ocs] settle_reservation imsi=%s session=%s apn=%s "
-             "used=%lu reserved=%ld actual_debit=%ld "
+             "used=%lu settle_used=%ld reserved=%ld actual_debit=%ld "
              "released=%ld overuse=%ld "
-             "new_available=%ld exhausted=%d token=%s",
+             "new_available=%ld exhausted=%d token=%s resumed=%d",
             imsi, session_id, apn,
-            (unsigned long)used_octets, (long)reserved,
+            (unsigned long)used_octets, (long)settle_used, (long)reserved,
             (long)actual_debit,
             (long)((released >= 0) ? released : 0),
             (long)overuse,
-            (long)new_avail, exhausted ? *exhausted : 0, token);
+            (long)new_avail, exhausted ? *exhausted : 0, token, resumed);
 
     return OCS_DB_SETTLE_OK;
 }

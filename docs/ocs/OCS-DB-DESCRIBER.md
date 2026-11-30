@@ -19,6 +19,7 @@
 7. [ocs_tariff_plans — 资费计划与规则](#7-ocs_tariff_plans)
 8. [ocs_events — 审计事件](#8-ocs_events)
 9. [ocs_config — OCS 运行时配置](#9-ocs_config)
+   - [ocs_charging_operations](#91-ocs_charging_operations--sms-计费操作台账)
 10. [Collection 关系图](#10-collection-关系图)
 11. [余额不变量（Invariant）](#11-余额不变量)
 12. [幂等机制](#12-幂等机制)
@@ -39,6 +40,7 @@
 | `ocs_events` | 审计事件日志 | 运维工具 / OCS 运行时写入 | 持续增长 |
 | `ocs_config` | OCS 运行时配置快照 | OCS 启动时写入 | = 1 |
 | `ocs_repair_operations` | Repair engine 操作记录 | Repair engine 写入 | = repair 操作数 |
+| `ocs_charging_operations` | Ro SMS 计费操作台账 | OCS 运行时自动创建 | 持续增长（可归档） |
 
 ---
 
@@ -270,23 +272,48 @@ db.ocs_subscribers.find({ status: "active" })
 | `sms_available` | int64 | | SMS 可用条数 | `95` |
 | `version` | int64 | | 乐观锁版本号，每次更新 +1 | `5` |
 | `updated_at` | string | | 最后更新时间 | `"2026-07-12T10:30:00Z"` |
-| `settle_tokens` | array<string> | | Gy 结算幂等标记（见下文） | `["64b7f0c2a1d3e4f5a6b7c8d9"]` |
+| `settle_tokens` | array<string> | | Gy 结算进行中标记（见下文） | `["64b7f0c2a1d3e4f5a6b7c8d9"]` |
+| `sms_pending_debits` | array<string> | | Ro SMS 已扣费但未关闭的操作 ID（见下文） | `["a1b2…"]` |
 
-#### 结算幂等标记 `settle_tokens`
+#### 结算进行中标记 `settle_tokens`
 
 Gy 结算（`ocs_db_settle_active_reservation`）把余额增量写入与 reservation 状态更新拆成
-两次单文档写。为消除"余额已扣、reservation 仍是 active"时的重复扣费，余额文档记录最近
-64 次结算所用的 reservation `_id`：
+两次单文档写。为消除"余额已扣、reservation 仍是 active"时的重复扣费，余额文档记录**正在
+结算中**的 reservation `_id`：
 
 ```
 $inc  { data_used: debit, data_reserved: -reserved, data_available: +released }
-$push { settle_tokens: { $each: [<reservation_id>], $slice: -64 } }
+$push { settle_tokens: <reservation_id> }
 查询条件：{ imsi: <imsi>, settle_tokens: { $ne: <reservation_id> } }
+结算完成后：$pull { settle_tokens: <reservation_id> }
 ```
 
-- 同一次结算重试时 token 不变，更新匹配 0 条 → 不会二次扣费；
-- 结算完成后 reservation 置为 `settled` 并记录同一 token；
+- 该数组**不是**历史记录，没有容量上限：条目只存在于"已扣余额、尚未把 reservation 置为
+  settled"的窗口内，窗口结束即删除，因此不会被后续结算挤出。
+- 同一次结算重试时 token 不变，更新匹配 0 条 → 不会二次扣费；无论之后发生过多少次其它
+  reservation 的结算，最早那笔仍受保护（有专门回归测试）。
+- 只有崩溃发生在"置 settled"与"$pull"之间才会残留一条无效果条目：reservation 已是
+  settled，任何路径都不会再查询它；可由运维工具安全清理。
 - 该字段只由 OCS 写入，运维工具无需维护，可安全缺席。
+
+#### SMS 扣费标记 `sms_pending_debits`
+
+Ro SMS 事件计费采用"操作台账 + 余额标记"两段式，见 `ocs_charging_operations`：
+
+```
+扣费：{ imsi, sms_available >= n, sms_pending_debits != op_id }
+      $inc { sms_used: +n, sms_available: -n }
+      $push { sms_pending_debits: op_id }
+完成：$pull { sms_pending_debits: op_id }
+退款：{ imsi, sms_pending_debits: op_id }
+      $inc { sms_used: -n, sms_available: +n }
+      $pull { sms_pending_debits: op_id }
+```
+
+- 扣费"最多一次"：标记已存在时条件更新匹配 0 条，重试不会二次扣费。
+- 退款绑定原始扣费：条件要求**本操作**的标记存在，`$pull` 消费掉标记，因此同一笔扣费
+  最多退一次，不可能退到别人的消费。
+- 标记生命周期 = 操作未终结期间；完成后删除，不会无界增长。
 
 ### 核心不变量
 
@@ -469,6 +496,13 @@ db.ocs_sessions.find({ imsi: "001010000000001" }).sort({ started_at: -1 })
 | `reserved_octets` | int64 | | Gy: 预留的字节数 | `10485760` |
 | `used_octets` | int64 | | Gy: 实际使用的字节数（结算时更新） | `8388608` |
 | `granted_seconds` | int64 | | Ro: 授权秒数 | `60` |
+| `settle_token` | string | | 结算身份（= 本 reservation `_id` 的十六进制），结算开始后写入 | `"64b7f0c2a1d3e4f5a6b7c8d9"` |
+| `settle_state` | string | | 结算进度：`pending` / `applied` / `settled` / `recovery_required` | `"applied"` |
+| `settle_used` | int64 | | 结算时记录的用量（重试复用，不再重算） | `150` |
+| `settle_debit` | int64 | | 结算时记录的扣减量 | `150` |
+| `settle_reserved` | int64 | | 结算时记录的预留量 | `200` |
+| `settle_released` | int64 | | 结算时记录的释放量（负数表示超额补扣） | `50` |
+| `settle_overuse` | int64 | | 超额使用量 | `0` |
 | `used_seconds` | int64 | | Ro: 使用秒数 | `45` |
 | `released_octets` | int64 | ✓ | 结算后释放回 available 的字节数 | `2097152` |
 | `overuse_octets` | int64 | ✓ | 超出预留的使用量 | `0` |
@@ -1020,6 +1054,49 @@ print("dry_run:", cfg.dry_run);
 print("periodic_scan:", cfg.periodic_scan);
 print("auto_cleanup:", cfg.auto_cleanup_enabled);
 ```
+
+---
+
+## 9.1 ocs_charging_operations — SMS 计费操作台账
+
+**用途**：为每一笔 Ro SMS 事件建立稳定的操作身份与持久化状态，使扣费、Usage 写入和补偿
+都能在崩溃、重试和多进程并发下判定真实进度。
+
+**数据来源**：OCS 处理 CCR-E 时自动创建，运维人员无需预置。
+
+### 字段说明
+
+| 字段 | BSON 类型 | 必填 | 含义 | 示例 |
+|---|---|---|---|---|
+| `_id` | string | ✓ | 操作身份 = SHA-256(`sms\|imsi\|session_id\|cc_request_type\|cc_request_number`) | 64 位十六进制 |
+| `op_type` | string | ✓ | 操作类型 | `"sms_event"` |
+| `imsi` | string | ✓ | 用户 IMSI | `"001010000000001"` |
+| `session_id` | string | ✓ | Diameter Session-Id | — |
+| `cc_request_type` | string | ✓ | CCR 类型 | `"EVENT"` |
+| `cc_request_number` | int32 | ✓ | CC-Request-Number | `1` |
+| `count` | int64 | ✓ | 本次扣费条数 | `1` |
+| `state` | string | ✓ | 操作状态，见下 | `"COMPLETE"` |
+| `attempts` | int64 | ✓ | 同一事件的重试次数 | `1` |
+| `last_result` / `last_reason` | string | | 最近一次结果与原因 | `"compensated"` |
+| `created_at` / `updated_at` | string | | 时间戳 | — |
+
+### 状态机
+
+```
+REGISTERED   已登记，扣费结果未知或未执行
+DEBITED      余额已扣（余额文档中存在本操作标记）
+COMPLETE     Usage 已持久化，计费完成（终态）
+COMPENSATING 退款进行中
+COMPENSATED  退款完成（终态，可被同一事件的下一次重试重新登记）
+REJECTED     额度不足，从未扣费（终态，可重试）
+RECOVERY_REQUIRED  持久化状态自相矛盾，需人工审查（终态，拒绝继续自动处理）
+```
+
+- `_id` 作为唯一键由 MongoDB 自身保证，无需额外唯一索引，跨进程登记天然互斥。
+- 多个进程同时处理同一 CCR-E：一个登记成功，其余读取其状态；扣费由余额标记保证最多一次。
+- 进程在两段之间崩溃：下一个进程按状态续跑（补扣费 / 补 Usage / 补终态），不会重复扣费。
+- 保留与清理：`COMPLETE` 记录是计费证据，建议长期保留；可按 `created_at` 归档。
+  非终态记录超过阈值由对账/人工审查处理，不自动删除。
 
 ---
 

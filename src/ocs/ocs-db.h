@@ -20,6 +20,7 @@
 #define OCS_DB_H
 
 #include "ogs-app.h"
+#include "ogs-dbi.h"   /* mongoc/bson types for the matched-count helper */
 
 #ifdef __cplusplus
 extern "C" {
@@ -43,6 +44,14 @@ extern "C" {
 /* Atomic conditional debit rejected: balance below the requested amount,
  * or the balance document no longer satisfies the debit predicate. */
 #define OCS_DB_DEBIT_INSUFFICIENT     4
+
+/*
+ * Single-document update that reports how many documents matched.
+ * Returns the matched count (0 or 1) or -1 on driver/server error.
+ * Charging paths must never treat "matched nothing" as success.
+ */
+int ocs_db_update_one_count(mongoc_collection_t *collection,
+        const bson_t *query, const bson_t *update, bson_error_t *error);
 
 /* Subscriber info from ocs_subscribers */
 typedef struct ocs_db_subscriber_s {
