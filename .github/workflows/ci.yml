@@ -44,10 +44,30 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential meson ninja-build pkg-config \
+            build-essential meson ninja-build pkg-config cmake \
             libsctp-dev libssl-dev libgcrypt20-dev libmongoc-dev libbson-dev \
             libyaml-dev libmicrohttpd-dev libcurl4-gnutls-dev \
-            libnghttp2-dev libtins-dev libtalloc-dev
+            libnghttp2-dev libtalloc-dev \
+            libgnutls28-dev libidn-dev
+
+      - name: Verify dependency set
+        run: |
+          missing=0
+          for m in gnutls libssl libcrypto libnghttp2 libmicrohttpd libcurl \
+                   talloc yaml-0.1 libmongoc-1.0; do
+            if ! pkg-config --exists "$m"; then
+              echo "missing pkg-config module: $m"
+              missing=1
+            fi
+          done
+          # freeDiameter resolves libidn and libgcrypt through find_library()
+          for l in idn gcrypt sctp; do
+            if ! ldconfig -p | grep -q "lib$l\.so"; then
+              echo "missing library: lib$l"
+              missing=1
+            fi
+          done
+          exit $missing
 
       - name: Install isolated MongoDB server (for integration tests)
         run: |
