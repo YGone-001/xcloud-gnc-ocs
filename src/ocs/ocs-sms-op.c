@@ -28,6 +28,9 @@
 
 #define SET_HOW(v) do { if (how) *how = (v); } while (0)
 
+static mongoc_collection_t *op_coll_handle = NULL;
+static pthread_once_t op_coll_once = PTHREAD_ONCE_INIT;
+
 static void iso8601_now(char *buf, size_t len)
 {
     time_t now;
@@ -74,16 +77,23 @@ static ocs_sms_op_state_t state_from_name(const char *name)
     return OCS_SMS_OP_UNKNOWN;
 }
 
-static mongoc_collection_t *op_coll(void)
+/*
+ * The ledger collection handle is created exactly once. Several charging
+ * threads reach it concurrently, so the lazy creation must be thread-safe:
+ * an unsynchronised initialisation here handed partially built handles to
+ * racing threads.
+ */
+static void op_coll_create(void)
 {
-    static mongoc_collection_t *coll = NULL;
-
-    if (coll) return coll;
-
-    coll = mongoc_client_get_collection(
+    op_coll_handle = mongoc_client_get_collection(
             (mongoc_client_t *)ogs_mongoc()->client,
             ogs_mongoc()->name, SMS_OP_COLLECTION);
-    return coll;
+}
+
+static mongoc_collection_t *op_coll(void)
+{
+    pthread_once(&op_coll_once, op_coll_create);
+    return op_coll_handle;
 }
 
 void ocs_sms_op_make_id(const char *imsi, const char *session_id,
@@ -122,6 +132,7 @@ void ocs_sms_op_make_marker(const ocs_sms_op_t *op,
 static bool op_read(const char *id, ocs_sms_op_state_t *state,
         int64_t *attempts, char *debit_started_at, size_t ts_len)
 {
+    ocs_context_t *ctx = ocs_self();
     mongoc_collection_t *coll = op_coll();
     mongoc_cursor_t *cursor;
     bson_t *query;
@@ -134,6 +145,13 @@ static bool op_read(const char *id, ocs_sms_op_state_t *state,
     if (attempts) *attempts = 0;
     if (debit_started_at && ts_len) debit_started_at[0] = '\0';
 
+    /*
+     * All MongoDB access in this module is serialised by the context lock, as
+     * everywhere else in OCS. An unlocked find raced with other threads'
+     * commands on the shared client and produced "Invalid reply to find
+     * command" plus corrupted field values.
+     */
+    ogs_thread_mutex_lock(&ctx->db_lock);
     query = BCON_NEW("_id", BCON_UTF8(id));
     cursor = mongoc_collection_find_with_opts(coll, query, NULL, NULL);
     if (mongoc_cursor_next(cursor, &doc)) {
@@ -160,10 +178,12 @@ static bool op_read(const char *id, ocs_sms_op_state_t *state,
                 id, error.message);
         mongoc_cursor_destroy(cursor);
         bson_destroy(query);
+        ogs_thread_mutex_unlock(&ctx->db_lock);
         return false;
     }
     mongoc_cursor_destroy(cursor);
     bson_destroy(query);
+    ogs_thread_mutex_unlock(&ctx->db_lock);
 
     return found;
 }
