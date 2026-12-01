@@ -200,6 +200,8 @@ run_case settle-resume-plan
 run_case settle-no-plan-double
 run_case settle-terminal-guard
 run_case settle-stale-worker
+run_case settle-token-no-plan
+run_case settle-concurrent-distinct
 run_case settle-unresolved-100
 run_case settle-64bit
 

@@ -2033,6 +2033,99 @@ static void scenario_settle_stale_worker(void)
             bal.data_total, "invariant data_total holds");
 }
 
+/* A settlement token without a plan must be rejected, not guessed. */
+static void scenario_settle_token_no_plan(void)
+{
+    ocs_db_balance_t bal;
+    char settle_state[32];
+    int64_t new_available = 0;
+    int exhausted = 0;
+    int rc;
+
+    settle_fixture();
+    {
+        mongoc_collection_t *c = coll("ocs_reservations");
+        bson_t *query = BCON_NEW("session_id", BCON_UTF8("sess-gy-1"));
+        bson_t *update = BCON_NEW("$set", "{",
+                "settle_token", BCON_UTF8("aaaaaaaaaaaaaaaaaaaaaaaa"), "}");
+        bson_error_t error;
+
+        if (!mongoc_collection_update(c, MONGOC_UPDATE_NONE, query, update,
+                    NULL, &error)) {
+            fprintf(stderr, "harness: token-only fixture failed: %s\n",
+                    error.message);
+            exit(2);
+        }
+        bson_destroy(query);
+        bson_destroy(update);
+        mongoc_collection_destroy(c);
+    }
+
+    rc = ocs_db_settle_active_reservation(IMSI, "sess-gy-1", "internet",
+            150, &new_available, &exhausted);
+    CHECK(rc == OCS_DB_SETTLE_ERROR,
+            "token without plan fails closed (got %d)", rc);
+
+    ocs_db_find_balance_by_imsi(IMSI, &bal);
+    CHECK(bal.data_used == 100, "no debit applied (got %ld)",
+            (long)bal.data_used);
+    CHECK(!strcmp(reservation_settle_state("sess-gy-1", settle_state,
+                    sizeof(settle_state)), "recovery_required"),
+            "settle_state=recovery_required (got %s)", settle_state);
+    CHECK(bal.data_used + bal.data_reserved + bal.data_available ==
+            bal.data_total, "invariant data_total holds");
+}
+
+/* Concurrent settlement of distinct reservations of one subscriber. */
+#define SETTLE_THREADS 8
+
+static void *settle_thread_fn(void *arg)
+{
+    char *sid = arg;
+    int64_t na = 0;
+    int ex = 0;
+
+    return (void *)(intptr_t)ocs_db_settle_active_reservation(IMSI, sid,
+            "internet", 100, &na, &ex);
+}
+
+static void scenario_settle_concurrent_distinct(void)
+{
+    balance_fixture_t f = { 100000, 0, 800, 99200, 3600, 0, 0, 3600,
+                            10, 0, 10 };
+    pthread_t t[SETTLE_THREADS];
+    char sids[SETTLE_THREADS][32];
+    ocs_db_balance_t bal;
+    int ok = 0, i;
+
+    put_subscriber(IMSI, "active");
+    put_balance(IMSI, &f);
+    for (i = 0; i < SETTLE_THREADS; i++) {
+        snprintf(sids[i], sizeof(sids[i]), "sess-multi-gy-%d", i);
+        put_data_reservation(IMSI, sids[i], "internet", 100);
+    }
+
+    for (i = 0; i < SETTLE_THREADS; i++)
+        pthread_create(&t[i], NULL, settle_thread_fn, sids[i]);
+    for (i = 0; i < SETTLE_THREADS; i++) {
+        void *ret = NULL;
+        pthread_join(t[i], &ret);
+        if ((intptr_t)ret == OGS_OK) ok++;
+    }
+
+    CHECK(ok == SETTLE_THREADS, "all %d settlements succeeded (got %d)",
+            SETTLE_THREADS, ok);
+
+    ocs_db_find_balance_by_imsi(IMSI, &bal);
+    CHECK(bal.data_used == 800, "used=800 (got %ld)", (long)bal.data_used);
+    CHECK(bal.data_reserved == 0, "reserved=0 (got %ld)",
+            (long)bal.data_reserved);
+    CHECK(bal.data_available == 99200, "available=99200 (got %ld)",
+            (long)bal.data_available);
+    CHECK(bal.data_used + bal.data_reserved + bal.data_available ==
+            bal.data_total, "invariant data_total holds");
+}
+
 /* ------------------------------------------------------------------ */
 /* Main                                                                */
 /* ------------------------------------------------------------------ */
@@ -2231,6 +2324,12 @@ int main(int argc, char **argv)
     } else if (!strcmp(scenario, "settle-stale-worker")) {
         drop_collections();
         scenario_settle_stale_worker();
+    } else if (!strcmp(scenario, "settle-token-no-plan")) {
+        drop_collections();
+        scenario_settle_token_no_plan();
+    } else if (!strcmp(scenario, "settle-concurrent-distinct")) {
+        drop_collections();
+        scenario_settle_concurrent_distinct();
     } else if (!strcmp(scenario, "settle-64bit")) {
         drop_collections();
         scenario_settle_64bit();
