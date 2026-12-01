@@ -2020,95 +2020,19 @@ int ocs_ro_handle_ccr(struct msg **msg, struct avp *avp,
                 charge_party,
                 imsi_source[0] ? imsi_source : "-");
 
-        /* Find subscriber */
-        if (!imsi[0] ||
-            ocs_db_find_subscriber_by_imsi(imsi, &subscriber) != OGS_OK) {
-            ogs_warn("[ocs] Ro CCR-E subscriber not found: imsi=%s",
-                    imsi[0] ? imsi : "unknown");
-            return ocs_ro_send_error_cca(msg,
-                    "DIAMETER_UNABLE_TO_COMPLY",
-                    cc_request_type, cc_request_number);
-        }
-
-        /* Subscriber eligibility: identical policy to Gy CCR-I. */
-        if (!ocs_db_subscriber_is_active(&subscriber)) {
-            ogs_warn("[ocs] Ro CCR-E subscriber not active: "
-                     "imsi=%s status=%s",
-                    imsi, subscriber.status);
-            return ocs_ro_send_error_cca(msg,
-                    "DIAMETER_UNABLE_TO_COMPLY",
-                    cc_request_type, cc_request_number);
-        }
-
-        /* Find tariff rule */
-        if (ocs_db_find_tariff_rule(subscriber.plan_id,
-                "ims", rating_group, service_identifier,
-                &rule) != OGS_OK) {
-            ogs_warn("[ocs] Ro CCR-E tariff rule not found: "
-                     "imsi=%s plan_id=%s rating_group=%d service_identifier=%d",
-                    imsi, subscriber.plan_id,
-                    rating_group, service_identifier);
-            return ocs_ro_send_error_cca(msg,
-                    "DIAMETER_UNABLE_TO_COMPLY",
-                    cc_request_type, cc_request_number);
-        }
-
-        /* Only sms_event charging_type handled here */
-        if (strcmp(rule.charging_type, "sms_event") != 0) {
-            ogs_warn("[ocs] Ro CCR-E unsupported charging_type: "
-                     "imsi=%s charging_type=%s",
-                    imsi, rule.charging_type);
-            return ocs_ro_send_error_cca(msg,
-                    "DIAMETER_UNABLE_TO_COMPLY",
-                    cc_request_type, cc_request_number);
-        }
-
         /* Count valid SMS CCR-E received */
         ocs_metrics_inst_global_inc(OCS_METR_GLOB_CTR_RO_SMS_CCR_EVENT);
-
-        /* Fast idempotency check (outside lock) */
-        if (ocs_db_find_sms_usage_exists(
-                sid ? (char *)sid : "", "EVENT", cc_request_number)) {
-            ogs_warn("[ocs] Ro CCR-E duplicate detected, replaying CCA "
-                     "session=%s cc_request_number=%d",
-                    sid ? (char *)sid : "unknown",
-                    cc_request_number);
-            ocs_metrics_inst_global_inc(
-                    OCS_METR_GLOB_CTR_RO_SMS_IDEMPOTENT_REPLAY);
-            return ocs_ro_send_error_cca(msg,
-                    "DIAMETER_SUCCESS",
-                    cc_request_type, cc_request_number);
-        }
-
-        /*
-         * Acquire session lock for same-event serialization.
-         * Covers: recheck → balance check → debit → usage insert.
-         */
-        ogs_thread_mutex_lock(slock);
-
-        /* Lock-inside recheck: concurrent request may have completed */
-        if (ocs_db_find_sms_usage_exists(
-                sid ? (char *)sid : "", "EVENT", cc_request_number)) {
-            ogs_thread_mutex_unlock(slock);
-            ogs_warn("[ocs] Ro CCR-E duplicate detected after lock, "
-                     "replaying CCA session=%s cc_request_number=%d",
-                    sid ? (char *)sid : "unknown",
-                    cc_request_number);
-            ocs_metrics_inst_global_inc(
-                    OCS_METR_GLOB_CTR_RO_SMS_IDEMPOTENT_REPLAY);
-            return ocs_ro_send_error_cca(msg,
-                    "DIAMETER_SUCCESS",
-                    cc_request_type, cc_request_number);
-        }
 
         /*
          * Charging operation ledger.
          *
          * Identity = (imsi, Session-Id, CC-Request-Type, CC-Request-Number).
-         * The ledger document is claimed by its deterministic _id, so two OCS
-         * processes handling the same CCR-E cannot both charge, and a retry
-         * can only ever find the durable progress of its own operation.
+         * The ledger is consulted before subscriber status, tariff and quota,
+         * so an event that was already charged is replayed as success instead
+         * of being re-charged or rejected because the subscriber or plan has
+         * changed since.
          */
+        ogs_thread_mutex_lock(slock);
         {
             ocs_sms_op_t op;
             ocs_sms_op_begin_t how = OCS_SMS_OP_BEGIN_ERROR;
@@ -2159,11 +2083,57 @@ int ocs_ro_handle_ccr(struct msg **msg, struct avp *avp,
                         cc_request_type, cc_request_number);
             }
 
+            /* New authorization: subscriber eligibility. */
+            if (!imsi[0] ||
+                ocs_db_find_subscriber_by_imsi(imsi, &subscriber) != OGS_OK) {
+                ogs_warn("[ocs] Ro CCR-E subscriber not found: imsi=%s",
+                        imsi[0] ? imsi : "unknown");
+                (void)ocs_sms_op_reject(&op, "subscriber_not_found");
+                ogs_thread_mutex_unlock(slock);
+                return ocs_ro_send_error_cca(msg,
+                        "DIAMETER_UNABLE_TO_COMPLY",
+                        cc_request_type, cc_request_number);
+            }
+
+            if (!ocs_db_subscriber_is_active(&subscriber)) {
+                ogs_warn("[ocs] Ro CCR-E subscriber not active: "
+                         "imsi=%s status=%s", imsi, subscriber.status);
+                (void)ocs_sms_op_reject(&op, "subscriber_not_active");
+                ogs_thread_mutex_unlock(slock);
+                return ocs_ro_send_error_cca(msg,
+                        "DIAMETER_UNABLE_TO_COMPLY",
+                        cc_request_type, cc_request_number);
+            }
+
+            if (ocs_db_find_tariff_rule(subscriber.plan_id,
+                    "ims", rating_group, service_identifier,
+                    &rule) != OGS_OK) {
+                ogs_warn("[ocs] Ro CCR-E tariff rule not found: "
+                         "imsi=%s plan_id=%s rating_group=%d "
+                         "service_identifier=%d",
+                        imsi, subscriber.plan_id,
+                        rating_group, service_identifier);
+                (void)ocs_sms_op_reject(&op, "tariff_rule_not_found");
+                ogs_thread_mutex_unlock(slock);
+                return ocs_ro_send_error_cca(msg,
+                        "DIAMETER_UNABLE_TO_COMPLY",
+                        cc_request_type, cc_request_number);
+            }
+
+            if (strcmp(rule.charging_type, "sms_event") != 0) {
+                ogs_warn("[ocs] Ro CCR-E unsupported charging_type: "
+                         "imsi=%s charging_type=%s",
+                        imsi, rule.charging_type);
+                (void)ocs_sms_op_reject(&op, "unsupported_charging_type");
+                ogs_thread_mutex_unlock(slock);
+                return ocs_ro_send_error_cca(msg,
+                        "DIAMETER_UNABLE_TO_COMPLY",
+                        cc_request_type, cc_request_number);
+            }
+
             rc = ocs_sms_op_apply_debit(&op);
             if (rc == OCS_DB_DEBIT_INSUFFICIENT) {
-                if (ocs_sms_op_reject(&op, "insufficient_quota") != OGS_OK)
-                    ogs_warn("[ocs] Ro CCR-E reject state not recorded op=%s",
-                            op.id);
+                (void)ocs_sms_op_reject(&op, "insufficient_quota");
                 ogs_thread_mutex_unlock(slock);
                 ogs_warn("[ocs] Ro CCR-E no sms quota: imsi=%s session=%s "
                          "cc_request_number=%d op=%s "
@@ -2178,10 +2148,23 @@ int ocs_ro_handle_ccr(struct msg **msg, struct avp *avp,
                         "DIAMETER_CREDIT_LIMIT_REACHED",
                         cc_request_type, cc_request_number);
             }
+            if (rc == OCS_DB_DEBIT_ALREADY_COMPLETE) {
+                ogs_thread_mutex_unlock(slock);
+                ogs_info("[ocs] Ro CCR-E operation completed concurrently: "
+                         "op=%s imsi=%s session=%s cc_request_number=%d "
+                         "result_code=2001",
+                        op.id, imsi, sid ? (char *)sid : "unknown",
+                        cc_request_number);
+                ocs_metrics_inst_global_inc(
+                        OCS_METR_GLOB_CTR_RO_SMS_IDEMPOTENT_REPLAY);
+                return ocs_ro_send_error_cca(msg,
+                        "DIAMETER_SUCCESS",
+                        cc_request_type, cc_request_number);
+            }
             if (rc != OGS_OK) {
                 ogs_thread_mutex_unlock(slock);
-                ogs_error("[ocs] Ro CCR-E debit failed: imsi=%s session=%s "
-                          "cc_request_number=%d op=%s state=%s "
+                ogs_error("[ocs] Ro CCR-E debit not applied: imsi=%s "
+                          "session=%s cc_request_number=%d op=%s state=%s "
                           "result_code=DIAMETER_UNABLE_TO_COMPLY",
                         imsi, sid ? (char *)sid : "unknown",
                         cc_request_number, op.id,
@@ -2191,34 +2174,59 @@ int ocs_ro_handle_ccr(struct msg **msg, struct avp *avp,
                         cc_request_type, cc_request_number);
             }
 
-            if (ocs_sms_op_complete_with_usage(&op, rule.rule_id,
+            {
+                int done_rc = ocs_sms_op_complete_with_usage(&op,
+                        rule.rule_id,
                         (int)rule.rating_group,
                         (int)rule.service_identifier,
                         calling_party, called_party,
                         role_of_node, charge_party,
-                        imsi_source) != OGS_OK) {
-                int comp_rc = ocs_sms_op_compensate(&op,
-                        "usage_insert_failed");
-                ogs_thread_mutex_unlock(slock);
-                if (comp_rc != OGS_OK) {
-                    ogs_error("[ocs] Ro CCR-E compensation failed: imsi=%s "
-                              "session=%s cc_request_number=%d op=%s "
-                              "state=%s RO_SMS_COMPENSATION_INCOMPLETE "
-                              "RECONCILIATION_REQUIRED",
+                        imsi_source);
+
+                if (done_rc == OCS_DB_COMPLETE_IN_PROGRESS) {
+                    /*
+                     * The usage outcome is undecided or owned by another
+                     * worker: compensating here could refund a charge whose
+                     * usage record is durable. Fail the request instead and
+                     * let the client retry.
+                     */
+                    ogs_thread_mutex_unlock(slock);
+                    ogs_warn("[ocs] Ro CCR-E usage outcome undecided, no "
+                             "compensation: imsi=%s session=%s "
+                             "cc_request_number=%d op=%s state=%s "
+                             "result_code=DIAMETER_UNABLE_TO_COMPLY",
                             imsi, sid ? (char *)sid : "unknown",
                             cc_request_number, op.id,
                             ocs_sms_op_state_name(op.state));
+                    return ocs_ro_send_error_cca(msg,
+                            "DIAMETER_UNABLE_TO_COMPLY",
+                            cc_request_type, cc_request_number);
                 }
-                ogs_error("[ocs] Ro CCR-E usage insert failed, debit "
-                          "compensated: imsi=%s session=%s "
-                          "cc_request_number=%d op=%s state=%s "
-                          "result_code=DIAMETER_UNABLE_TO_COMPLY",
-                        imsi, sid ? (char *)sid : "unknown",
-                        cc_request_number, op.id,
-                        ocs_sms_op_state_name(op.state));
-                return ocs_ro_send_error_cca(msg,
-                        "DIAMETER_UNABLE_TO_COMPLY",
-                        cc_request_type, cc_request_number);
+
+                if (done_rc != OGS_OK) {
+                    int comp_rc = ocs_sms_op_compensate(&op,
+                            "usage_not_confirmed");
+                    ogs_thread_mutex_unlock(slock);
+                    if (comp_rc != OGS_OK) {
+                        ogs_error("[ocs] Ro CCR-E compensation failed: "
+                                  "imsi=%s session=%s cc_request_number=%d "
+                                  "op=%s state=%s RO_SMS_COMPENSATION_INCOMPLETE "
+                                  "RECONCILIATION_REQUIRED",
+                                imsi, sid ? (char *)sid : "unknown",
+                                cc_request_number, op.id,
+                                ocs_sms_op_state_name(op.state));
+                    }
+                    ogs_error("[ocs] Ro CCR-E usage confirmed absent, debit "
+                              "compensated: imsi=%s session=%s "
+                              "cc_request_number=%d op=%s state=%s "
+                              "result_code=DIAMETER_UNABLE_TO_COMPLY",
+                            imsi, sid ? (char *)sid : "unknown",
+                            cc_request_number, op.id,
+                            ocs_sms_op_state_name(op.state));
+                    return ocs_ro_send_error_cca(msg,
+                            "DIAMETER_UNABLE_TO_COMPLY",
+                            cc_request_type, cc_request_number);
+                }
             }
 
             ogs_thread_mutex_unlock(slock);

@@ -182,6 +182,11 @@ run_case sms-ab-compensate
 run_case sms-compensate-complete
 run_case sms-reject-retry
 run_case sms-op-concurrent
+run_case sms-stale-worker
+run_case sms-generation-aba
+run_case sms-complete-vs-compensate
+run_case sms-conflict-duplicate
+run_case sms-unknown-state
 
 echo
 echo "== Gy settlement =="
@@ -193,6 +198,10 @@ run_case settle-no-reservation
 run_case settle-eviction
 run_case settle-resume-plan
 run_case settle-no-plan-double
+run_case settle-terminal-guard
+run_case settle-stale-worker
+run_case settle-unresolved-100
+run_case settle-64bit
 
 echo
 echo "== Subscriber eligibility =="
@@ -203,6 +212,10 @@ echo "== Fault injection: database unavailable =="
 run_outage_case voice-db-outage
 run_outage_case sms-db-outage
 run_outage_case settle-db-outage
+
+echo
+echo "== Index contract (read-only diagnostic) =="
+run_case index-report
 
 echo
 echo "---------------------------------------------"

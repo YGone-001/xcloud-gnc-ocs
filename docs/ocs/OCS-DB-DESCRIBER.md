@@ -1083,8 +1083,10 @@ print("auto_cleanup:", cfg.auto_cleanup_enabled);
 ### 状态机
 
 ```
-REGISTERED   已登记，扣费结果未知或未执行
-DEBITED      余额已扣（余额文档中存在本操作标记）
+REGISTERED   已登记，尚未取得扣费所有权
+DEBITING     某个 worker 已通过 CAS 取得扣费所有权（带租约，可接管）
+DEBITED      余额已扣（余额文档中存在本代标记）
+COMPLETING   某个 worker 已取得 Usage 写入所有权
 COMPLETE     Usage 已持久化，计费完成（终态）
 COMPENSATING 退款进行中
 COMPENSATED  退款完成（终态，可被同一事件的下一次重试重新登记）
@@ -1093,8 +1095,14 @@ RECOVERY_REQUIRED  持久化状态自相矛盾，需人工审查（终态，拒�
 ```
 
 - `_id` 作为唯一键由 MongoDB 自身保证，无需额外唯一索引，跨进程登记天然互斥。
-- 多个进程同时处理同一 CCR-E：一个登记成功，其余读取其状态；扣费由余额标记保证最多一次。
-- 进程在两段之间崩溃：下一个进程按状态续跑（补扣费 / 补 Usage / 补终态），不会重复扣费。
+- **所有权栅栏**：只有把状态从 `REGISTERED`（携带生成号 `attempts`）CAS 到 `DEBITING` 成功的
+  worker 才能改余额；持有过期快照的 worker 的 CAS 必然失配，因此无论它暂停多久都无法重复扣费。
+- **生成号**：每次"补偿/拒绝后重试"都会让 `attempts` +1；余额标记为 `"<op_id>:<生成号>"`，
+  所以旧生成号的退款条件永远匹配不到新生成号的标记。
+- **Usage 所有权**：写 Usage 前先 CAS 到 `COMPLETING`，与退款互斥，避免"有 Usage 却被退款"。
+- 进程在两段之间崩溃：下一个进程按状态与标记续跑（补扣费 / 补 Usage / 补终态）。
+- 写结果不明确（超时但可能已提交）：先按身份核验权威 Usage 记录；记录存在且载荷一致才置
+  COMPLETE，确认不存在才允许退款，无法判定时置 `RECOVERY_REQUIRED`。
 - 保留与清理：`COMPLETE` 记录是计费证据，建议长期保留；可按 `created_at` 归档。
   非终态记录超过阈值由对账/人工审查处理，不自动删除。
 

@@ -2,6 +2,16 @@
  * Copyright (C) 2026 by YGone
  *
  * SMS event charging operation ledger — see ocs-sms-op.h.
+ *
+ * Ownership model
+ * ---------------
+ * The only path that mutates the balance is entered through
+ *   CAS { _id, state:"REGISTERED", attempts:g } -> { state:"DEBITING" }
+ * so a worker whose snapshot no longer matches the durable generation cannot
+ * mutate anything, however long it was paused. The balance marker
+ * "<op_id>:<generation>" is the durable evidence that the delta was applied,
+ * and it is consumed by the refund, so a refund can only ever reverse its own
+ * generation.
  */
 
 #include "ogs-core.h"
@@ -13,11 +23,9 @@
 
 #undef OGS_LOG_DOMAIN
 #define OGS_LOG_DOMAIN __ocs_log_domain
-
 #define SMS_OP_COLLECTION       "ocs_charging_operations"
 #define SMS_PENDING_FIELD       "sms_pending_debits"
 
-/* Record the decision for the caller (optional out-parameter). */
 #define SET_HOW(v) do { if (how) *how = (v); } while (0)
 
 static void iso8601_now(char *buf, size_t len)
@@ -34,7 +42,9 @@ const char *ocs_sms_op_state_name(ocs_sms_op_state_t state)
 {
     switch (state) {
     case OCS_SMS_OP_REGISTERED:         return "REGISTERED";
+    case OCS_SMS_OP_DEBITING:           return "DEBITING";
     case OCS_SMS_OP_DEBITED:            return "DEBITED";
+    case OCS_SMS_OP_COMPLETING:         return "COMPLETING";
     case OCS_SMS_OP_COMPLETE:           return "COMPLETE";
     case OCS_SMS_OP_COMPENSATING:       return "COMPENSATING";
     case OCS_SMS_OP_COMPENSATED:        return "COMPENSATED";
@@ -44,17 +54,24 @@ const char *ocs_sms_op_state_name(ocs_sms_op_state_t state)
     }
 }
 
+/*
+ * Never map an unrecognised value onto a working state: an unknown persisted
+ * state must stop processing instead of being treated as REGISTERED.
+ */
 static ocs_sms_op_state_t state_from_name(const char *name)
 {
-    if (!name) return OCS_SMS_OP_REGISTERED;
+    if (!name) return OCS_SMS_OP_UNKNOWN;
 
+    if (!strcmp(name, "REGISTERED"))         return OCS_SMS_OP_REGISTERED;
+    if (!strcmp(name, "DEBITING"))           return OCS_SMS_OP_DEBITING;
     if (!strcmp(name, "DEBITED"))            return OCS_SMS_OP_DEBITED;
+    if (!strcmp(name, "COMPLETING"))         return OCS_SMS_OP_COMPLETING;
     if (!strcmp(name, "COMPLETE"))           return OCS_SMS_OP_COMPLETE;
     if (!strcmp(name, "COMPENSATING"))       return OCS_SMS_OP_COMPENSATING;
     if (!strcmp(name, "COMPENSATED"))        return OCS_SMS_OP_COMPENSATED;
     if (!strcmp(name, "REJECTED"))           return OCS_SMS_OP_REJECTED;
     if (!strcmp(name, "RECOVERY_REQUIRED"))  return OCS_SMS_OP_RECOVERY_REQUIRED;
-    return OCS_SMS_OP_REGISTERED;
+    return OCS_SMS_OP_UNKNOWN;
 }
 
 static mongoc_collection_t *op_coll(void)
@@ -91,209 +108,145 @@ void ocs_sms_op_make_id(const char *imsi, const char *session_id,
     out[64] = '\0';
 }
 
-static int read_op_state(const char *id, bson_t *doc_out, bool *found)
+void ocs_sms_op_make_marker(const ocs_sms_op_t *op,
+        char out[OCS_SMS_OP_MARKER_LEN])
+{
+    snprintf(out, OCS_SMS_OP_MARKER_LEN, "%s:%ld",
+            op->id, (long)op->attempts);
+}
+
+/* ------------------------------------------------------------------ */
+/* Ledger document helpers                                             */
+/* ------------------------------------------------------------------ */
+
+static bool op_read(const char *id, ocs_sms_op_state_t *state,
+        int64_t *attempts, char *debit_started_at, size_t ts_len)
 {
     mongoc_collection_t *coll = op_coll();
     mongoc_cursor_t *cursor;
     bson_t *query;
     const bson_t *doc;
+    bson_iter_t iter;
     bson_error_t error;
+    bool found = false;
 
-    *found = false;
+    if (state) *state = OCS_SMS_OP_UNKNOWN;
+    if (attempts) *attempts = 0;
+    if (debit_started_at && ts_len) debit_started_at[0] = '\0';
 
     query = BCON_NEW("_id", BCON_UTF8(id));
     cursor = mongoc_collection_find_with_opts(coll, query, NULL, NULL);
     if (mongoc_cursor_next(cursor, &doc)) {
-        if (doc_out) bson_copy_to(doc, doc_out);
-        *found = true;
+        found = true;
+        if (state) {
+            const char *name = "";
+            if (bson_iter_init_find(&iter, doc, "state") &&
+                BSON_ITER_HOLDS_UTF8(&iter))
+                name = bson_iter_utf8(&iter, NULL);
+            *state = state_from_name(name);
+        }
+        if (attempts && bson_iter_init_find(&iter, doc, "attempts") &&
+            BSON_ITER_HOLDS_NUMBER(&iter))
+            *attempts = bson_iter_as_int64(&iter);
+        if (debit_started_at && ts_len &&
+            bson_iter_init_find(&iter, doc, "debit_started_at") &&
+            BSON_ITER_HOLDS_UTF8(&iter)) {
+            ogs_cpystrn(debit_started_at, bson_iter_utf8(&iter, NULL),
+                    ts_len);
+        }
     }
     if (mongoc_cursor_error(cursor, &error)) {
-        ogs_error("[sms-op] read failed id=%s error=%s", id, error.message);
+        ogs_error("[sms-op] ledger read failed id=%s error=%s",
+                id, error.message);
         mongoc_cursor_destroy(cursor);
         bson_destroy(query);
-        return OGS_ERROR;
+        return false;
     }
     mongoc_cursor_destroy(cursor);
     bson_destroy(query);
+
+    return found;
+}
+
+static int op_refresh(ocs_sms_op_t *op)
+{
+    ocs_sms_op_state_t state;
+    int64_t attempts;
+
+    if (!op_read(op->id, &state, &attempts, NULL, 0))
+        return OGS_ERROR;
+
+    op->state = state;
+    op->attempts = attempts;
     return OGS_OK;
 }
 
-static ocs_sms_op_state_t op_doc_state(const bson_t *doc)
-{
-    bson_iter_t iter;
-
-    if (bson_iter_init_find(&iter, doc, "state") && BSON_ITER_HOLDS_UTF8(&iter))
-        return state_from_name(bson_iter_utf8(&iter, NULL));
-    return OCS_SMS_OP_REGISTERED;
-}
-
-static int64_t op_doc_attempts(const bson_t *doc)
-{
-    bson_iter_t iter;
-
-    if (bson_iter_init_find(&iter, doc, "attempts") &&
-        BSON_ITER_HOLDS_NUMBER(&iter))
-        return bson_iter_as_int64(&iter);
-    return 0;
-}
-
-/* Refresh op->state/attempts from the ledger document. */
-static int op_refresh(ocs_sms_op_t *op)
-{
-    bson_t doc = BSON_INITIALIZER;
-    bool found = false;
-    int rc;
-
-    rc = read_op_state(op->id, &doc, &found);
-    if (rc != OGS_OK) return OGS_ERROR;
-
-    if (found) {
-        op->state = op_doc_state(&doc);
-        op->attempts = op_doc_attempts(&doc);
-    }
-    bson_destroy(&doc);
-    return found ? OGS_OK : OGS_ERROR;
-}
-
-int ocs_sms_op_begin(ocs_sms_op_t *op, ocs_sms_op_begin_t *how)
+/*
+ * Compare-and-set on the ledger document that always includes the generation.
+ * Returns 1 applied, 0 not applied, -1 error.
+ */
+static int op_cas(const char *id, const char *from_state, int64_t from_gen,
+        const char *to_state, int64_t to_gen, int touch_debit_start,
+        const char *result, const char *reason)
 {
     ocs_context_t *ctx = ocs_self();
     mongoc_collection_t *coll = op_coll();
-    bson_t *doc = NULL;
+    bson_t *query = NULL;
+    bson_t *update = NULL;
+    bson_t set;
     bson_error_t error;
     char timestamp[32];
-    const char *type_str;
+    int matched;
 
-    if (!op) return OGS_ERROR;
-
-    if (!op->imsi[0] || !op->count)
-        return OGS_ERROR;
-
-    ocs_sms_op_make_id(op->imsi, op->session_id, op->cc_request_type,
-            op->cc_request_number, op->id);
-
-    switch (op->cc_request_type) {
-    case 1: type_str = "INITIAL"; break;
-    case 2: type_str = "UPDATE"; break;
-    case 3: type_str = "TERMINATION"; break;
-    case 4: type_str = "EVENT"; break;
-    default: type_str = "UNKNOWN"; break;
+    if (from_state) {
+        query = BCON_NEW("_id", BCON_UTF8(id),
+                "state", BCON_UTF8(from_state),
+                "attempts", BCON_INT64(from_gen));
+    } else {
+        query = BCON_NEW("_id", BCON_UTF8(id),
+                "attempts", BCON_INT64(from_gen));
     }
 
     iso8601_now(timestamp, sizeof(timestamp));
 
-    doc = BCON_NEW(
-            "_id", BCON_UTF8(op->id),
-            "op_type", BCON_UTF8("sms_event"),
-            "imsi", BCON_UTF8(op->imsi),
-            "session_id", BCON_UTF8(op->session_id),
-            "cc_request_type", BCON_UTF8(type_str),
-            "cc_request_number", BCON_INT32(op->cc_request_number),
-            "count", BCON_INT64(op->count),
-            "state", BCON_UTF8("REGISTERED"),
-            "attempts", BCON_INT64(1),
-            "created_at", BCON_UTF8(timestamp),
-            "updated_at", BCON_UTF8(timestamp));
+    bson_init(&set);
+    BSON_APPEND_UTF8(&set, "state", to_state);
+    BSON_APPEND_UTF8(&set, "last_result", result ? result : "");
+    BSON_APPEND_UTF8(&set, "last_reason", reason ? reason : "");
+    BSON_APPEND_UTF8(&set, "updated_at", timestamp);
+    if (touch_debit_start)
+        BSON_APPEND_UTF8(&set, "debit_started_at", timestamp);
+
+    update = bson_new();
+    BSON_APPEND_DOCUMENT(update, "$set", &set);
+    bson_destroy(&set);
+
+    if (to_gen != from_gen) {
+        bson_t inc_doc;
+
+        bson_init(&inc_doc);
+        BSON_APPEND_INT64(&inc_doc, "attempts", 1);
+        BSON_APPEND_DOCUMENT(update, "$inc", &inc_doc);
+        bson_destroy(&inc_doc);
+    }
 
     ogs_thread_mutex_lock(&ctx->db_lock);
-    if (mongoc_collection_insert(coll, MONGOC_INSERT_NONE, doc, NULL, &error)) {
-        ogs_thread_mutex_unlock(&ctx->db_lock);
-        bson_destroy(doc);
-        op->state = OCS_SMS_OP_REGISTERED;
-        op->attempts = 1;
-        SET_HOW(OCS_SMS_OP_BEGIN_NEW);
-        ogs_info("[sms-op] registered id=%s imsi=%s session=%s req=%d",
-                op->id, op->imsi, op->session_id, op->cc_request_number);
-        return OGS_OK;
-    }
+    matched = ocs_db_update_one_count(coll, query, update, &error);
     ogs_thread_mutex_unlock(&ctx->db_lock);
-    bson_destroy(doc);
 
-    if (error.domain != MONGOC_ERROR_SERVER || error.code != 11000) {
-        ogs_error("[sms-op] register failed id=%s error=%s",
-                op->id, error.message);
-        return OGS_ERROR;
+    bson_destroy(query);
+    bson_destroy(update);
+
+    if (matched < 0) {
+        ogs_error("[sms-op] transition %s->%s failed id=%s error=%s",
+                from_state ? from_state : "*", to_state, id, error.message);
+        return -1;
     }
-
-    /* The operation already exists: decide from its durable state. */
-    if (op_refresh(op) != OGS_OK) {
-        ogs_error("[sms-op] cannot read existing operation id=%s", op->id);
-        return OGS_ERROR;
-    }
-
-    switch (op->state) {
-    case OCS_SMS_OP_COMPLETE:
-        SET_HOW(OCS_SMS_OP_BEGIN_CHARGED);
-        return OGS_OK;
-
-    case OCS_SMS_OP_RECOVERY_REQUIRED:
-        ogs_error("[sms-op] operation needs manual review id=%s imsi=%s "
-                  "state=%s", op->id, op->imsi,
-                  ocs_sms_op_state_name(op->state));
-        SET_HOW(OCS_SMS_OP_BEGIN_BLOCKED);
-        return OGS_OK;
-
-    case OCS_SMS_OP_COMPENSATED:
-    case OCS_SMS_OP_REJECTED: {
-        /*
-         * The previous attempt ended without a charge (either refunded or
-         * refused before debiting). The client is retrying the same event, so
-         * a new attempt is legitimate.
-         */
-        bson_t *query = BCON_NEW(
-                "_id", BCON_UTF8(op->id),
-                "state", BCON_UTF8(ocs_sms_op_state_name(op->state)));
-        bson_t *update = BCON_NEW(
-                "$set", "{",
-                    "state", BCON_UTF8("REGISTERED"),
-                    "updated_at", BCON_UTF8(timestamp),
-                "}",
-                "$inc", "{",
-                    "attempts", BCON_INT64(1),
-                "}");
-        mongoc_collection_t *c = coll;
-        int matched;
-
-        ogs_thread_mutex_lock(&ctx->db_lock);
-        matched = ocs_db_update_one_count(c, query, update, &error);
-        ogs_thread_mutex_unlock(&ctx->db_lock);
-        bson_destroy(query);
-        bson_destroy(update);
-
-        if (matched == 1) {
-            op->state = OCS_SMS_OP_REGISTERED;
-            op->attempts++;
-            SET_HOW(OCS_SMS_OP_BEGIN_RETRY);
-            ogs_info("[sms-op] retrying id=%s attempt=%ld",
-                    op->id, (long)op->attempts);
-            return OGS_OK;
-        }
-        if (matched < 0) {
-            ogs_error("[sms-op] retry transition failed id=%s error=%s",
-                    op->id, error.message);
-            return OGS_ERROR;
-        }
-        /* Someone moved the operation first: resume from its current state. */
-        if (op_refresh(op) != OGS_OK)
-            return OGS_ERROR;
-        SET_HOW((op->state == OCS_SMS_OP_COMPLETE) ?
-                OCS_SMS_OP_BEGIN_CHARGED : OCS_SMS_OP_BEGIN_RESUME);
-        return OGS_OK;
-    }
-
-    default:
-        /* REGISTERED / DEBITED / COMPENSATING: another attempt is in flight
-         * or the process died mid-way. All following steps are idempotent. */
-        SET_HOW(OCS_SMS_OP_BEGIN_RESUME);
-        ogs_warn("[sms-op] resuming id=%s state=%s attempts=%ld",
-                op->id, ocs_sms_op_state_name(op->state),
-                (long)op->attempts);
-        return OGS_OK;
-    }
+    return matched;
 }
 
-static int balance_marker_present(const char *imsi, const char *op_id,
-        bool *present)
+/* Is an exact marker string present on the subscriber balance? */
+static int marker_present(const char *imsi, const char *marker, bool *present)
 {
     ocs_context_t *ctx = ocs_self();
     mongoc_collection_t *coll =
@@ -324,7 +277,7 @@ static int balance_marker_present(const char *imsi, const char *op_id,
             bson_iter_init(&elem, &array);
             while (bson_iter_next(&elem)) {
                 if (BSON_ITER_HOLDS_UTF8(&elem) &&
-                    !strcmp(bson_iter_utf8(&elem, NULL), op_id))
+                    !strcmp(bson_iter_utf8(&elem, NULL), marker))
                     *present = true;
             }
             bson_destroy(&array);
@@ -345,50 +298,187 @@ static int balance_marker_present(const char *imsi, const char *op_id,
     return found ? OGS_OK : OGS_ERROR;
 }
 
-static int mark_state(ocs_sms_op_t *op, ocs_sms_op_state_t from,
-        ocs_sms_op_state_t to, const char *result, const char *reason)
+/* ------------------------------------------------------------------ */
+/* State machine                                                       */
+/* ------------------------------------------------------------------ */
+
+int ocs_sms_op_mark_recovery_required(ocs_sms_op_t *op, const char *reason)
 {
-    ocs_context_t *ctx = ocs_self();
-    bson_t *query = BCON_NEW(
-            "_id", BCON_UTF8(op->id),
-            "state", BCON_UTF8(ocs_sms_op_state_name(from)));
-    bson_t *update;
-    bson_error_t error;
-    char timestamp[32];
     int matched;
 
-    iso8601_now(timestamp, sizeof(timestamp));
+    if (!op || !op->id[0]) return OGS_ERROR;
 
-    update = BCON_NEW(
-            "$set", "{",
-                "state", BCON_UTF8(ocs_sms_op_state_name(to)),
-                "last_result", BCON_UTF8(result ? result : ""),
-                "last_reason", BCON_UTF8(reason ? reason : ""),
-                "updated_at", BCON_UTF8(timestamp),
-            "}");
+    matched = op_cas(op->id, ocs_sms_op_state_name(op->state), op->attempts,
+            "RECOVERY_REQUIRED", op->attempts, 0,
+            "recovery_required", reason);
 
-    ogs_thread_mutex_lock(&ctx->db_lock);
-    matched = ocs_db_update_one_count(op_coll(), query, update, &error);
-    ogs_thread_mutex_unlock(&ctx->db_lock);
-    bson_destroy(query);
-    bson_destroy(update);
-
-    if (matched < 0) {
-        ogs_error("[sms-op] state transition %s->%s failed id=%s error=%s",
-                ocs_sms_op_state_name(from), ocs_sms_op_state_name(to),
-                op->id, error.message);
+    if (matched != 1) {
+        ogs_error("[sms-op] cannot mark recovery_required id=%s state=%s",
+                op->id, ocs_sms_op_state_name(op->state));
         return OGS_ERROR;
     }
-    if (matched == 0) {
-        ogs_warn("[sms-op] state transition %s->%s not applied id=%s",
-                ocs_sms_op_state_name(from), ocs_sms_op_state_name(to), op->id);
-        return OGS_ERROR;
-    }
-    op->state = to;
+
+    op->state = OCS_SMS_OP_RECOVERY_REQUIRED;
+    ogs_error("[sms-op] RECOVERY_REQUIRED id=%s imsi=%s gen=%ld reason=%s",
+            op->id, op->imsi, (long)op->attempts, reason ? reason : "-");
     return OGS_OK;
 }
 
-int ocs_sms_op_apply_debit(ocs_sms_op_t *op)
+int ocs_sms_op_begin(ocs_sms_op_t *op, ocs_sms_op_begin_t *how)
+{
+    ocs_context_t *ctx = ocs_self();
+    mongoc_collection_t *coll = op_coll();
+    bson_t *doc = NULL;
+    bson_error_t error;
+    char timestamp[32];
+    const char *type_str;
+    int usage_state;
+
+    if (!op) return OGS_ERROR;
+
+    if (!op->imsi[0] || !op->count)
+        return OGS_ERROR;
+
+    ocs_sms_op_make_id(op->imsi, op->session_id, op->cc_request_type,
+            op->cc_request_number, op->id);
+
+    switch (op->cc_request_type) {
+    case 1: type_str = "INITIAL"; break;
+    case 2: type_str = "UPDATE"; break;
+    case 3: type_str = "TERMINATION"; break;
+    case 4: type_str = "EVENT"; break;
+    default: type_str = "UNKNOWN"; break;
+    }
+
+    iso8601_now(timestamp, sizeof(timestamp));
+
+    /*
+     * Legacy compatibility: a usage record may exist from a version without a
+     * ledger. Adopt it as an already completed operation instead of charging
+     * the subscriber a second time.
+     */
+    usage_state = ocs_db_check_sms_usage(op->session_id, op->imsi,
+            op->cc_request_type, op->cc_request_number, op->count);
+    if (usage_state == -2) {
+        ogs_error("[sms-op] conflicting legacy usage id=%s imsi=%s",
+                op->id, op->imsi);
+        SET_HOW(OCS_SMS_OP_BEGIN_BLOCKED);
+        return OGS_OK;
+    }
+    if (usage_state == 1) {
+        doc = BCON_NEW(
+                "_id", BCON_UTF8(op->id),
+                "op_type", BCON_UTF8("sms_event"),
+                "imsi", BCON_UTF8(op->imsi),
+                "session_id", BCON_UTF8(op->session_id),
+                "cc_request_type", BCON_UTF8(type_str),
+                "cc_request_number", BCON_INT32(op->cc_request_number),
+                "count", BCON_INT64(op->count),
+                "state", BCON_UTF8("COMPLETE"),
+                "attempts", BCON_INT64(1),
+                "last_result", BCON_UTF8("adopted_legacy_usage"),
+                "created_at", BCON_UTF8(timestamp),
+                "updated_at", BCON_UTF8(timestamp));
+    } else {
+        doc = BCON_NEW(
+                "_id", BCON_UTF8(op->id),
+                "op_type", BCON_UTF8("sms_event"),
+                "imsi", BCON_UTF8(op->imsi),
+                "session_id", BCON_UTF8(op->session_id),
+                "cc_request_type", BCON_UTF8(type_str),
+                "cc_request_number", BCON_INT32(op->cc_request_number),
+                "count", BCON_INT64(op->count),
+                "state", BCON_UTF8("REGISTERED"),
+                "attempts", BCON_INT64(1),
+                "created_at", BCON_UTF8(timestamp),
+                "updated_at", BCON_UTF8(timestamp));
+    }
+
+    ogs_thread_mutex_lock(&ctx->db_lock);
+    if (mongoc_collection_insert(coll, MONGOC_INSERT_NONE, doc, NULL, &error)) {
+        ogs_thread_mutex_unlock(&ctx->db_lock);
+        bson_destroy(doc);
+        op->state = usage_state == 1 ? OCS_SMS_OP_COMPLETE :
+                OCS_SMS_OP_REGISTERED;
+        op->attempts = 1;
+        SET_HOW(usage_state == 1 ? OCS_SMS_OP_BEGIN_CHARGED :
+                OCS_SMS_OP_BEGIN_NEW);
+        ogs_info("[sms-op] %s id=%s imsi=%s session=%s req=%d",
+                usage_state == 1 ? "adopted" : "registered",
+                op->id, op->imsi, op->session_id, op->cc_request_number);
+        return OGS_OK;
+    }
+    ogs_thread_mutex_unlock(&ctx->db_lock);
+    bson_destroy(doc);
+
+    if (error.domain != MONGOC_ERROR_SERVER || error.code != 11000) {
+        ogs_error("[sms-op] register failed id=%s error=%s",
+                op->id, error.message);
+        return OGS_ERROR;
+    }
+
+    if (op_refresh(op) != OGS_OK) {
+        ogs_error("[sms-op] cannot read existing operation id=%s", op->id);
+        return OGS_ERROR;
+    }
+
+    switch (op->state) {
+    case OCS_SMS_OP_COMPLETE:
+        SET_HOW(OCS_SMS_OP_BEGIN_CHARGED);
+        return OGS_OK;
+
+    case OCS_SMS_OP_UNKNOWN:
+    case OCS_SMS_OP_RECOVERY_REQUIRED:
+        ogs_error("[sms-op] operation needs manual review id=%s imsi=%s "
+                  "state=%s", op->id, op->imsi,
+                  ocs_sms_op_state_name(op->state));
+        SET_HOW(OCS_SMS_OP_BEGIN_BLOCKED);
+        return OGS_OK;
+
+    case OCS_SMS_OP_COMPENSATED:
+    case OCS_SMS_OP_REJECTED: {
+        int matched = op_cas(op->id,
+                ocs_sms_op_state_name(op->state), op->attempts,
+                "REGISTERED", op->attempts + 1, 0,
+                "retry", "new_attempt");
+
+        if (matched == 1) {
+            op->state = OCS_SMS_OP_REGISTERED;
+            op->attempts++;
+            SET_HOW(OCS_SMS_OP_BEGIN_RETRY);
+            ogs_info("[sms-op] retrying id=%s attempt=%ld",
+                    op->id, (long)op->attempts);
+            return OGS_OK;
+        }
+        if (matched < 0) {
+            ogs_error("[sms-op] retry transition failed id=%s", op->id);
+            return OGS_ERROR;
+        }
+        if (op_refresh(op) != OGS_OK)
+            return OGS_ERROR;
+        if (op->state == OCS_SMS_OP_COMPLETE) {
+            SET_HOW(OCS_SMS_OP_BEGIN_CHARGED);
+            return OGS_OK;
+        }
+        if (op->state == OCS_SMS_OP_REGISTERED) {
+            SET_HOW(OCS_SMS_OP_BEGIN_RESUME);
+            return OGS_OK;
+        }
+        SET_HOW(OCS_SMS_OP_BEGIN_BLOCKED);
+        return OGS_OK;
+    }
+
+    default:
+        SET_HOW(OCS_SMS_OP_BEGIN_RESUME);
+        ogs_warn("[sms-op] resuming id=%s state=%s gen=%ld",
+                op->id, ocs_sms_op_state_name(op->state),
+                (long)op->attempts);
+        return OGS_OK;
+    }
+}
+
+/* Apply the balance delta; only ever called by the ownership winner. */
+static int apply_balance_debit(ocs_sms_op_t *op, const char *marker)
 {
     ocs_context_t *ctx = ocs_self();
     mongoc_collection_t *coll =
@@ -397,23 +487,15 @@ int ocs_sms_op_apply_debit(ocs_sms_op_t *op)
     bson_t *update = NULL;
     bson_error_t error;
     char timestamp[32];
-    bool present = false;
     int matched;
-    int rc;
-
-    if (!op || !op->id[0]) return OGS_ERROR;
+    bool present = false;
 
     iso8601_now(timestamp, sizeof(timestamp));
 
-    /*
-     * Exactly-once debit: the marker makes a retry a no-op, and the quota
-     * predicate makes MongoDB itself refuse an overdraw across sessions and
-     * across OCS processes.
-     */
     query = BCON_NEW(
             "imsi", BCON_UTF8(op->imsi),
             "sms_available", "{", "$gte", BCON_INT64(op->count), "}",
-            SMS_PENDING_FIELD, "{", "$ne", BCON_UTF8(op->id), "}");
+            SMS_PENDING_FIELD, "{", "$ne", BCON_UTF8(marker), "}");
     update = BCON_NEW(
             "$inc", "{",
                 "sms_used", BCON_INT64(op->count),
@@ -423,7 +505,7 @@ int ocs_sms_op_apply_debit(ocs_sms_op_t *op)
                 "updated_at", BCON_UTF8(timestamp),
             "}",
             "$push", "{",
-                SMS_PENDING_FIELD, BCON_UTF8(op->id),
+                SMS_PENDING_FIELD, BCON_UTF8(marker),
             "}");
 
     ogs_thread_mutex_lock(&ctx->db_lock);
@@ -433,37 +515,215 @@ int ocs_sms_op_apply_debit(ocs_sms_op_t *op)
     bson_destroy(update);
 
     if (matched < 0) {
-        ogs_error("[sms-op] debit failed id=%s imsi=%s error=%s",
-                op->id, op->imsi, error.message);
+        ogs_error("[sms-op] debit failed id=%s marker=%s error=%s",
+                op->id, marker, error.message);
         return OGS_ERROR;
     }
 
     if (matched == 0) {
-        /*
-         * Either the marker is already present (this debit is applied) or the
-         * quota predicate failed. The marker is authoritative, so never guess.
-         */
-        rc = balance_marker_present(op->imsi, op->id, &present);
-        if (rc != OGS_OK) {
-            ogs_error("[sms-op] debit outcome unknown id=%s imsi=%s",
-                    op->id, op->imsi);
+        if (marker_present(op->imsi, marker, &present) != OGS_OK)
             return OGS_ERROR;
-        }
         if (!present) {
             ogs_warn("[sms-op] insufficient quota id=%s imsi=%s count=%ld",
                     op->id, op->imsi, (long)op->count);
             return OCS_DB_DEBIT_INSUFFICIENT;
         }
-        ogs_info("[sms-op] debit already applied id=%s", op->id);
+        ogs_info("[sms-op] debit already applied id=%s marker=%s",
+                op->id, marker);
     }
 
-    /* Record progress; a failure here does not invalidate the debit. */
-    if (op->state != OCS_SMS_OP_DEBITED) {
-        if (mark_state(op, OCS_SMS_OP_REGISTERED, OCS_SMS_OP_DEBITED,
-                    "2001", "") != OGS_OK)
-            mark_state(op, OCS_SMS_OP_DEBITED, OCS_SMS_OP_DEBITED,
-                    "2001", "");
+    return OGS_OK;
+}
+
+int ocs_sms_op_apply_debit(ocs_sms_op_t *op)
+{
+    char marker[OCS_SMS_OP_MARKER_LEN];
+    ocs_sms_op_state_t state = OCS_SMS_OP_UNKNOWN;
+    int64_t attempts = 0;
+    char started_at[32] = "";
+    int matched;
+    int rc;
+
+    if (!op || !op->id[0]) return OGS_ERROR;
+
+    ocs_sms_op_make_marker(op, marker);
+
+    /*
+     * Ownership fence. The selector carries the caller's snapshot of state and
+     * generation, so a worker that was paused while another worker completed
+     * the operation can never reach the balance write.
+     */
+    matched = op_cas(op->id, "REGISTERED", op->attempts, "DEBITING",
+            op->attempts, 1, "debiting", "");
+    if (matched < 0) return OGS_ERROR;
+
+    if (matched == 0) {
+        if (!op_read(op->id, &state, &attempts, started_at,
+                    sizeof(started_at))) {
+            ogs_error("[sms-op] cannot resolve ownership id=%s", op->id);
+            return OGS_ERROR;
+        }
+
+        if (state == OCS_SMS_OP_COMPLETE) {
+            op->state = state;
+            return OCS_DB_DEBIT_ALREADY_COMPLETE;
+        }
+        if (state == OCS_SMS_OP_DEBITED) {
+            if (attempts != op->attempts) {
+                ogs_error("[sms-op] debit superseded id=%s gen=%ld/%ld",
+                        op->id, (long)attempts, (long)op->attempts);
+                return OGS_ERROR;
+            }
+            op->state = state;
+            return OGS_OK;
+        }
+        if (state == OCS_SMS_OP_COMPLETING && attempts == op->attempts) {
+            /* The debit is applied and another worker owns the usage write. */
+            op->state = state;
+            return OGS_OK;
+        }
+        if (state == OCS_SMS_OP_DEBITING && attempts == op->attempts) {
+            /* A previous owner died after taking the fence. Steal the lease
+             * and re-check the marker, which stays authoritative. */
+            time_t started = 0;
+            struct tm tm;
+            time_t now = time(NULL);
+
+            memset(&tm, 0, sizeof(tm));
+            if (started_at[0] &&
+                strptime(started_at, "%Y-%m-%dT%H:%M:%SZ", &tm) != NULL)
+                started = timegm(&tm);
+
+            if (started > 0 && (now - started) >= OCS_SMS_DEBIT_LEASE_SEC) {
+                matched = op_cas(op->id, "DEBITING", op->attempts,
+                        "DEBITING", op->attempts, 1,
+                        "debiting", "lease_stolen");
+                if (matched < 0) return OGS_ERROR;
+                if (matched == 0) {
+                    ogs_error("[sms-op] lease steal lost id=%s", op->id);
+                    return OGS_ERROR;
+                }
+                ogs_warn("[sms-op] stole expired debit lease id=%s", op->id);
+                goto owner;
+            }
+            ogs_error("[sms-op] debit already in progress id=%s gen=%ld",
+                    op->id, (long)attempts);
+            return OGS_ERROR;
+        }
+
+        ogs_error("[sms-op] debit not owned id=%s state=%s gen=%ld/%ld",
+                op->id, ocs_sms_op_state_name(state),
+                (long)attempts, (long)op->attempts);
+        return OGS_ERROR;
     }
+
+owner:
+    rc = apply_balance_debit(op, marker);
+    if (rc != OGS_OK) {
+        /* Release the fence so a later retry can own the debit again. */
+        (void)op_cas(op->id, "DEBITING", op->attempts, "REGISTERED",
+                op->attempts, 0, "no_charge",
+                rc == OCS_DB_DEBIT_INSUFFICIENT ? "insufficient_quota" :
+                "debit_failed");
+        op->state = OCS_SMS_OP_REGISTERED;
+        return rc;
+    }
+
+    matched = op_cas(op->id, "DEBITING", op->attempts, "DEBITED",
+            op->attempts, 0, "2001", "");
+    if (matched < 0) return OGS_ERROR;
+    if (matched == 0) {
+        /* Someone moved the operation; accept only a state that already owns
+         * the debit. */
+        if (!op_read(op->id, &state, &attempts, NULL, 0))
+            return OGS_ERROR;
+        if (state != OCS_SMS_OP_DEBITED && state != OCS_SMS_OP_COMPLETE) {
+            ogs_error("[sms-op] debit recorded but state=%s id=%s",
+                    ocs_sms_op_state_name(state), op->id);
+            return OGS_ERROR;
+        }
+    }
+
+    op->state = OCS_SMS_OP_DEBITED;
+    return OGS_OK;
+}
+
+/*
+ * Resolve what the usage insert actually left in the database.
+ *   1 matching record, 0 none, -2 conflicting identity, -1 unreadable.
+ */
+static int usage_outcome(ocs_sms_op_t *op)
+{
+    return ocs_db_check_sms_usage(op->session_id, op->imsi,
+            op->cc_request_type, op->cc_request_number, op->count);
+}
+
+static int finish_complete(ocs_sms_op_t *op)
+{
+    ocs_context_t *ctx = ocs_self();
+    mongoc_collection_t *coll =
+            (mongoc_collection_t *)ocs_db_get_balance_coll();
+    char marker[OCS_SMS_OP_MARKER_LEN];
+    bson_t *query = NULL;
+    bson_t *update = NULL;
+    bson_error_t error;
+    ocs_sms_op_state_t state = OCS_SMS_OP_UNKNOWN;
+    int64_t attempts = 0;
+    int matched;
+
+    /* Terminal transition, fenced by generation. */
+    query = BCON_NEW(
+            "_id", BCON_UTF8(op->id),
+            "attempts", BCON_INT64(op->attempts),
+            "state", "{", "$in", "[",
+                BCON_UTF8("DEBITED"), BCON_UTF8("DEBITING"),
+                BCON_UTF8("COMPLETING"), BCON_UTF8("REGISTERED"), "]",
+            "}");
+    {
+        char timestamp[32];
+        iso8601_now(timestamp, sizeof(timestamp));
+        update = BCON_NEW(
+                "$set", "{",
+                    "state", BCON_UTF8("COMPLETE"),
+                    "last_result", BCON_UTF8("2001"),
+                    "completed_at", BCON_UTF8(timestamp),
+                    "updated_at", BCON_UTF8(timestamp),
+                "}");
+    }
+
+    ogs_thread_mutex_lock(&ctx->db_lock);
+    matched = ocs_db_update_one_count(op_coll(), query, update, &error);
+    ogs_thread_mutex_unlock(&ctx->db_lock);
+    bson_destroy(query);
+    bson_destroy(update);
+
+    if (matched < 0) {
+        ogs_error("[sms-op] complete transition failed id=%s error=%s",
+                op->id, error.message);
+        return OGS_ERROR;
+    }
+    if (matched == 0) {
+        if (!op_read(op->id, &state, &attempts, NULL, 0) ||
+            state != OCS_SMS_OP_COMPLETE) {
+            ogs_error("[sms-op] COMPLETE not confirmed id=%s state=%s",
+                    op->id, ocs_sms_op_state_name(state));
+            return OGS_ERROR;
+        }
+    }
+    op->state = OCS_SMS_OP_COMPLETE;
+
+    /* Only now is it safe to retire the marker. */
+    ocs_sms_op_make_marker(op, marker);
+    query = BCON_NEW("imsi", BCON_UTF8(op->imsi));
+    update = BCON_NEW("$pull", "{", SMS_PENDING_FIELD, BCON_UTF8(marker), "}");
+    ogs_thread_mutex_lock(&ctx->db_lock);
+    matched = ocs_db_update_one_count(coll, query, update, &error);
+    ogs_thread_mutex_unlock(&ctx->db_lock);
+    bson_destroy(query);
+    bson_destroy(update);
+    if (matched < 0)
+        ogs_warn("[sms-op] marker cleanup failed id=%s error=%s",
+                op->id, error.message);
 
     return OGS_OK;
 }
@@ -474,17 +734,61 @@ int ocs_sms_op_complete_with_usage(ocs_sms_op_t *op,
         int role_of_node, const char *charging_party,
         const char *imsi_source)
 {
-    ocs_context_t *ctx = ocs_self();
-    mongoc_collection_t *coll =
-            (mongoc_collection_t *)ocs_db_get_balance_coll();
-    bson_t *query = NULL;
-    bson_t *update = NULL;
-    bson_error_t error;
-    char timestamp[32];
-    int rc;
+    ocs_sms_op_state_t state = OCS_SMS_OP_UNKNOWN;
+    int64_t attempts = 0;
     int matched;
+    int rc;
+    int outcome;
 
     if (!op || !op->id[0]) return OGS_ERROR;
+
+    /*
+     * Ownership fence for the usage write. Taking COMPLETING first means a
+     * concurrent compensation can no longer win the operation, so a usage
+     * record can never coexist with a refund.
+     */
+    matched = op_cas(op->id, "DEBITED", op->attempts, "COMPLETING",
+            op->attempts, 0, "completing", "");
+    if (matched == 0)
+        matched = op_cas(op->id, "DEBITING", op->attempts, "COMPLETING",
+                op->attempts, 0, "completing", "");
+    if (matched < 0) return OGS_ERROR;
+
+    if (matched == 0) {
+        if (!op_read(op->id, &state, &attempts, NULL, 0))
+            return OCS_DB_COMPLETE_IN_PROGRESS;
+
+        if (state == OCS_SMS_OP_COMPLETE && attempts == op->attempts) {
+            outcome = usage_outcome(op);
+            if (outcome == 1) {
+                op->state = OCS_SMS_OP_COMPLETE;
+                return OGS_OK;
+            }
+            ogs_error("[sms-op] COMPLETE without authoritative usage id=%s",
+                    op->id);
+            (void)ocs_sms_op_mark_recovery_required(op, "complete_without_usage");
+            return OCS_DB_COMPLETE_IN_PROGRESS;
+        }
+
+        if ((state == OCS_SMS_OP_COMPLETING ||
+             state == OCS_SMS_OP_COMPLETE) && attempts != op->attempts) {
+            ogs_error("[sms-op] usage write superseded id=%s gen=%ld/%ld",
+                    op->id, (long)attempts, (long)op->attempts);
+            return OCS_DB_COMPLETE_IN_PROGRESS;
+        }
+
+        if (state == OCS_SMS_OP_COMPLETING) {
+            /* Another worker owns the write; confirm what is durable. */
+            outcome = usage_outcome(op);
+            if (outcome == 1)
+                return finish_complete(op);
+            return OCS_DB_COMPLETE_IN_PROGRESS;
+        }
+
+        ogs_error("[sms-op] usage write not owned id=%s state=%s",
+                op->id, ocs_sms_op_state_name(state));
+        return OCS_DB_COMPLETE_IN_PROGRESS;
+    }
 
     rc = ocs_db_insert_sms_usage(op->session_id, op->imsi,
             op->cc_request_type, op->cc_request_number,
@@ -493,47 +797,55 @@ int ocs_sms_op_complete_with_usage(ocs_sms_op_t *op,
             calling_party, called_party, role_of_node, charging_party,
             imsi_source);
 
-    if (rc != OGS_OK && rc != OGS_DUPLICATE) {
-        ogs_error("[sms-op] usage insert failed id=%s imsi=%s rc=%d",
-                op->id, op->imsi, rc);
-        return OGS_ERROR;
-    }
-
-    if (rc == OGS_DUPLICATE)
-        ogs_info("[sms-op] usage already persisted id=%s", op->id);
-
-    if (op->state != OCS_SMS_OP_COMPLETE) {
-        if (mark_state(op, OCS_SMS_OP_DEBITED, OCS_SMS_OP_COMPLETE,
-                    "2001", "") != OGS_OK &&
-            mark_state(op, OCS_SMS_OP_COMPLETE, OCS_SMS_OP_COMPLETE,
-                    "2001", "") != OGS_OK) {
-            ogs_warn("[sms-op] complete transition not applied id=%s",
-                    op->id);
+    if (rc == OGS_OK || rc == OGS_DUPLICATE) {
+        /* Confirm the authoritative record instead of trusting the return. */
+        outcome = usage_outcome(op);
+        if (outcome == 1)
+            return finish_complete(op);
+        if (outcome == -2) {
+            ogs_error("[sms-op] usage identity conflict id=%s", op->id);
+            (void)ocs_sms_op_mark_recovery_required(op, "usage_identity_conflict");
+            return OCS_DB_COMPLETE_IN_PROGRESS;
         }
+        if (outcome == -1) {
+            ogs_error("[sms-op] usage unreadable after insert id=%s", op->id);
+            (void)ocs_sms_op_mark_recovery_required(op, "usage_unreadable");
+            return OCS_DB_COMPLETE_IN_PROGRESS;
+        }
+        ogs_error("[sms-op] usage missing after insert id=%s", op->id);
+        (void)ocs_sms_op_mark_recovery_required(op, "usage_missing_after_insert");
+        return OCS_DB_COMPLETE_IN_PROGRESS;
     }
 
     /*
-     * The charge is closed: the balance marker is no longer needed. A crash
-     * before this write only leaves an inert marker behind (the operation is
-     * already terminal, so no path consults it again).
+     * Ambiguous outcome: the write may have committed even though the reply
+     * was lost. Never compensate before checking the durable state.
      */
-    iso8601_now(timestamp, sizeof(timestamp));
-    query = BCON_NEW("imsi", BCON_UTF8(op->imsi));
-    update = BCON_NEW(
-            "$pull", "{",
-                SMS_PENDING_FIELD, BCON_UTF8(op->id),
-            "}");
-    ogs_thread_mutex_lock(&ctx->db_lock);
-    matched = ocs_db_update_one_count(coll, query, update, &error);
-    ogs_thread_mutex_unlock(&ctx->db_lock);
-    bson_destroy(query);
-    bson_destroy(update);
+    outcome = usage_outcome(op);
+    if (outcome == 1) {
+        ogs_warn("[sms-op] usage committed despite error, completing id=%s",
+                op->id);
+        return finish_complete(op);
+    }
+    if (outcome == 0) {
+        ogs_info("[sms-op] usage confirmed absent id=%s", op->id);
+        /* Confirmed rejected: release the usage fence and allow a refund. */
+        (void)op_cas(op->id, "COMPLETING", op->attempts, "DEBITED",
+                op->attempts, 0, "usage_failed", "usage_insert_failed");
+        op->state = OCS_SMS_OP_DEBITED;
+        return OGS_ERROR;
+    }
+    if (outcome == -2) {
+        ogs_error("[sms-op] conflicting usage after ambiguous write id=%s",
+                op->id);
+        (void)ocs_sms_op_mark_recovery_required(op, "usage_identity_conflict");
+        return OCS_DB_COMPLETE_IN_PROGRESS;
+    }
 
-    if (matched < 0)
-        ogs_warn("[sms-op] marker cleanup failed id=%s error=%s",
-                op->id, error.message);
-
-    return OGS_OK;
+    ogs_error("[sms-op] usage outcome unknown id=%s: no compensation",
+            op->id);
+    (void)ocs_sms_op_mark_recovery_required(op, "usage_outcome_unknown");
+    return OCS_DB_COMPLETE_IN_PROGRESS;
 }
 
 int ocs_sms_op_compensate(ocs_sms_op_t *op, const char *reason)
@@ -541,56 +853,69 @@ int ocs_sms_op_compensate(ocs_sms_op_t *op, const char *reason)
     ocs_context_t *ctx = ocs_self();
     mongoc_collection_t *coll =
             (mongoc_collection_t *)ocs_db_get_balance_coll();
+    char marker[OCS_SMS_OP_MARKER_LEN];
     bson_t *query = NULL;
     bson_t *update = NULL;
     bson_error_t error;
-    char timestamp[32];
-    bool present = false;
+    ocs_sms_op_state_t state = OCS_SMS_OP_UNKNOWN;
+    int64_t attempts = 0;
     int matched;
-    int rc;
+    bool present = false;
 
     if (!op || !op->id[0]) return OGS_ERROR;
 
-    /* Already refunded: this is a duplicate compensation, not a new one. */
+    if (op->state == OCS_SMS_OP_COMPLETE) {
+        ogs_error("[sms-op] refusing compensation of a COMPLETE charge id=%s",
+                op->id);
+        return OGS_ERROR;
+    }
     if (op->state == OCS_SMS_OP_COMPENSATED) {
         ogs_info("[sms-op] compensation already applied id=%s", op->id);
         return OGS_OK;
     }
 
-    if (op->state != OCS_SMS_OP_COMPENSATING) {
-        if (mark_state(op, OCS_SMS_OP_DEBITED, OCS_SMS_OP_COMPENSATING,
-                    "compensation_pending", reason) != OGS_OK &&
-            mark_state(op, OCS_SMS_OP_REGISTERED, OCS_SMS_OP_COMPENSATING,
-                    "compensation_pending", reason) != OGS_OK) {
-            /* Re-read: the operation may already be compensating. */
-            if (op_refresh(op) != OGS_OK ||
-                op->state != OCS_SMS_OP_COMPENSATING) {
-                ogs_error("[sms-op] cannot enter COMPENSATING id=%s state=%s",
-                        op->id, ocs_sms_op_state_name(op->state));
-                return OGS_ERROR;
-            }
+    ocs_sms_op_make_marker(op, marker);
+
+    /* Fence: only this generation may enter COMPENSATING. */
+    matched = op_cas(op->id, "DEBITED", op->attempts, "COMPENSATING",
+            op->attempts, 0, "compensation_pending", reason);
+    if (matched == 0)
+        matched = op_cas(op->id, "DEBITING", op->attempts, "COMPENSATING",
+                op->attempts, 0, "compensation_pending", reason);
+    if (matched == 0)
+        matched = op_cas(op->id, "REGISTERED", op->attempts, "COMPENSATING",
+                op->attempts, 0, "compensation_pending", reason);
+    if (matched < 0) return OGS_ERROR;
+
+    if (matched == 0) {
+        if (!op_read(op->id, &state, &attempts, NULL, 0))
+            return OGS_ERROR;
+        if (state == OCS_SMS_OP_COMPENSATED && attempts == op->attempts) {
+            op->state = state;
+            return OGS_OK;
+        }
+        if (state != OCS_SMS_OP_COMPENSATING || attempts != op->attempts) {
+            ogs_error("[sms-op] compensation not owned id=%s state=%s gen=%ld",
+                    op->id, ocs_sms_op_state_name(state), (long)attempts);
+            return OGS_ERROR;
         }
     }
+    op->state = OCS_SMS_OP_COMPENSATING;
 
     /*
-     * Refund guarded by the marker of *this* operation: the update matches
-     * only while our debit is outstanding, and $pull consumes the marker, so
-     * a repeated refund can never touch another SMS charge.
+     * Refund bound to this generation's marker: a stale generation cannot
+     * match, and $pull consumes the evidence so a repeat cannot refund twice.
      */
-    iso8601_now(timestamp, sizeof(timestamp));
     query = BCON_NEW(
             "imsi", BCON_UTF8(op->imsi),
-            SMS_PENDING_FIELD, BCON_UTF8(op->id));
+            SMS_PENDING_FIELD, BCON_UTF8(marker));
     update = BCON_NEW(
             "$inc", "{",
                 "sms_used", BCON_INT64(-op->count),
                 "sms_available", BCON_INT64(op->count),
             "}",
-            "$set", "{",
-                "updated_at", BCON_UTF8(timestamp),
-            "}",
             "$pull", "{",
-                SMS_PENDING_FIELD, BCON_UTF8(op->id),
+                SMS_PENDING_FIELD, BCON_UTF8(marker),
             "}");
 
     ogs_thread_mutex_lock(&ctx->db_lock);
@@ -600,65 +925,74 @@ int ocs_sms_op_compensate(ocs_sms_op_t *op, const char *reason)
     bson_destroy(update);
 
     if (matched < 0) {
-        ogs_error("[sms-op] refund failed id=%s imsi=%s error=%s",
-                op->id, op->imsi, error.message);
+        ogs_error("[sms-op] refund failed id=%s marker=%s error=%s",
+                op->id, marker, error.message);
         return OGS_ERROR;
     }
 
     if (matched == 0) {
-        /*
-         * Nothing outstanding: either the debit was never applied or it was
-         * already refunded. Both are "nothing to refund", but the state must
-         * only be called COMPENSATED when the marker is provably gone.
-         */
-        rc = balance_marker_present(op->imsi, op->id, &present);
-        if (rc != OGS_OK) {
-            ogs_error("[sms-op] refund outcome unknown id=%s", op->id);
+        if (marker_present(op->imsi, marker, &present) != OGS_OK)
             return OGS_ERROR;
-        }
         if (present) {
             ogs_error("[sms-op] refund not applied but marker present id=%s",
                     op->id);
             return OGS_ERROR;
         }
-        ogs_info("[sms-op] nothing to refund id=%s", op->id);
+        ogs_info("[sms-op] nothing to refund id=%s marker=%s", op->id, marker);
     } else {
-        ogs_info("[sms-op] refunded id=%s imsi=%s count=%ld reason=%s",
-                op->id, op->imsi, (long)op->count,
-                reason ? reason : "-");
+        ogs_info("[sms-op] refunded id=%s marker=%s count=%ld reason=%s",
+                op->id, marker, (long)op->count, reason ? reason : "-");
     }
 
-    if (mark_state(op, OCS_SMS_OP_COMPENSATING, OCS_SMS_OP_COMPENSATED,
-                "compensated", reason) != OGS_OK) {
-        ogs_error("[sms-op] cannot finalise compensation id=%s", op->id);
-        return OGS_ERROR;
+    matched = op_cas(op->id, "COMPENSATING", op->attempts, "COMPENSATED",
+            op->attempts, 0, "compensated", reason);
+    if (matched < 0) return OGS_ERROR;
+    if (matched == 0) {
+        if (!op_read(op->id, &state, &attempts, NULL, 0) ||
+            state != OCS_SMS_OP_COMPENSATED) {
+            ogs_error("[sms-op] compensation not finalised id=%s state=%s",
+                    op->id, ocs_sms_op_state_name(state));
+            return OGS_ERROR;
+        }
     }
 
+    op->state = OCS_SMS_OP_COMPENSATED;
     return OGS_OK;
 }
 
 int ocs_sms_op_reject(ocs_sms_op_t *op, const char *reason)
 {
+    char marker[OCS_SMS_OP_MARKER_LEN];
     bool present = false;
-    int rc;
+    int matched;
 
     if (!op || !op->id[0]) return OGS_ERROR;
 
-    rc = balance_marker_present(op->imsi, op->id, &present);
-    if (rc != OGS_OK)
+    ocs_sms_op_make_marker(op, marker);
+    if (marker_present(op->imsi, marker, &present) != OGS_OK)
         return OGS_ERROR;
-
     if (present) {
-        /* The debit happened after all: a rejection would orphan it. */
         ogs_warn("[sms-op] reject requested but debit applied id=%s: "
                  "compensating instead", op->id);
         return ocs_sms_op_compensate(op, reason);
     }
 
-    if (mark_state(op, OCS_SMS_OP_REGISTERED, OCS_SMS_OP_REJECTED,
-                "no_charge", reason) != OGS_OK) {
-        return OGS_ERROR;
+    matched = op_cas(op->id, "REGISTERED", op->attempts, "REJECTED",
+            op->attempts, 0, "no_charge", reason);
+    if (matched < 0) return OGS_ERROR;
+    if (matched == 0) {
+        ocs_sms_op_state_t state = OCS_SMS_OP_UNKNOWN;
+        int64_t attempts = 0;
+
+        if (!op_read(op->id, &state, &attempts, NULL, 0))
+            return OGS_ERROR;
+        if (state != OCS_SMS_OP_REJECTED) {
+            ogs_error("[sms-op] reject not applied id=%s state=%s",
+                    op->id, ocs_sms_op_state_name(state));
+            return OGS_ERROR;
+        }
     }
 
+    op->state = OCS_SMS_OP_REJECTED;
     return OGS_OK;
 }

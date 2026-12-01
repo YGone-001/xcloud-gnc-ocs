@@ -62,6 +62,7 @@ start_mongod() {
         "$MONGOD_BIN" --bind_ip 127.0.0.1 --port "$port" \
             --dbpath "$DBPATH" --logpath "$LOGPATH" --logappend \
             --pidfilepath "$PIDFILE" --fork \
+            --setParameter enableTestCommands=1 \
             --wiredTigerCacheSizeGB 0.25 >/dev/null 2>&1
         if [ $? -eq 0 ]; then
             PORT=$port
@@ -151,6 +152,21 @@ else
     fail "process dies after refund"
 fi
 expect_case "restart re-charges the refunded event exactly once" sms-resume
+
+echo
+echo "== ambiguous usage commit (committed, reply lost) =="
+"$HARNESS" fixture-sms >/dev/null 2>&1
+if "$HARNESS" sms-phase-debit-ambig >/dev/null 2>&1; then
+    pass "debit durable in a separate process"
+else
+    fail "ambiguous commit preconditions"
+fi
+if "$HARNESS" sms-ambiguous-commit >"$DBPATH/ambiguous.log" 2>&1; then
+    pass "ambiguous usage commit completed without a refund"
+else
+    fail "ambiguous usage commit"
+    sed 's/^/      /' "$DBPATH/ambiguous.log"
+fi
 
 echo
 echo "== two independent processes, same CCR-T settlement =="

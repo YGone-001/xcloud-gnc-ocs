@@ -3944,6 +3944,31 @@ int ocs_db_settle_active_reservation(const char *imsi,
      * them against an already-changed balance.
      */
     if (plan_token[0]) {
+        if (!plan_state[0]) {
+            /*
+             * A settlement token without a recorded plan cannot be verified:
+             * the deltas that were applied are unknown, so the only safe
+             * action is to flag it for review.
+             */
+            query = BCON_NEW(
+                    "_id", BCON_OID(&resv_oid),
+                    "state", BCON_UTF8("active"));
+            update = BCON_NEW(
+                    "$set", "{",
+                        "settle_state", BCON_UTF8("recovery_required"),
+                        "updated_at", BCON_UTF8(timestamp),
+                    "}");
+            (void)ocs_db_update_one_count(
+                    (mongoc_collection_t *)db_state.collection.reservation,
+                    query, update, &error);
+            bson_destroy(query);
+            bson_destroy(update);
+            ogs_error("[ocs] settle_reservation: token without plan "
+                      "imsi=%s session=%s token=%s RECOVERY_REQUIRED",
+                    imsi, session_id, plan_token);
+            ogs_thread_mutex_unlock(&ctx->db_lock);
+            return OCS_DB_SETTLE_ERROR;
+        }
         resumed = 1;
         ogs_cpystrn(token, plan_token, sizeof(token));
         if (plan_reserved > 0) reserved = plan_reserved;
@@ -4022,6 +4047,22 @@ int ocs_db_settle_active_reservation(const char *imsi,
                     (mongoc_collection_t *)db_state.collection.reservation,
                     query, opts, NULL);
             if (cursor && mongoc_cursor_next(cursor, &doc)) {
+                if (bson_iter_init_find(&iter, doc, "state") &&
+                    BSON_ITER_HOLDS_UTF8(&iter) &&
+                    strcmp(bson_iter_utf8(&iter, NULL), "active") != 0) {
+                    /*
+                     * The reservation left "active" between our read and the
+                     * claim: another worker settled it. Nothing to do.
+                     */
+                    mongoc_cursor_destroy(cursor);
+                    bson_destroy(query);
+                    bson_destroy(opts);
+                    ogs_thread_mutex_unlock(&ctx->db_lock);
+                    ogs_warn("[ocs] settle_reservation: claimed by another "
+                             "worker, already settled imsi=%s session=%s",
+                            imsi, session_id);
+                    return OCS_DB_SETTLE_ALREADY_SETTLED;
+                }
                 if (bson_iter_init_find(&iter, doc, "settle_token") &&
                     BSON_ITER_HOLDS_UTF8(&iter)) {
                     ogs_cpystrn(token, bson_iter_utf8(&iter, NULL),
@@ -4196,8 +4237,12 @@ int ocs_db_settle_active_reservation(const char *imsi,
         }
 
         /* Record that the delta is durable. A failure here is harmless: the
-         * token in the balance document is the authoritative evidence. */
-        query = BCON_NEW("_id", BCON_OID(&resv_oid));
+         * token in the balance document is the authoritative evidence.
+         * The state guard keeps a stale worker from downgrading a settled
+         * reservation back to "applied". */
+        query = BCON_NEW(
+                "_id", BCON_OID(&resv_oid),
+                "state", BCON_UTF8("active"));
         update = BCON_NEW(
                 "$set", "{",
                     "settle_state", BCON_UTF8("applied"),
@@ -4267,7 +4312,9 @@ int ocs_db_settle_active_reservation(const char *imsi,
                  * closed. Record the contradiction instead of guessing on the
                  * next attempt.
                  */
-                query = BCON_NEW("_id", BCON_OID(&resv_oid));
+                query = BCON_NEW(
+                        "_id", BCON_OID(&resv_oid),
+                        "state", BCON_UTF8("active"));
                 update = BCON_NEW(
                         "$set", "{",
                             "settle_state", BCON_UTF8("recovery_required"),
@@ -5726,6 +5773,103 @@ bool ocs_db_find_sms_usage_exists(const char *session_id,
     bson_destroy(query);
     bson_destroy(opts);
     return found;
+}
+
+
+/*
+ * Verify the authoritative SMS usage record for one charging identity.
+ *
+ * The identity key (session_id, cc_request_type, cc_request_number) is the same
+ * one used by ocs_db_insert_sms_usage(); the payload must still match the
+ * operation, otherwise a duplicate-key response does not prove that *this*
+ * charge was recorded.
+ */
+int ocs_db_check_sms_usage(const char *session_id, const char *imsi,
+        int cc_request_type, int cc_request_number, int64_t used_events)
+{
+    ocs_context_t *ctx = ocs_self();
+    mongoc_cursor_t *cursor = NULL;
+    bson_t *query = NULL;
+    bson_t *opts = NULL;
+    const bson_t *doc = NULL;
+    bson_iter_t iter;
+    bson_error_t error;
+    const char *type_str;
+    int found = 0;
+    int64_t stored_events = -1;
+    const char *stored_imsi = NULL;
+    const char *stored_type = NULL;
+
+    if (!db_state.initialized) return -1;
+    if (!session_id || !imsi) return -1;
+
+    switch (cc_request_type) {
+    case 1: type_str = "INITIAL"; break;
+    case 2: type_str = "UPDATE"; break;
+    case 3: type_str = "TERMINATION"; break;
+    case 4: type_str = "EVENT"; break;
+    default: type_str = "UNKNOWN"; break;
+    }
+
+    query = BCON_NEW(
+            "session_id", BCON_UTF8(session_id),
+            "cc_request_type", BCON_UTF8(type_str),
+            "cc_request_number", BCON_INT32(cc_request_number));
+    opts = BCON_NEW("limit", BCON_INT64(1));
+
+    ogs_thread_mutex_lock(&ctx->db_lock);
+    cursor = mongoc_collection_find_with_opts(
+            (mongoc_collection_t *)db_state.collection.usage,
+            query, opts, NULL);
+    if (mongoc_cursor_next(cursor, &doc)) {
+        found = 1;
+        if (bson_iter_init_find(&iter, doc, "imsi") &&
+            BSON_ITER_HOLDS_UTF8(&iter))
+            stored_imsi = bson_iter_utf8(&iter, NULL);
+        if (bson_iter_init_find(&iter, doc, "used_events") &&
+            BSON_ITER_HOLDS_NUMBER(&iter))
+            stored_events = bson_iter_as_int64(&iter);
+        if (bson_iter_init_find(&iter, doc, "charging_type") &&
+            BSON_ITER_HOLDS_UTF8(&iter))
+            stored_type = bson_iter_utf8(&iter, NULL);
+    }
+    if (mongoc_cursor_error(cursor, &error)) {
+        ogs_error("[ocs] sms usage check failed: session=%s error=%s",
+                session_id, error.message);
+        mongoc_cursor_destroy(cursor);
+        bson_destroy(query);
+        bson_destroy(opts);
+        ogs_thread_mutex_unlock(&ctx->db_lock);
+        return -1;
+    }
+    mongoc_cursor_destroy(cursor);
+    bson_destroy(query);
+    bson_destroy(opts);
+
+    {
+        int conflict = 0;
+
+        if (!found) {
+            ogs_thread_mutex_unlock(&ctx->db_lock);
+            return 0;
+        }
+        if (!stored_imsi || strcmp(stored_imsi, imsi) != 0)
+            conflict = 1;
+        if (stored_events != used_events)
+            conflict = 1;
+        if (!stored_type || strcmp(stored_type, "sms_event") != 0)
+            conflict = 1;
+
+        if (conflict) {
+            ogs_error("[ocs] sms usage identity conflict: session=%s imsi=%s "
+                      "stored_imsi=%s stored_events=%ld expected=%ld type=%s",
+                    session_id, imsi, stored_imsi ? stored_imsi : "-",
+                    (long)stored_events, (long)used_events,
+                    stored_type ? stored_type : "-");
+        }
+        ogs_thread_mutex_unlock(&ctx->db_lock);
+        return conflict ? -2 : 1;
+    }
 }
 
 /*

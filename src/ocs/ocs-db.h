@@ -44,6 +44,10 @@ extern "C" {
 /* Atomic conditional debit rejected: balance below the requested amount,
  * or the balance document no longer satisfies the debit predicate. */
 #define OCS_DB_DEBIT_INSUFFICIENT     4
+/* The charging operation is already complete: replay success, do not charge. */
+#define OCS_DB_DEBIT_ALREADY_COMPLETE 5
+/* Usage outcome undecided or owned by another worker: do NOT compensate. */
+#define OCS_DB_COMPLETE_IN_PROGRESS   6
 
 /*
  * Single-document update that reports how many documents matched.
@@ -829,6 +833,14 @@ int ocs_db_insert_sms_usage(const char *session_id, const char *imsi,
         const char *imsi_source);
 bool ocs_db_find_sms_usage_exists(const char *session_id,
         const char *cc_request_type, int cc_request_number);
+
+/*
+ * Verify the authoritative SMS usage record for one charging identity.
+ * Returns 1 = present and matching, 0 = absent, -2 = present but conflicting
+ * (different IMSI / event count / charging type), -1 = unreadable.
+ */
+int ocs_db_check_sms_usage(const char *session_id, const char *imsi,
+        int cc_request_type, int cc_request_number, int64_t used_events);
 
 /*
  * Count active reservations for a specific session.
