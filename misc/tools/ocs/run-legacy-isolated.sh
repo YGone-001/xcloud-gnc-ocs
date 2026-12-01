@@ -40,13 +40,16 @@ PORT=0
 cleanup() {
     if [ -f "$PIDFILE" ]; then
         pid="$(cat "$PIDFILE" 2>/dev/null)"
-        if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+        if [ -n "$pid" ] && [ -d "/proc/$pid" ] &&
+           [ "$(awk '{print $22}' "/proc/$pid/stat" 2>/dev/null)" = "$MONGO_START" ]; then
             kill "$pid" 2>/dev/null
             for _ in $(seq 1 50); do
                 kill -0 "$pid" 2>/dev/null || break
                 sleep 0.1
             done
             kill -9 "$pid" 2>/dev/null
+        elif [ -n "$pid" ] && [ -d "/proc/$pid" ]; then
+            echo "WARN: not signalling PID $pid (identity changed)" >&2
         fi
     fi
     if [ "${OCS_TEST_KEEP:-0}" = "1" ]; then
@@ -79,8 +82,42 @@ if [ "$reported" != "$DBPATH" ]; then
     exit 3
 fi
 
-export OCS_TEST_MONGODB_URI="mongodb://127.0.0.1:$PORT/$TEST_DB"
-export OCS_TEST_ISOLATION_CONFIRMED=1
+MONGO_PID="$(cat "$PIDFILE" 2>/dev/null)"
+MONGO_START="$(awk '{print $22}' "/proc/$MONGO_PID/stat" 2>/dev/null)"
+RUN_ID="$(date +%Y%m%d%H%M%S)-$$-$RANDOM"
+URI="mongodb://127.0.0.1:$PORT/$TEST_DB"
+MANIFEST="$DBPATH/../isolation.json"
+
+mongosh "$URI" --quiet --eval "
+    db.ocs_test_isolation.replaceOne(
+        { _id: '$RUN_ID' },
+        { _id: '$RUN_ID', db_path: '$DBPATH', workdir: '$DBPATH/..',
+          created_at: new Date().toISOString() },
+        { upsert: true });
+" >/dev/null 2>&1
+
+python3 - "$MANIFEST" "$RUN_ID" "$DBPATH" "$TEST_DB" "$URI" "$MONGO_PID" "$MONGO_START" "$PORT" <<'PY'
+import json, sys
+path, run_id, db_path, db, uri, pid, start, port = sys.argv[1:9]
+doc = {
+    "run_id": run_id,
+    "workdir": db_path.rsplit("/", 1)[0],
+    "db": db,
+    "uri": uri,
+    "db_path": db_path,
+    "mongo_pid": pid,
+    "mongo_start": start,
+    "mongo_port": port,
+}
+with open(path, "w", encoding="utf-8") as f:
+    json.dump(doc, f, indent=2)
+PY
+chmod 600 "$MANIFEST"
+
+export OCS_TEST_MONGODB_URI="$URI"
+export OCS_TEST_RUN_ID="$RUN_ID"
+export OCS_TEST_ISOLATION_MANIFEST="$MANIFEST"
+export OCS_TEST_ISOLATION_CONFIRMED="$RUN_ID"
 
 # Apply the index set that misc/tools/ocs/ocs-seed-subscriber.js installs for a
 # deployed OCS database (unique idempotency keys included).

@@ -128,7 +128,11 @@ static void ensure_ops_indexes(void)
     if (!coll) return;
 
     bson_t *keys = BCON_NEW("repair_operation_id", BCON_INT32(1));
-    mongoc_index_model_t *model = mongoc_index_model_new(keys, NULL);
+    /* The claim relies on this index rejecting a second insert of the same
+     * operation id; without the unique option the insert succeeds and two
+     * workers can both pass the claim fence. */
+    bson_t *opts = BCON_NEW("unique", BCON_BOOL(true));
+    mongoc_index_model_t *model = mongoc_index_model_new(keys, opts);
 
     bson_error_t error;
     bool ok = mongoc_collection_create_indexes_with_opts(
@@ -137,6 +141,7 @@ static void ensure_ops_indexes(void)
         ogs_warn("[repair] Failed to create unique index: %s", error.message);
     }
 
+    bson_destroy(opts);
     bson_destroy(keys);
     mongoc_index_model_destroy(model);
 }

@@ -420,6 +420,33 @@ by `/reconciliation`, `/reconciliation/scan`, `/reconciliation/anomalies`,
 `/reconciliation/history` and `/repair-review`. The internal `_db` variants of
 the scanner and history APIs remain available to C test code only.
 
+### Test environment identity
+
+`run-recon-isolated.sh` writes a 0600 manifest (`isolation.json`) into its
+run directory and a marker document into the disposable database. Before its
+first fixture write every test proves, through `lib/ocs-test-env.sh` or the C
+harness, that:
+
+* the manifest is fresh, owned by the caller and names the same run id;
+* the URI in the environment is exactly the manifest URI and only one loopback
+  endpoint;
+* the live server reports the manifest `dbPath` (`getCmdLineOpts`) and that
+  path sits inside the run directory;
+* the recorded mongod PID is alive with the same start time and owns that
+  `dbPath` and port;
+* the run marker document exists in that database;
+* for HTTP tests, the daemon is the recorded PID, runs the generated
+  configuration, owns the HTTP port and serves the marker subscriber.
+
+`OCS_TEST_ISOLATION_CONFIRMED` is no longer sufficient on its own.
+
+The daemon configuration is generated from scratch (test Identity/Realm,
+loopback listeners, private TLS, no `ConnectPeer`); nothing is inherited from
+the installed production files. `test-isolation-negatives.sh` proves eleven
+rejection paths without mutating the decoy database, and
+`test-isolation-config.sh` asserts the generated configuration and runtime
+sockets.
+
 ## Anomaly History Lifecycle
 
 Anomalies are tracked across scans in the `ocs_reconciliation_anomalies` collection:

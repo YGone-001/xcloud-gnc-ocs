@@ -39,6 +39,7 @@
 #include "reconciliation-scanner.h"
 #include "repair-engine.h"
 #include "repair-review.h"
+#include "ocs-harness-isolation.h"
 
 #undef OGS_LOG_DOMAIN
 #define OGS_LOG_DOMAIN __ocs_log_domain
@@ -275,13 +276,252 @@ static void scenario_history_db(void)
     mongoc_collection_destroy(coll);
 }
 
+
+/* ── repair-cas ──────────────────────────────────────────────────── */
+
+static int64_t bal_sms_used(const char *db, const char *id)
+{
+    mongoc_client_t *client = (mongoc_client_t *)ogs_mongoc()->client;
+    mongoc_collection_t *coll = mongoc_client_get_collection(client, db,
+            "ocs_balances");
+    bson_t *q = BCON_NEW("_id", BCON_UTF8(id));
+    mongoc_cursor_t *cur = mongoc_collection_find_with_opts(coll, q, NULL, NULL);
+    const bson_t *doc = NULL;
+    int64_t used = -1;
+    if (mongoc_cursor_next(cur, &doc)) {
+        bson_iter_t it;
+        if (bson_iter_init_find(&it, doc, "sms_used"))
+            used = bson_iter_as_int64(&it);
+    }
+    mongoc_cursor_destroy(cur);
+    bson_destroy(q);
+    mongoc_collection_destroy(coll);
+    return used;
+}
+
+static int64_t coll_count(const char *db, const char *name, bson_t *filter)
+{
+    mongoc_client_t *client = (mongoc_client_t *)ogs_mongoc()->client;
+    mongoc_collection_t *coll = mongoc_client_get_collection(client, db, name);
+    bson_error_t error;
+    int64_t n = mongoc_collection_count_documents(coll, filter, NULL, NULL,
+            NULL, &error);
+    mongoc_collection_destroy(coll);
+    return n;
+}
+
+static void plan_init(ocs_repair_plan_t *plan, const char *op_id,
+        const char *expected, const char *desired,
+        ocs_repair_confidence_t conf, ocs_repair_exec_safety_t exec,
+        ocs_repair_app_mode_t mode, bool auto_allowed)
+{
+    memset(plan, 0, sizeof(*plan));
+    snprintf(plan->repair_operation_id, sizeof(plan->repair_operation_id),
+            "%s", op_id);
+    snprintf(plan->anomaly_id, sizeof(plan->anomaly_id), "anomaly-cas");
+    snprintf(plan->imsi, sizeof(plan->imsi), "999000000000911");
+    snprintf(plan->target.collection, sizeof(plan->target.collection),
+            "ocs_balances");
+    snprintf(plan->target.document_id, sizeof(plan->target.document_id),
+            "repair-cas-target");
+    plan->action_type = OCS_REPAIR_ACTION_BALANCE_DELTA;
+    plan->app_mode = mode;
+    plan->confidence = conf;
+    plan->exec_safety = exec;
+    plan->automatic_allowed = auto_allowed;
+    plan->manual_allowed = true;
+    snprintf(plan->expected_before, sizeof(plan->expected_before), "%s", expected);
+    snprintf(plan->desired_after, sizeof(plan->desired_after), "%s", desired);
+}
+
+static void scenario_repair_cas(void)
+{
+    const char *db = ogs_mongoc()->name;
+    mongoc_client_t *client = (mongoc_client_t *)ogs_mongoc()->client;
+
+    mongoc_collection_t *bal = mongoc_client_get_collection(client, db,
+            "ocs_balances");
+    mongoc_collection_t *ops = mongoc_client_get_collection(client, db,
+            "ocs_repair_operations");
+    mongoc_collection_t *ev = mongoc_client_get_collection(client, db,
+            "ocs_events");
+    mongoc_collection_drop(bal, NULL);
+    mongoc_collection_drop(ops, NULL);
+    mongoc_collection_drop(ev, NULL);
+
+    bson_t *doc = BCON_NEW(
+            "_id", BCON_UTF8("repair-cas-target"),
+            "imsi", BCON_UTF8("999000000000911"),
+            "sms_total", BCON_INT64(10),
+            "sms_used", BCON_INT64(1),
+            "sms_available", BCON_INT64(9));
+    bson_error_t error;
+    CHECK(mongoc_collection_insert_one(bal, doc, NULL, NULL, &error),
+            "fixture balance document inserted");
+    bson_destroy(doc);
+    mongoc_collection_destroy(bal);
+    mongoc_collection_destroy(ops);
+    mongoc_collection_destroy(ev);
+
+    const char *expected = "{\"_id\":\"repair-cas-target\",\"sms_used\":1}";
+    const char *desired = "{\"sms_used\":2}";
+    ocs_repair_apply_result_t res;
+    ocs_repair_plan_t plan;
+
+    /* 1. No engine initialisation: production guard blocks before any write. */
+    ocs_repair_engine_term();
+    plan_init(&plan, "op-cas-prod", expected, desired,
+            OCS_REPAIR_CONFIDENCE_PROVEN, OCS_REPAIR_EXEC_SAFE_AUTO,
+            OCS_REPAIR_APP_CAS_SINGLE, true);
+    ocs_repair_apply(&plan, &res);
+    CHECK(res == OCS_REPAIR_APPLY_PRODUCTION_BLOCKED,
+            "uninitialised engine blocks apply (PRODUCTION_BLOCKED)");
+    CHECK(bal_sms_used(db, "repair-cas-target") == 1,
+            "blocked apply leaves the target unchanged");
+
+    /* 2. Configured test_db that is not the connected database. */
+    ocs_repair_engine_init(true, "ocs_recon_harness_other");
+    res = OCS_REPAIR_APPLY_ERROR;
+    ocs_repair_apply(&plan, &res);
+    CHECK(res == OCS_REPAIR_APPLY_PRODUCTION_BLOCKED,
+            "mismatched test_db still blocks apply");
+    CHECK(bal_sms_used(db, "repair-cas-target") == 1,
+            "mismatched test_db leaves the target unchanged");
+    ocs_repair_engine_term();
+
+    /* 3. Verified disposable environment: CAS applies to the target only. */
+    CHECK(ocs_repair_engine_init(true, db) == OGS_OK,
+            "engine initialised with the verified test database");
+    res = OCS_REPAIR_APPLY_ERROR;
+    ocs_repair_apply(&plan, &res);
+    CHECK(res == OCS_REPAIR_APPLY_OK, "eligible CAS plan applies (APPLIED)");
+    CHECK(bal_sms_used(db, "repair-cas-target") == 2,
+            "target document carries the desired value after apply");
+    {
+        bson_t *f = BCON_NEW("_id", BCON_UTF8("repair-cas-target"));
+        CHECK(coll_count(db, "ocs_balances", f) == 1, "no extra target document");
+        bson_destroy(f);
+    }
+    {
+        bson_t *f = BCON_NEW("repair_operation_id", BCON_UTF8("op-cas-prod"));
+        CHECK(coll_count(db, "ocs_repair_operations", f) == 1,
+                "operation record written once");
+        bson_destroy(f);
+    }
+    {
+        bson_t *f = BCON_NEW("event_type", BCON_UTF8("repair_apply"),
+                             "repair_operation_id", BCON_UTF8("op-cas-prod"));
+        CHECK(coll_count(db, "ocs_events", f) == 1, "audit event written");
+        bson_destroy(f);
+    }
+    {
+        ocs_repair_operation_t op;
+        CHECK(ocs_repair_get_operation("op-cas-prod", &op) == OGS_OK &&
+                op.state == OCS_REPAIR_OP_APPLIED,
+                "operation state is APPLIED");
+    }
+
+    /* 4. Duplicate attempt: no second mutation. */
+    res = OCS_REPAIR_APPLY_ERROR;
+    ocs_repair_apply(&plan, &res);
+    CHECK(res == OCS_REPAIR_APPLY_ALREADY_APPLIED,
+            "duplicate operation is reported ALREADY_APPLIED (got %d)", (int)res);
+    CHECK(bal_sms_used(db, "repair-cas-target") == 2,
+            "duplicate attempt does not apply twice");
+    {
+        bson_t *f = BCON_NEW("event_type", BCON_UTF8("repair_apply"));
+        CHECK(coll_count(db, "ocs_events", f) == 1,
+                "duplicate attempt writes no second audit event");
+        bson_destroy(f);
+    }
+
+    /* 5. Changed precondition: no mutation. */
+    plan_init(&plan, "op-cas-stale", expected, desired,
+            OCS_REPAIR_CONFIDENCE_PROVEN, OCS_REPAIR_EXEC_SAFE_AUTO,
+            OCS_REPAIR_APP_CAS_SINGLE, true);
+    res = OCS_REPAIR_APPLY_ERROR;
+    ocs_repair_apply(&plan, &res);
+    CHECK(res == OCS_REPAIR_APPLY_PRECONDITION_CHANGED,
+            "changed precondition is rejected");
+    CHECK(bal_sms_used(db, "repair-cas-target") == 2,
+            "rejected CAS leaves the document untouched");
+
+    /* 6-9. Eligibility rejections never reach the database. */
+    plan_init(&plan, "op-cas-amb", expected, desired,
+            OCS_REPAIR_CONFIDENCE_AMBIGUOUS, OCS_REPAIR_EXEC_SAFE_AUTO,
+            OCS_REPAIR_APP_CAS_SINGLE, true);
+    res = OCS_REPAIR_APPLY_OK;
+    ocs_repair_apply(&plan, &res);
+    CHECK(res == OCS_REPAIR_APPLY_NOT_ALLOWED, "AMBIGUOUS plan is rejected");
+
+    plan_init(&plan, "op-cas-notsafe", expected, desired,
+            OCS_REPAIR_CONFIDENCE_PROVEN, OCS_REPAIR_EXEC_NOT_SAFE,
+            OCS_REPAIR_APP_CAS_SINGLE, true);
+    res = OCS_REPAIR_APPLY_OK;
+    ocs_repair_apply(&plan, &res);
+    CHECK(res == OCS_REPAIR_APPLY_NOT_ALLOWED, "NOT_SAFE plan is rejected");
+
+    plan_init(&plan, "op-cas-mode", expected, desired,
+            OCS_REPAIR_CONFIDENCE_PROVEN, OCS_REPAIR_EXEC_SAFE_AUTO,
+            OCS_REPAIR_APP_TRANSACTION, true);
+    res = OCS_REPAIR_APPLY_OK;
+    ocs_repair_apply(&plan, &res);
+    CHECK(res == OCS_REPAIR_APPLY_MODE_NOT_SUPPORTED,
+            "unsupported application mode is rejected");
+
+    plan_init(&plan, "op-cas-noauto", expected, desired,
+            OCS_REPAIR_CONFIDENCE_PROVEN, OCS_REPAIR_EXEC_SAFE_AUTO,
+            OCS_REPAIR_APP_CAS_SINGLE, false);
+    res = OCS_REPAIR_APPLY_OK;
+    ocs_repair_apply(&plan, &res);
+    CHECK(res == OCS_REPAIR_APPLY_NOT_ALLOWED,
+            "ineligible automatic repair is rejected");
+
+    CHECK(bal_sms_used(db, "repair-cas-target") == 2,
+            "rejected plans leave the document untouched");
+    {
+        bson_t *f = BCON_NEW("state", BCON_INT32(OCS_REPAIR_OP_APPLIED));
+        int64_t applied = coll_count(db, "ocs_repair_operations", f);
+        CHECK(applied == 1,
+                "only the eligible operation reached APPLIED (got %lld)",
+                (long long)applied);
+        bson_destroy(f);
+    }
+
+    ocs_repair_engine_term();
+}
+
+/* ── isolation-probe ─────────────────────────────────────────────── */
+
+static int scenario_isolation_probe(void)
+{
+    const char *db = ogs_mongoc()->name;
+    mongoc_client_t *client = (mongoc_client_t *)ogs_mongoc()->client;
+
+    mongoc_collection_t *coll = mongoc_client_get_collection(client, db,
+            "ocs_reconciliation_anomalies");
+    bson_t *doc = BCON_NEW(
+            "anomaly_id", BCON_UTF8("isolation-probe-anomaly"),
+            "imsi", BCON_UTF8("999000000000912"),
+            "type", BCON_INT32(1),
+            "status", BCON_INT32(0));
+    bson_error_t error;
+    bool ok = mongoc_collection_insert_one(coll, doc, NULL, NULL, &error);
+    bson_destroy(doc);
+    mongoc_collection_destroy(coll);
+
+    CHECK(ok, "verified environment accepts a fixture write");
+    return ok ? 0 : 1;
+}
+
 /* ── main ────────────────────────────────────────────────────────── */
 
 static int usage(void)
 {
     fprintf(stderr,
             "usage: ocs-recon-harness "
-            "<review-closure|scan-overlap|repair-guard|history-db>\n");
+            "<review-closure|scan-overlap|repair-guard|history-db|"
+            "repair-cas|isolation-probe>\n");
     return 2;
 }
 
@@ -304,7 +544,9 @@ int main(int argc, char **argv)
         scenario_scan_overlap();
     } else if (!strcmp(scenario, "repair-guard")) {
         scenario_repair_guard(NULL);
-    } else if (!strcmp(scenario, "history-db")) {
+    } else if (!strcmp(scenario, "history-db") ||
+               !strcmp(scenario, "repair-cas") ||
+               !strcmp(scenario, "isolation-probe")) {
         if (!uri || !uri[0]) {
             fprintf(stderr, "harness: OCS_TEST_MONGODB_URI is required\n");
             return 2;
@@ -317,14 +559,27 @@ int main(int argc, char **argv)
             fprintf(stderr, "harness: ocs_db_init failed\n");
             return 2;
         }
-        const char *db = ogs_mongoc()->name;
-        if (!db || !strcmp(db, "xcloud") || !strncmp(db, "xcloud_", 7)) {
-            fprintf(stderr, "harness: refusing production database '%s'\n",
-                    db ? db : "(none)");
+
+        const char *iso_err = harness_iso_verify(
+                (mongoc_client_t *)ogs_mongoc()->client);
+        if (iso_err) {
+            fprintf(stderr, "harness: isolation check failed: %s\n", iso_err);
             return 2;
         }
-        printf("scenario=%s db=%s\n", scenario, db);
-        scenario_history_db();
+
+        const char *db = ogs_mongoc()->name;
+        printf("scenario=%s db=%s (isolation verified)\n", scenario, db);
+
+        if (!strcmp(scenario, "history-db")) {
+            scenario_history_db();
+        } else if (!strcmp(scenario, "repair-cas")) {
+            scenario_repair_cas();
+        } else {
+            int probe_rc = scenario_isolation_probe();
+            printf("\nchecks: passed=%d failed=%d\n",
+                    checks_done - checks_failed, checks_failed);
+            return probe_rc == 0 && checks_failed == 0 ? 0 : 1;
+        }
     } else {
         return usage();
     }

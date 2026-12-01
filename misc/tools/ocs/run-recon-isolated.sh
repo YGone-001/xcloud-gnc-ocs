@@ -1,26 +1,12 @@
 #!/bin/bash
 # run-recon-isolated.sh — run a reconciliation / repair test against a
-# disposable OCS deployment.
+# private, disposable OCS deployment.
 #
-# The reconciliation tests need a live OCS (they drive /reconciliation,
-# /reconciliation/scan and /reconciliation/history). Pointing them at the
-# production daemon writes synthetic subscribers into the production database,
-# so this wrapper provisions a private pair instead:
-#
-#   1. a throw-away mongod (random loopback port, temporary dbPath, verified
-#      through getCmdLineOpts before anything runs);
-#   2. a private ocsd from install/bin with a generated config: the test
-#      database, a private metrics port, its own Diameter port and log file.
-#
-# It then exports the test contract and runs the script:
-#
-#   OCS_TEST_MONGODB_URI=mongodb://127.0.0.1:<port>/ocs_recon_test
-#   OCS_TEST_OCS_HTTP=http://127.0.0.1:<http-port>
-#   OCS_TEST_ISOLATION_CONFIRMED=1
-#
-# Everything is torn down afterwards; only this run's temporary directory is
-# removed. The production database, the production daemon and MongoDB are
-# never touched.
+# Identity is proven, not asserted: the disposable mongod is verified through
+# getCmdLineOpts, the daemon is checked through /proc and its own listeners,
+# and a 0600 manifest plus a run marker document describe the run. Test scripts
+# re-verify that manifest before their first fixture write
+# (see lib/ocs-test-env.sh), so forging the environment is not enough.
 #
 # Usage: ./run-recon-isolated.sh <test-script> [args...]
 
@@ -29,8 +15,6 @@ set -uo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/../../.." && pwd)"
 OCSD="${OCSD:-$ROOT/install/bin/ocsd}"
-OCS_YAML="${OCS_YAML:-$ROOT/install/etc/xcloud/ocs.yaml}"
-FD_CONF="${FD_CONF:-$ROOT/install/etc/freeDiameter/ocs.conf}"
 MONGOD_BIN="${MONGOD_BIN:-mongod}"
 TEST_DB="ocs_recon_test"
 
@@ -50,64 +34,138 @@ if [ ! -f "$SCRIPT" ]; then
         exit 2
     fi
 fi
-
 SCRIPT="$(cd "$(dirname "$SCRIPT")" && pwd)/$(basename "$SCRIPT")"
 
-for f in "$OCSD" "$OCS_YAML" "$FD_CONF"; do
-    if [ ! -f "$f" ]; then
-        echo "ABORT: missing $f (run ./compile.sh first)" >&2
+for bin in "$MONGOD_BIN" mongosh curl openssl ss python3; do
+    if ! command -v "$bin" >/dev/null 2>&1; then
+        echo "ABORT: required tool missing: $bin" >&2
         exit 2
     fi
 done
+if [ ! -x "$OCSD" ]; then
+    echo "ABORT: OCS binary missing: $OCSD (run ./compile.sh)" >&2
+    exit 2
+fi
 
-WORK="$(mktemp -d "${TMPDIR:-/tmp}/ocs-recon-test.XXXXXX")"
+PREFIX="$(cd "$(dirname "$OCSD")/.." && pwd)"
+FD_EXT_DIR="$(ls -d "$PREFIX"/lib/*/freeDiameter 2>/dev/null | head -1)"
+if [ -z "$FD_EXT_DIR" ]; then
+    echo "ABORT: freeDiameter extensions not found under $PREFIX/lib" >&2
+    exit 2
+fi
+
+RUN_ID="$(date +%Y%m%d%H%M%S)-$$-$RANDOM"
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/ocs-isolated-$RUN_ID.XXXXXX")" || exit 2
+chmod 700 "$WORK"
 DBPATH="$WORK/db"
 mkdir -p "$DBPATH"
 
+IDENTITY="ocs-test-$RUN_ID.localdomain"
+REALM="test.localdomain"
+MARKER_IMSI="99900${RANDOM}${RANDOM}00"
+MARKER_IMSI="${MARKER_IMSI:0:15}"
+
 OCSD_PID=""
+OCSD_START=""
+MONGO_PID=""
+MONGO_START=""
 MONGO_PORT=0
 HTTP_PORT=0
+FD_PORT=0
+CLEANED=0
+
+proc_start() {
+    awk '{print $22}' "/proc/$1/stat" 2>/dev/null || true
+}
+
+# Wait until /proc/<pid> is readable, then return its start time.
+proc_start_wait() {
+    local i
+    for i in $(seq 1 50); do
+        local s
+        s="$(proc_start "$1")"
+        if [ -n "$s" ]; then
+            printf '%s' "$s"
+            return 0
+        fi
+        sleep 0.05
+    done
+    return 1
+}
+
+free_port() {
+    python3 - "$1" <<'PY'
+import socket, sys
+port = int(sys.argv[1])
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+try:
+    s.bind(("127.0.0.1", port))
+except OSError:
+    sys.exit(1)
+finally:
+    s.close()
+PY
+}
 
 cleanup() {
-    if [ -n "$OCSD_PID" ] && kill -0 "$OCSD_PID" 2>/dev/null; then
+    [ "$CLEANED" = "1" ] && return
+    CLEANED=1
+
+    if [ -n "$OCSD_PID" ] && [ -d "/proc/$OCSD_PID" ] &&
+       [ "$(proc_start "$OCSD_PID")" = "$OCSD_START" ]; then
         kill "$OCSD_PID" 2>/dev/null
         for _ in $(seq 1 50); do
-            kill -0 "$OCSD_PID" 2>/dev/null || break
+            [ -d "/proc/$OCSD_PID" ] || break
             sleep 0.1
         done
-        kill -9 "$OCSD_PID" 2>/dev/null
+        [ -d "/proc/$OCSD_PID" ] && kill -9 "$OCSD_PID" 2>/dev/null
+    elif [ -n "$OCSD_PID" ]; then
+        echo "WARN: not signalling PID $OCSD_PID (identity changed)" >&2
     fi
-    if [ -f "$WORK/mongod.pid" ]; then
-        MPID="$(cat "$WORK/mongod.pid" 2>/dev/null)"
-        if [ -n "$MPID" ] && kill -0 "$MPID" 2>/dev/null; then
-            kill "$MPID" 2>/dev/null
-            for _ in $(seq 1 50); do
-                kill -0 "$MPID" 2>/dev/null || break
-                sleep 0.1
-            done
-            kill -9 "$MPID" 2>/dev/null
-        fi
+
+    if [ -n "$MONGO_PID" ] && [ -d "/proc/$MONGO_PID" ] &&
+       [ "$(proc_start "$MONGO_PID")" = "$MONGO_START" ]; then
+        kill "$MONGO_PID" 2>/dev/null
+        for _ in $(seq 1 100); do
+            [ -d "/proc/$MONGO_PID" ] || break
+            sleep 0.1
+        done
+        [ -d "/proc/$MONGO_PID" ] && kill -9 "$MONGO_PID" 2>/dev/null
+    elif [ -n "$MONGO_PID" ]; then
+        echo "WARN: not signalling PID $MONGO_PID (identity changed)" >&2
     fi
+
     if [ "${OCS_TEST_KEEP:-0}" = "1" ]; then
         echo "kept disposable directory: $WORK"
-    else
-        rm -rf "$WORK"
+        return
     fi
+    case "$WORK" in
+        "${TMPDIR:-/tmp}"/ocs-isolated-*) rm -rf "$WORK" ;;
+        *) echo "WARN: refusing to remove unexpected directory $WORK" >&2 ;;
+    esac
 }
 trap cleanup EXIT INT TERM
 
 # ── disposable MongoDB ───────────────────────────────────────────────
-for attempt in $(seq 1 20); do
-    MONGO_PORT=$((27200 + attempt))
-    "$MONGOD_BIN" --bind_ip 127.0.0.1 --port "$MONGO_PORT" \
+for attempt in $(seq 1 40); do
+    candidate=$((27300 + attempt))
+    free_port "$candidate" || continue
+    "$MONGOD_BIN" --bind_ip 127.0.0.1 --port "$candidate" \
         --dbpath "$DBPATH" --logpath "$WORK/mongod.log" --logappend \
         --pidfilepath "$WORK/mongod.pid" --fork \
-        --wiredTigerCacheSizeGB 0.25 >/dev/null 2>&1 || { MONGO_PORT=0; continue; }
+        --wiredTigerCacheSizeGB 0.25 >/dev/null 2>&1 || continue
+    MONGO_PORT=$candidate
     break
 done
-
 if [ "$MONGO_PORT" = "0" ]; then
     echo "ABORT: could not start a disposable mongod" >&2
+    exit 2
+fi
+
+MONGO_PID="$(cat "$WORK/mongod.pid" 2>/dev/null)"
+MONGO_START="$(proc_start "$MONGO_PID")"
+if [ -z "$MONGO_PID" ] || [ -z "$MONGO_START" ]; then
+    echo "ABORT: disposable mongod did not report a PID" >&2
     exit 2
 fi
 
@@ -121,101 +179,229 @@ fi
 
 URI="mongodb://127.0.0.1:$MONGO_PORT/$TEST_DB"
 
-# ── generated OCS configuration ──────────────────────────────────────
-for attempt in $(seq 1 20); do
-    HTTP_PORT=$((9200 + attempt))
-    if ! ss -ltn 2>/dev/null | awk '{print $4}' | grep -q ":$HTTP_PORT\$"; then
-        break
-    fi
-    HTTP_PORT=0
+# ── listener ports ───────────────────────────────────────────────────
+for attempt in $(seq 1 60); do
+    candidate=$((9300 + attempt))
+    free_port "$candidate" && { HTTP_PORT=$candidate; break; }
 done
-if [ "$HTTP_PORT" = "0" ]; then
-    echo "ABORT: could not find a free HTTP port" >&2
+for attempt in $(seq 1 60); do
+    candidate=$((5000 + attempt))
+    free_port "$candidate" && { FD_PORT=$candidate; break; }
+done
+if [ "$HTTP_PORT" = "0" ] || [ "$FD_PORT" = "0" ]; then
+    echo "ABORT: could not allocate private listener ports" >&2
     exit 2
 fi
 
-FD_PORT=$((4900 + (HTTP_PORT - 9200) * 2))
+# ── private TLS material ─────────────────────────────────────────────
+openssl req -x509 -newkey rsa:2048 -nodes -days 1 \
+    -keyout "$WORK/ocs.key" -out "$WORK/ocs.crt" \
+    -subj "/CN=$IDENTITY" >/dev/null 2>&1 || {
+    echo "ABORT: TLS generation failed" >&2
+    exit 2
+}
+cp "$WORK/ocs.crt" "$WORK/ca.crt"
 
-sed -e "s|^db_uri:.*|db_uri: $URI|" \
-    -e "s|127.0.0.17|127.0.0.1|" \
-    -e "s|port: 9090|port: $HTTP_PORT|" \
-    -e "s|freeDiameter: .*|freeDiameter: $WORK/ocs.conf|" \
-    -e "s|^\( *\)path: .*ocs.log|\1path: $WORK/ocs.log|" \
-    "$OCS_YAML" > "$WORK/ocs.yaml"
+# ── generated OCS configuration (no inheritance) ─────────────────────
+cat > "$WORK/ocs.yaml" <<EOF
+db_uri: $URI
+logger:
+  file:
+    path: $WORK/ocs.log
+  level: info
+global:
+  max:
+    ue: 64
+ocs:
+  freeDiameter: $WORK/ocs.conf
+  session_lifecycle:
+    enabled: true
+    scan:
+      startup: false
+      interval: 0
+    execution:
+      dry_run: true
+      manual_enabled: false
+      automatic_enabled: false
+      max_per_scan: 1
+    thresholds:
+      inactivity: 3600
+      very_stale: 86400
+      max_lifetime: 86400
+      confirmation_scans: 2
+    recovery:
+      closing_timeout: 300
+    scope:
+      automatic_imsi_mode: deny_all
+      automatic_imsi_allowlist: []
+    policies:
+      session_only:
+        enabled: true
+        automatic: false
+        apns:
+          - internet
+  metrics:
+    server:
+      - address: 127.0.0.1
+        port: $HTTP_PORT
+EOF
 
-# Private TLS material so the runner does not depend on the deployment's
-# certificates (CI has none) and does not read them either.
-IDENTITY="$(sed -n 's/^Identity *= *"\(.*\)".*/\1/p' "$FD_CONF" | head -1)"
-[ -n "$IDENTITY" ] || IDENTITY="ocs.localdomain"
+cat > "$WORK/ocs.conf" <<EOF
+Identity = "$IDENTITY";
+Realm = "$REALM";
 
-if command -v openssl >/dev/null 2>&1; then
-    openssl req -x509 -newkey rsa:2048 -nodes -days 1 \
-        -keyout "$WORK/ocs.key" -out "$WORK/ocs.crt" \
-        -subj "/CN=$IDENTITY" >/dev/null 2>&1
-    cp "$WORK/ocs.crt" "$WORK/ca.crt"
-fi
+Port = $FD_PORT;
+SecPort = 0;
+No_SCTP;
+NoRelay;
+ListenOn = "127.0.0.1";
 
-sed -e "s|^Port = .*|Port = $FD_PORT;|" \
-    -e "s|^SecPort = .*|SecPort = 0;|" \
-    -e "s|^ListenOn = .*|ListenOn = \"127.0.0.1\";|" \
-    -e "s|^TLS_Cred = .*|TLS_Cred = \"$WORK/ocs.crt\", \"$WORK/ocs.key\";|" \
-    -e "s|^TLS_CA = .*|TLS_CA = \"$WORK/ca.crt\";|" \
-    "$FD_CONF" > "$WORK/ocs.conf"
+TLS_Cred = "$WORK/ocs.crt", "$WORK/ocs.key";
+TLS_CA = "$WORK/ca.crt";
 
-if ! grep -q "db_uri: $URI" "$WORK/ocs.yaml"; then
-    echo "ABORT: failed to generate the isolated OCS configuration" >&2
+LoadExtension = "$FD_EXT_DIR/dict_rfc5777.fdx";
+LoadExtension = "$FD_EXT_DIR/dict_mip6i.fdx";
+LoadExtension = "$FD_EXT_DIR/dict_nasreq.fdx";
+LoadExtension = "$FD_EXT_DIR/dict_nas_mipv6.fdx";
+LoadExtension = "$FD_EXT_DIR/dict_dcca.fdx";
+LoadExtension = "$FD_EXT_DIR/dict_dcca_3gpp.fdx";
+EOF
+
+if grep -qi "ConnectPeer" "$WORK/ocs.conf"; then
+    echo "ABORT: generated freeDiameter configuration contains a peer" >&2
     exit 3
 fi
 
-# ── private ocsd ─────────────────────────────────────────────────────
-cd "$ROOT/install/bin" || exit 2
+# ── private OCS daemon ───────────────────────────────────────────────
+cd "$PREFIX/bin" || exit 2
 setsid "$OCSD" -c "$WORK/ocs.yaml" > "$WORK/ocsd.out" 2>&1 &
 OCSD_PID=$!
+OCSD_START="$(proc_start_wait "$OCSD_PID")"
 
 BASE_URL="http://127.0.0.1:$HTTP_PORT"
 ready=0
-for _ in $(seq 1 40); do
+for _ in $(seq 1 60); do
     if curl -sf -m 2 "$BASE_URL/ocs-info" >/dev/null 2>&1; then
         ready=1
         break
     fi
-    kill -0 "$OCSD_PID" 2>/dev/null || break
+    [ -d "/proc/$OCSD_PID" ] || break
     sleep 0.5
 done
-
 if [ "$ready" != "1" ]; then
     echo "ABORT: isolated ocsd did not answer on $BASE_URL" >&2
     tail -20 "$WORK/ocsd.out" >&2 || true
     exit 3
 fi
 
-# Identity check: a subscriber that exists only in the disposable database
-# must be visible through this daemon. If the daemon were reading the
-# production database the lookup would fail.
-mongosh "$URI" --quiet --eval '
-    db.ocs_subscribers.insertOne({
-        imsi: "999000000000999",
-        status: "active",
-        plan_id: "default_plan",
-        apn_list: ["internet"]
-    });
-' >/dev/null 2>&1
+# ── runtime identity verification ────────────────────────────────────
+RUNNING_EXE="$(readlink -f "/proc/$OCSD_PID/exe" 2>/dev/null)"
+EXPECTED_EXE="$(readlink -f "$OCSD")"
+if [ "$RUNNING_EXE" != "$EXPECTED_EXE" ]; then
+    echo "ABORT: ocsd executable identity mismatch ($RUNNING_EXE)" >&2
+    exit 3
+fi
+cmdline="$(tr '\0' ' ' < "/proc/$OCSD_PID/cmdline")"
+case "$cmdline" in
+    *"-c $WORK/ocs.yaml"*) ;;
+    *) echo "ABORT: ocsd is not running with the generated configuration" >&2; exit 3 ;;
+esac
 
-if ! curl -sf -m 2 "$BASE_URL/subscriber-info?imsi=999000000000999" \
-        | grep -q "999000000000999"; then
-    echo "ABORT: isolated ocsd is not reading $TEST_DB" >&2
+wait_listener() {
+    local pid="$1" port="$2"
+    for _ in $(seq 1 60); do
+        ss -ltnp 2>/dev/null | grep -q "127.0.0.1:$port .*pid=$pid," && return 0
+        sleep 0.2
+    done
+    return 1
+}
+
+wait_socket() {
+    local pid="$1" port="$2"
+    for _ in $(seq 1 60); do
+        ss -tnp 2>/dev/null | grep "pid=$pid," | grep -q "127.0.0.1:$port" && return 0
+        sleep 0.2
+    done
+    return 1
+}
+
+if ! wait_listener "$OCSD_PID" "$HTTP_PORT"; then
+    echo "ABORT: ocsd does not own the HTTP port $HTTP_PORT" >&2
+    exit 3
+fi
+if ! wait_listener "$OCSD_PID" "$FD_PORT"; then
+    echo "ABORT: ocsd does not own the Diameter port $FD_PORT" >&2
+    exit 3
+fi
+if ! wait_socket "$OCSD_PID" "$MONGO_PORT"; then
+    echo "ABORT: ocsd has no connection to the disposable MongoDB" >&2
+    exit 3
+fi
+peers="$(ss -tnp 2>/dev/null | grep "pid=$OCSD_PID," | awk '{print $5}' | \
+         grep -v '^127\.0\.0\.1:' | grep -v '^\[::1\]:' || true)"
+if [ -n "$peers" ]; then
+    echo "ABORT: ocsd has non-loopback peers:" >&2
+    echo "$peers" >&2
     exit 3
 fi
 
+# ── run marker ───────────────────────────────────────────────────────
+mongosh "$URI" --quiet --eval "
+    db.ocs_test_isolation.replaceOne(
+        { _id: '$RUN_ID' },
+        { _id: '$RUN_ID', db_path: '$DBPATH', workdir: '$WORK',
+          created_at: new Date().toISOString() },
+        { upsert: true });
+    db.ocs_subscribers.replaceOne(
+        { imsi: '$MARKER_IMSI' },
+        { imsi: '$MARKER_IMSI', msisdn: 'test', status: 'active',
+          plan_id: 'default_plan', apn_list: ['internet'],
+          test_run_id: '$RUN_ID' },
+        { upsert: true });
+" >/dev/null 2>&1
+
+if ! curl -sf -m 3 "$BASE_URL/subscriber-info?imsi=$MARKER_IMSI" | grep -q "$MARKER_IMSI"; then
+    echo "ABORT: isolated ocsd does not serve the run marker subscriber" >&2
+    exit 3
+fi
+
+# ── manifest (0600) ──────────────────────────────────────────────────
+MANIFEST="$WORK/isolation.json"
+python3 - "$MANIFEST" "$RUN_ID" "$WORK" "$TEST_DB" "$URI" "$DBPATH" \
+    "$MONGO_PID" "$MONGO_START" "$MONGO_PORT" "$BASE_URL" "$OCSD_PID" \
+    "$OCSD_START" "$IDENTITY" "$FD_PORT" "$MARKER_IMSI" "$OCSD" <<'PY'
+import hashlib, json, sys
+(path, run_id, work, db, uri, db_path, mongo_pid, mongo_start, mongo_port,
+ http, ocs_pid, ocs_start, identity, fd_port, marker_imsi, ocsd) = sys.argv[1:17]
+h = hashlib.sha256()
+with open(ocsd, "rb") as f:
+    for chunk in iter(lambda: f.read(1 << 20), b""):
+        h.update(chunk)
+doc = {
+    "run_id": run_id, "workdir": work, "db": db, "uri": uri,
+    "db_path": db_path, "mongo_pid": mongo_pid, "mongo_start": mongo_start,
+    "mongo_port": mongo_port, "http": http, "ocs_pid": ocs_pid,
+    "ocs_start": ocs_start, "ocs_yaml": work + "/ocs.yaml",
+    "ocs_conf": work + "/ocs.conf", "diameter_identity": identity,
+    "diameter_port": fd_port, "marker_imsi": marker_imsi,
+    "exe_sha256": h.hexdigest(),
+}
+with open(path, "w", encoding="utf-8") as f:
+    json.dump(doc, f, indent=2)
+PY
+chmod 600 "$MANIFEST"
+
 export OCS_TEST_MONGODB_URI="$URI"
 export OCS_TEST_OCS_HTTP="$BASE_URL"
-export OCS_TEST_ISOLATION_CONFIRMED=1
+export OCS_TEST_RUN_ID="$RUN_ID"
+export OCS_TEST_ISOLATION_MANIFEST="$MANIFEST"
+export OCS_TEST_ISOLATION_CONFIRMED="$RUN_ID"
 
-echo "isolated mongod: port=$MONGO_PORT db=$TEST_DB"
-echo "isolated ocsd:   pid=$OCSD_PID http=$BASE_URL diameter=127.0.0.1:$FD_PORT"
+echo "isolated run:    $RUN_ID"
+echo "isolated mongod: pid=$MONGO_PID port=$MONGO_PORT db=$TEST_DB"
+echo "isolated ocsd:   pid=$OCSD_PID http=127.0.0.1:$HTTP_PORT diameter=$IDENTITY:127.0.0.1:$FD_PORT"
 echo ""
 
 bash "$SCRIPT" "$@"
 rc=$?
-
 exit $rc

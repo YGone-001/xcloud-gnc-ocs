@@ -1,0 +1,99 @@
+#!/bin/bash
+# test-isolation-config.sh — the isolated daemon must run on generated
+# configuration only, with no inherited production identity, peers or paths.
+#
+# Run through run-recon-isolated.sh (needs the private daemon).
+
+set -euo pipefail
+
+HERE="$(cd "$(dirname "$0")" && pwd)"
+. "$HERE/lib/ocs-test-env.sh"
+ocs_test_env_require
+
+BASE="$(ocs_test_env_http)"
+MANIFEST="$OCS_TEST_ISOLATION_MANIFEST"
+YAML="$(python3 -c "import json,sys;print(json.load(open(sys.argv[1]))['ocs_yaml'])" "$MANIFEST")"
+CONF="$(python3 -c "import json,sys;print(json.load(open(sys.argv[1]))['ocs_conf'])" "$MANIFEST")"
+WORK="$(python3 -c "import json,sys;print(json.load(open(sys.argv[1]))['workdir'])" "$MANIFEST")"
+PID="$(python3 -c "import json,sys;print(json.load(open(sys.argv[1]))['ocs_pid'])" "$MANIFEST")"
+PROD_IP="10.10.0.139"
+
+PASS=0
+FAIL=0
+pass() { echo "PASS  $1"; PASS=$((PASS + 1)); }
+fail() { echo "FAIL  $1"; FAIL=$((FAIL + 1)); }
+
+[ -f "$YAML" ] && pass "generated OCS configuration exists" \
+               || fail "generated OCS configuration missing"
+[ -f "$CONF" ] && pass "generated freeDiameter configuration exists" \
+               || fail "generated freeDiameter configuration missing"
+
+grep -q "$OCS_TEST_MONGODB_URI" "$YAML" \
+    && pass "generated OCS config points at the disposable database" \
+    || fail "database URI missing from the generated config"
+grep -q "^Identity = \"ocs-test-" "$CONF" \
+    && pass "freeDiameter Identity is test-only" \
+    || fail "freeDiameter Identity is not test-only"
+grep -q "^Realm = \"test.localdomain\"" "$CONF" \
+    && pass "freeDiameter Realm is test-only" \
+    || fail "freeDiameter Realm is not test-only"
+grep -q '^ListenOn = "127.0.0.1"' "$CONF" \
+    && pass "freeDiameter listens on loopback only" \
+    || fail "freeDiameter listener is not loopback-only"
+grep -q "^SecPort = 0" "$CONF" \
+    && pass "secure port is explicitly disabled" \
+    || fail "secure port is not explicitly disabled"
+if grep -qi "ConnectPeer" "$CONF"; then
+    fail "generated configuration contains a Diameter peer"
+else
+    pass "generated configuration contains no Diameter peer"
+fi
+if grep -q "$PROD_IP" "$CONF" "$YAML"; then
+    fail "generated configuration references a production address"
+else
+    pass "generated configuration references no production address"
+fi
+if grep -E "^TLS_(Cred|CA)" "$CONF" | grep -vq "$WORK"; then
+    fail "TLS material is outside the run directory"
+else
+    pass "TLS material is private to the run"
+fi
+
+# Runtime: listeners owned by the daemon, no non-loopback TCP peers.
+ports="$(python3 -c "
+import json,sys
+d=json.load(open(sys.argv[1]))
+print(d['mongo_port'], d['diameter_port'], d['http'].rsplit(':',1)[1])
+" "$MANIFEST")"
+set -- $ports
+MONGO_PORT="$1"; FD_PORT="$2"; HTTP_PORT="$3"
+for p in "$FD_PORT" "$HTTP_PORT"; do
+    if ss -ltnp 2>/dev/null | grep -q "127.0.0.1:$p .*pid=$PID,"; then
+        pass "listener $p is owned by the isolated daemon"
+    else
+        fail "listener $p is not owned by the isolated daemon"
+    fi
+done
+if ss -tnp 2>/dev/null | grep "pid=$PID," | grep -q "127.0.0.1:$MONGO_PORT"; then
+    pass "daemon is connected to the disposable MongoDB"
+else
+    fail "daemon is not connected to the disposable MongoDB"
+fi
+peers="$(ss -tnp 2>/dev/null | grep "pid=$PID," | awk '{print $5}' | \
+         grep -v '^127\.0\.0\.1:' | grep -v '^\[::1\]:' || true)"
+if [ -z "$peers" ]; then
+    pass "daemon has no non-loopback peers"
+else
+    fail "daemon peers: $peers"
+fi
+
+# A verified environment must also accept fixture writes.
+if "$HERE/../../../build/src/ocs/ocs-recon-harness" isolation-probe >/dev/null 2>&1; then
+    pass "verified environment accepts a fixture write"
+else
+    fail "verified environment rejected a legitimate fixture write"
+fi
+
+echo ""
+echo "isolation config: passed=$PASS failed=$FAIL"
+[ "$FAIL" = "0" ] || exit 1

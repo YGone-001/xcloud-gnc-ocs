@@ -17,6 +17,7 @@ set -uo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/../../.." && pwd)"
 HARNESS="${OCS_HARNESS_BIN:-$ROOT/build/src/ocs/ocs-charging-harness}"
+. "$HERE/lib/ocs-test-manifest.sh"
 MONGOD_BIN="${MONGOD_BIN:-mongod}"
 TEST_DB="ocs_cross_process_test"
 
@@ -81,6 +82,8 @@ verify_isolation() {
         echo "ABORT: isolated mongod dbPath mismatch (expected $DBPATH, got '$reported')" >&2
         exit 3
     fi
+    ocs_test_manifest_write "mongodb://127.0.0.1:$PORT/$TEST_DB" \
+        "$TEST_DB" "$DBPATH" "$PORT" "$(cat "$PIDFILE")" "$DBPATH"
 }
 
 pass() { echo "PASS  $1"; PASS=$((PASS + 1)); }
@@ -110,8 +113,8 @@ if ! start_mongod 27200; then
 fi
 verify_isolation
 
-export OCS_TEST_MONGODB_URI="mongodb://127.0.0.1:$PORT/$TEST_DB"
-export OCS_TEST_ISOLATION_CONFIRMED=1
+# The manifest is written by verify_isolation() and refreshed after every
+# disposable-server restart, so the harness always sees the live instance.
 
 echo "== two independent processes, same CCR-E =="
 "$HARNESS" fixture-sms >/dev/null 2>&1 || { echo "ABORT: fixture failed" >&2; exit 2; }

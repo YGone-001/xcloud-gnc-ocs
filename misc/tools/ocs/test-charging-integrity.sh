@@ -20,6 +20,7 @@ set -uo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/../../.." && pwd)"
 HARNESS="${OCS_HARNESS_BIN:-$ROOT/build/src/ocs/ocs-charging-harness}"
+. "$HERE/lib/ocs-test-manifest.sh"
 MONGOD_BIN="${MONGOD_BIN:-mongod}"
 TEST_DB="ocs_integrity_test"
 
@@ -110,6 +111,8 @@ run_outage_case() {
         exit 2
     fi
     verify_isolation
+    ocs_test_manifest_write "mongodb://127.0.0.1:$PORT/$TEST_DB" \
+        "$TEST_DB" "$DBPATH" "$PORT" "$(cat "$PIDFILE")" "$DBPATH"
 }
 
 if [ ! -x "$HARNESS" ]; then
@@ -129,8 +132,8 @@ if ! start_mongod 27100; then
 fi
 verify_isolation
 
-export OCS_TEST_MONGODB_URI="mongodb://127.0.0.1:$PORT/$TEST_DB"
-export OCS_TEST_ISOLATION_CONFIRMED=1
+ocs_test_manifest_write "mongodb://127.0.0.1:$PORT/$TEST_DB" \
+    "$TEST_DB" "$DBPATH" "$PORT" "$(cat "$PIDFILE")" "$DBPATH"
 
 # The isolation guard itself must reject the production database name.
 guard_rc=0

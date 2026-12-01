@@ -114,12 +114,27 @@ jobs:
           ./misc/tools/ocs/test-repair-review-closure.sh
           ./misc/tools/ocs/test-scan-overlap.sh
 
+      - name: Isolation negative tests (decoy instances only)
+        run: ./misc/tools/ocs/test-isolation-negatives.sh
+
+      - name: Isolated daemon configuration and socket verification
+        run: ./misc/tools/ocs/run-recon-isolated.sh misc/tools/ocs/test-isolation-config.sh
+
+      - name: Production HTTP boundary regression
+        run: ./misc/tools/ocs/run-recon-isolated.sh misc/tools/ocs/test-http-boundary.sh
+
+      - name: Repair Engine actual C apply path
+        run: ./misc/tools/ocs/run-recon-isolated.sh misc/tools/ocs/test-repair-cas.sh
+
       - name: Reconciliation and repair suites (isolated OCS + MongoDB)
         run: |
           set -e
           for s in test-reconciliation.sh test-reconciliation-history.sh \
-                   test-reconciliation-global.sh test-repair-engine.sh \
-                   test-repair-review.sh; do
+                   test-reconciliation-global.sh test-reconciliation-deferred.sh \
+                   test-reconciliation-pagination.sh \
+                   test-reconciliation-stabilization.sh \
+                   test-reconciliation-gy-ccri.sh \
+                   test-repair-engine.sh test-repair-review.sh; do
             echo "=== $s"
             ./misc/tools/ocs/run-recon-isolated.sh "misc/tools/ocs/$s"
           done

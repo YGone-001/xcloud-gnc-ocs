@@ -131,7 +131,13 @@ int ocs_recon_history_update(const char *scan_id, bool scan_success,
  *   ?status=OPEN|RESOLVED  (filter by status, optional)
  *   ?imsi=<imsi>           (filter by IMSI, optional)
  *   ?limit=<n>             (max records, default 100)
- *   ?test_db=<name>        (test isolation)
+ *
+ * The database is fixed by configuration. There is no HTTP parameter that
+ * selects a database: a request carrying ?test_db=… is served from the
+ * configured database and the parameter is ignored.
+ *
+ * The *_db() variants below exist for C test code (ocs-recon-harness) and are
+ * never reached from an HTTP handler.
  */
 size_t ocs_dump_reconciliation_history(struct MHD_Connection *connection,
                                         char *buf, size_t buflen,

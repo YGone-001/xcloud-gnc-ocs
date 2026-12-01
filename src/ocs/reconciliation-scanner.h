@@ -181,11 +181,13 @@ size_t ocs_dump_reconciliation_scan(struct MHD_Connection *connection,
  *   ?imsi=<imsi>
  *   ?limit=<n>           (default 100, max 1000)
  *   ?cursor=<token>      (cursor for next page)
- *   ?test_db=<name>
  *
  * Detail query params:
  *   ?anomaly_id=<id>
- *   ?test_db=<name>
+ *
+ * The database is fixed by configuration; ?test_db=… is ignored. The test-only
+ * overlap endpoint that used to live at /reconciliation/scan-overlap-test has
+ * been removed — the guard is exercised by ocs-recon-harness scan-overlap.
  */
 size_t ocs_dump_reconciliation_anomalies(struct MHD_Connection *connection,
                                           char *buf, size_t buflen,

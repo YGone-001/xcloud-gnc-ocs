@@ -11,6 +11,9 @@ This document defines the safety model for repairing anomalies detected by the r
 - Production apply: DISABLED by default
 - Test environment: disposable MongoDB + private `ocsd`
   (`misc/tools/ocs/run-recon-isolated.sh`), synthetic IMSI `999000000000001`
+- Apply-path tests: `ocs-recon-harness repair-cas` calls the real
+  `ocs_repair_apply()` against a verified disposable database (guard rejection,
+  CAS mutation, duplicate claim, precondition change, eligibility matrix)
 
 ---
 
@@ -732,7 +735,8 @@ All production anomalies return `NO_SAFE_REPAIR` recommendation (no PROVEN evide
 | `?imsi=<imsi>` | Generate reviews for all anomalies of an IMSI |
 
 The endpoint always reads the databases configured in `ocs.yaml`. It accepts no
-parameter that changes the database target: `?test_db=…` is ignored. The
+parameter that changes the database target: `?test_db=…` is ignored (historical
+documentation that listed `?test_db=` here is obsolete). The
 synthetic review generator (`?synthetic=1`, `?action=`, `?confidence=`,
 `?exec_safety=`, `?app_mode=`, `?automatic_allowed=`, `?manual_allowed=`) is no
 longer routed over HTTP; it is exercised in-process by

@@ -24,6 +24,7 @@
 #include "ocs-context.h"
 #include "ocs-db.h"
 #include "ocs-sms-op.h"
+#include "ocs-harness-isolation.h"
 
 #undef OGS_LOG_DOMAIN
 #define OGS_LOG_DOMAIN __ocs_log_domain
@@ -2176,6 +2177,13 @@ int main(int argc, char **argv)
     rc = ocs_db_init();
     if (rc != OGS_OK) {
         fprintf(stderr, "harness: ocs_db_init failed\n");
+        return 2;
+    }
+
+    const char *iso_err = harness_iso_verify(
+            (mongoc_client_t *)ogs_mongoc()->client);
+    if (iso_err) {
+        fprintf(stderr, "harness: isolation check failed: %s\n", iso_err);
         return 2;
     }
 
