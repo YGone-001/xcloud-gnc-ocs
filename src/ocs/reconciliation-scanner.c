@@ -257,28 +257,6 @@ int ocs_reconcile_global_scan(ocs_recon_scan_result_t *result,
     scan_in_progress = true;
     ogs_thread_mutex_unlock(&scan_lock);
 
-    /* Test-only: signal that scan lock is held (for concurrency tests) */
-    {
-        FILE *f = fopen("/tmp/ocs_test_scan_lock_held", "w");
-        if (f) { fprintf(f, "1\n"); fclose(f); }
-    }
-
-    /* Test-only delay: /tmp/ocs_test_scan_delay_ms file.
-     * Used by test-scan-overlap.sh to hold the scan lock long enough
-     * for a concurrent attempt to observe the overlap rejection.
-     * File contains delay in milliseconds. Removed after test. */
-    {
-        FILE *f = fopen("/tmp/ocs_test_scan_delay_ms", "r");
-        if (f) {
-            int delay_ms = 0;
-            if (fscanf(f, "%d", &delay_ms) == 1 && delay_ms > 0) {
-                ogs_info("[scanner] TEST: holding scan lock for %d ms", delay_ms);
-                ogs_msleep(delay_ms);
-            }
-            fclose(f);
-        }
-    }
-
     memset(result, 0, sizeof(*result));
 
     clock_gettime(CLOCK_MONOTONIC, &ts_start);
@@ -424,9 +402,6 @@ int ocs_reconcile_global_scan(ocs_recon_scan_result_t *result,
     ogs_info("[scanner] %s Scan lock released (overlap guard cleared)",
              result->scan_id);
     ogs_thread_mutex_unlock(&scan_lock);
-
-    /* Test-only: signal that scan lock is released */
-    unlink("/tmp/ocs_test_scan_lock_held");
 
     /* Increment completed scans metric */
     ocs_metrics_inst_global_inc(OCS_METR_GLOB_CTR_RECONCILIATION_GLOBAL_SCANS);
@@ -1044,6 +1019,9 @@ size_t ocs_dump_reconciliation_scan(struct MHD_Connection *connection,
  *
  * This mock exercises the identical guard logic.
  */
+/* Delay used by the mock workers; set by ocs_recon_scanner_test_overlap(). */
+static int mock_scan_delay_ms;
+
 typedef struct {
     int thread_id;
     int rv;             /* OGS_OK if scan ran, OGS_ERROR if rejected */
@@ -1075,16 +1053,11 @@ static void *test_mock_scan_worker(void *arg)
     snprintf(w->scan_id, sizeof(w->scan_id), "test-scan-%d", w->thread_id);
     w->actual_execs = 1;
 
-    /* Read delay file to hold lock long enough for overlap test */
-    FILE *f = fopen("/tmp/ocs_test_scan_delay_ms", "r");
-    if (f) {
-        int delay_ms = 0;
-        if (fscanf(f, "%d", &delay_ms) == 1 && delay_ms > 0) {
-            ogs_info("[test] Worker %d: holding lock for %d ms",
-                     w->thread_id, delay_ms);
-            ogs_msleep(delay_ms);
-        }
-        fclose(f);
+    /* Hold the lock long enough for the concurrent attempt to observe it */
+    if (mock_scan_delay_ms > 0) {
+        ogs_info("[test] Worker %d: holding lock for %d ms",
+                 w->thread_id, mock_scan_delay_ms);
+        ogs_msleep(mock_scan_delay_ms);
     }
 
     /* ── Release lock ── */
@@ -1107,14 +1080,9 @@ int ocs_recon_scanner_test_overlap(int delay_ms)
                        wC = {.thread_id = 3};
     int pass = 0, fail = 0;
 
-    /* Write delay file */
-    FILE *f = fopen("/tmp/ocs_test_scan_delay_ms", "w");
-    if (!f) {
-        ogs_error("[test] Cannot write delay file");
+    if (delay_ms < 0)
         return -1;
-    }
-    fprintf(f, "%d\n", delay_ms);
-    fclose(f);
+    mock_scan_delay_ms = delay_ms;
 
     ogs_info("[test] Starting concurrent scan overlap test (delay=%d ms)",
              delay_ms);
@@ -1136,8 +1104,7 @@ int ocs_recon_scanner_test_overlap(int delay_ms)
     pthread_create(&tC, NULL, test_mock_scan_worker, &wC);
     pthread_join(tC, NULL);
 
-    /* Cleanup */
-    unlink("/tmp/ocs_test_scan_delay_ms");
+    mock_scan_delay_ms = 0;
 
     /* ── Assertion A: Worker A ran and completed ── */
     ogs_info("[test] Worker A: rv=%d success=%d scan_id=%s execs=%d",
@@ -1198,48 +1165,6 @@ int ocs_recon_scanner_test_overlap(int delay_ms)
     ogs_info("[test] Concurrent scan overlap test: PASS=%d FAIL=%d", pass, fail);
 
     return (fail == 0) ? 0 : 1;
-}
-
-/*
- * HTTP endpoint: GET /reconciliation/scan-overlap-test
- *
- * Runs the concurrent scan overlap test and returns JSON results.
- * Test-only endpoint — not for production use.
- */
-size_t ocs_dump_scan_overlap_test(struct MHD_Connection *connection,
-                                   char *buf, size_t buflen,
-                                   size_t page, size_t page_size)
-{
-    if (!buf || buflen == 0) return 0;
-
-    int delay_ms = 5000; /* default delay */
-
-    /* Check for ?delay=N parameter */
-    const char *delay_str = MHD_lookup_connection_value(
-            connection, MHD_GET_ARGUMENT_KIND, "delay");
-    if (delay_str) {
-        int d = atoi(delay_str);
-        if (d > 0 && d <= 30000) delay_ms = d;
-    }
-
-    int rv = ocs_recon_scanner_test_overlap(delay_ms);
-
-    /* Build JSON response */
-    char json[512];
-    snprintf(json, sizeof(json),
-             "{\"test\":\"scan_overlap\","
-             "\"delay_ms\":%d,"
-             "\"result\":\"%s\","
-             "\"pass\":%s}",
-             delay_ms,
-             rv == 0 ? "PASS" : "FAIL",
-             rv == 0 ? "true" : "false");
-
-    size_t len = strlen(json);
-    if (len >= buflen) len = buflen - 1;
-    memcpy(buf, json, len);
-    buf[len] = '\0';
-    return len;
 }
 
 /* ────────────────────────────────────────────────────────────────────

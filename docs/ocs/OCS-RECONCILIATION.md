@@ -407,14 +407,18 @@ curl -s "http://127.0.0.17:9090/reconciliation" | jq .
 
 ### Test Data Isolation
 
-Reconciliation test scripts run against the production DB `xcloud` and isolate
-fixtures by dedicated test IMSI prefixes (e.g. `99999000000200*`) and session_id
-prefixes. Cleanup deletes only those prefixed documents via `deleteMany`
-(trap EXIT); no test database is created or dropped.
+Reconciliation test scripts no longer touch the production DB. They run through
+`misc/tools/ocs/run-recon-isolated.sh`, which starts a disposable `mongod`
+(random loopback port, temporary `dbPath` verified through `getCmdLineOpts`)
+plus a private `ocsd` on its own metrics and Diameter ports, then exports
+`OCS_TEST_MONGODB_URI`, `OCS_TEST_OCS_HTTP` and `OCS_TEST_ISOLATION_CONFIRMED`.
+Fixtures still use dedicated IMSI prefixes (`99999000000200*`) inside that
+throw-away database.
 
-`GET /reconciliation` does **not** accept `?test_db=` — it always queries the
-production DB. The `test_db` parameter is honored only by the repair-review
-endpoint (synthetic plan testing).
+No reconciliation endpoint accepts a database selector: `?test_db=` is ignored
+by `/reconciliation`, `/reconciliation/scan`, `/reconciliation/anomalies`,
+`/reconciliation/history` and `/repair-review`. The internal `_db` variants of
+the scanner and history APIs remain available to C test code only.
 
 ## Anomaly History Lifecycle
 

@@ -90,6 +90,9 @@ jobs:
       - name: Build charging integrity harness
         run: ninja -C build src/ocs/ocs-charging-harness
 
+      - name: Build reconciliation harness
+        run: ninja -C build src/ocs/ocs-recon-harness
+
       - name: Charging integrity suite (isolated disposable MongoDB)
         run: ./misc/tools/ocs/test-charging-integrity.sh
 
@@ -104,6 +107,21 @@ jobs:
                    test-cross-path-concurrency.sh; do
             echo "=== $s"
             ./misc/tools/ocs/run-legacy-isolated.sh "misc/tools/ocs/$s"
+          done
+
+      - name: Reconciliation harness (review closure, scan overlap)
+        run: |
+          ./misc/tools/ocs/test-repair-review-closure.sh
+          ./misc/tools/ocs/test-scan-overlap.sh
+
+      - name: Reconciliation and repair suites (isolated OCS + MongoDB)
+        run: |
+          set -e
+          for s in test-reconciliation.sh test-reconciliation-history.sh \
+                   test-reconciliation-global.sh test-repair-engine.sh \
+                   test-repair-review.sh; do
+            echo "=== $s"
+            ./misc/tools/ocs/run-recon-isolated.sh "misc/tools/ocs/$s"
           done
 
       - name: Show build metadata

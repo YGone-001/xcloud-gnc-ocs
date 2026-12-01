@@ -138,3 +138,18 @@ executable('ocs-charging-harness',
                  '-Wl,--as-needed'],
     build_by_default : false,
     install : false)
+
+# Reconciliation / repair-review harness: replaces the test-only HTTP
+# facilities that used to sit on the production port (synthetic review and
+# scan-overlap test). Development and CI only.
+# Build with: ninja -C build ocs-recon-harness
+executable('ocs-recon-harness',
+    sources : files('../../misc/tools/ocs/harness/ocs-recon-harness.c'),
+    include_directories : [srcinc, lic_inc],
+    c_args : lic_c_args,
+    dependencies : [libocs_dep],
+    link_args : ['-Wl,--no-as-needed',
+                 libproto.full_path(),
+                 '-Wl,--as-needed'],
+    build_by_default : false,
+    install : false)

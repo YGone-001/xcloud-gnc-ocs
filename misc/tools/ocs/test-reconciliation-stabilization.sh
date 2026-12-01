@@ -16,8 +16,12 @@
 
 set -euo pipefail
 
-BASE_URL="http://127.0.0.17:9090"
-DB="xcloud"
+HERE="$(cd "$(dirname "$0")" && pwd)"
+. "$HERE/lib/ocs-test-env.sh"
+ocs_test_env_require
+
+BASE_URL="$(ocs_test_env_http)"
+DB="$(ocs_test_env_dbname "$OCS_TEST_MONGODB_URI")"
 
 PASS=0
 FAIL=0
@@ -26,7 +30,7 @@ TOTAL=0
 pass() { PASS=$((PASS + 1)); TOTAL=$((TOTAL + 1)); echo "  PASS $1"; }
 fail() { FAIL=$((FAIL + 1)); TOTAL=$((TOTAL + 1)); echo "  FAIL $1: $2"; }
 
-mongo_cmd() { mongosh --quiet --eval "$1" "$DB" 2>/dev/null; }
+mongo_cmd() { mongosh "$OCS_TEST_MONGODB_URI" --quiet --eval "$1" 2>/dev/null; }
 cleanup() {
     echo "[cleanup] Deleting test documents from $DB"
     for prefix in S1_AGE60_SUB S1_AGE10M_SUB S1_AGE2H_SUB S1_AGE2D_SUB S2_MISMATCH01 S3_TERMINAL01; do

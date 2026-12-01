@@ -7,7 +7,7 @@
 #
 # Prerequisites:
 #   - OCS daemon running (or at least MongoDB accessible)
-#   - Test database "xcloud_test_repair" exists
+#   - OCS_TEST_MONGODB_URI points at a disposable test database
 #
 # Usage:
 #   bash misc/tools/test-repair-engine.sh
@@ -15,8 +15,12 @@
 
 set -euo pipefail
 
+HERE="$(cd "$(dirname "$0")" && pwd)"
+. "$HERE/lib/ocs-test-env.sh"
+ocs_test_env_require
+
 MONGO="${MONGO:-mongosh}"
-TEST_DB="xcloud_test_repair"
+TEST_DB="$(ocs_test_env_dbname "$OCS_TEST_MONGODB_URI")"
 TEST_IMSI="999000000000001"
 PROD_IMSIS="417010000000001 417010000000002 417010000000003 417010000000012"
 
@@ -61,7 +65,7 @@ assert_not_contains() {
 }
 
 mongo_eval() {
-    $MONGO --quiet "$TEST_DB" --eval "$1" 2>/dev/null
+    $MONGO --quiet "$OCS_TEST_MONGODB_URI" --eval "$1" 2>/dev/null
 }
 
 cleanup() {
@@ -88,7 +92,7 @@ echo ""
 # Ensure test DB exists and create unique index
 mongo_eval "db.ocs_balances.insertOne({_id: 'test_ping', ping: 1})"
 mongo_eval "db.ocs_balances.deleteOne({_id: 'test_ping'})"
-mongo_eval "db.ocs_repair_operations.dropIndexes()"
+mongo_eval "try { db.ocs_repair_operations.dropIndexes() } catch (e) {}"
 mongo_eval "db.ocs_repair_operations.createIndex({repair_operation_id: 1}, {unique: true})"
 
 cleanup

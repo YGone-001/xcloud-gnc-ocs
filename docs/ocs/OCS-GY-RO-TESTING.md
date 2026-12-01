@@ -2324,9 +2324,9 @@ curl -s "http://127.0.0.17:9090/metrics" | grep ocs_reconciliation
 
 ### 22.7 测试数据隔离
 
-所有 Reconciliation fixture 测试直接使用生产库 `xcloud`，通过专用测试 IMSI 前缀（`99999000000200*`）与生产用户隔离。测试不创建独立测试数据库，也没有 `RECON_TEST_DB` 之类的环境变量覆盖。
+所有 Reconciliation fixture 测试通过 `misc/tools/ocs/run-recon-isolated.sh` 运行：脚本启动一次性 `mongod`（随机 loopback 端口、临时 dbPath、经 `getCmdLineOpts` 校验）与私有 `ocsd`（独立 metrics 端口与 Diameter 端口），导出 `OCS_TEST_MONGODB_URI`、`OCS_TEST_OCS_HTTP`、`OCS_TEST_ISOLATION_CONFIRMED` 后再执行测试。测试只写这个一次性库，不再对生产库 `xcloud` 造数或清理。
 
-`GET /reconciliation` 不支持 `?test_db=` 参数（始终查询生产库）；`test_db` 仅 repair-review 端点在 synthetic 测试时使用。
+所有 Reconciliation / Repair HTTP 接口均不接受数据库选择参数：`?test_db=` 会被忽略，数据库由 `ocs.yaml` 固定。synthetic 评审已迁移到 `ocs-recon-harness review-closure`，不再有 HTTP 入口。
 
 **运行测试：**
 ```bash

@@ -5,10 +5,15 @@
 
 set -uo pipefail
 
-DB="xcloud"
-MONGO="mongosh $DB --quiet --eval"
+HERE="$(cd "$(dirname "$0")" && pwd)"
+. "$HERE/lib/ocs-test-env.sh"
+ocs_test_env_require
+
+
+DB="$(ocs_test_env_dbname "$OCS_TEST_MONGODB_URI")"
+MONGO="mongosh \"$OCS_TEST_MONGODB_URI\" --quiet --eval"
 IMSI_PREFIX="99999000000300"
-OCS_HTTP="http://127.0.0.17:9090"
+OCS_HTTP="$(ocs_test_env_http)"
 
 RED='\033[0;31m'
 GREEN='\033[0;32m'

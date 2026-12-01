@@ -20,9 +20,14 @@
 #
 
 set -uo pipefail
+
+HERE="$(cd "$(dirname "$0")" && pwd)"
+. "$HERE/lib/ocs-test-env.sh"
+ocs_test_env_require
+
 PASS_COUNT=0
 FAIL_COUNT=0
-OCS_URL="${OCS_URL:-http://127.0.0.17:9090}"
+OCS_URL="$(ocs_test_env_http)"
 
 pass() {
     echo "PASS: $1"
@@ -55,8 +60,38 @@ echo "════════════════════════�
 echo " Repair Review Test Suite (Phase 34.7)"
 echo "═══════════════════════════════════════════════"
 
+# Fixture: one anomaly that has no safe repair, so the review path has data.
+# It is written to the disposable test database only.
+mongosh "$OCS_TEST_MONGODB_URI" --quiet --eval '
+    db.ocs_reconciliation_anomalies.updateOne(
+        { anomaly_id: "review-test-anomaly" },
+        { $set: {
+            anomaly_id: "review-test-anomaly",
+            type: 37,
+            severity_base: 3,
+            severity_effective: 3,
+            stabilization_state: 0,
+            imsi: "999000000000902",
+            session_id: "",
+            reservation_id: "",
+            extra_key: "",
+            status: 0,
+            age_seconds: 60,
+            first_seen_at: "2026-12-01T00:00:00Z",
+            last_seen_at: "2026-12-01T00:01:00Z",
+            observation_count: 2,
+            consecutive_scans: 2,
+            resolution_missing_scans: 0,
+            resolved_at: "",
+            reopened_count: 0,
+            first_scan_id: "s1",
+            last_scan_id: "s2"
+        } },
+        { upsert: true });
+' >/dev/null 2>&1
+
 # Wait for OCS to be ready
-sleep 2
+sleep 1
 
 # R1: Review generates from a real anomaly
 echo ""

@@ -14,8 +14,13 @@
 
 set -euo pipefail
 
+HERE="$(cd "$(dirname "$0")" && pwd)"
+. "$HERE/lib/ocs-test-env.sh"
+ocs_test_env_require
+
+
 MONGO="mongosh --quiet"
-DB="xcloud"
+DB="$(ocs_test_env_dbname "$OCS_TEST_MONGODB_URI")"
 PREFIX="99999000000700"
 PASS=0
 FAIL=0
@@ -30,7 +35,7 @@ cleanup() {
     db.ocs_sessions.deleteMany({session_id: /^test-re-/});
     db.ocs_reservations.deleteMany({session_id: /^test-re-/});
     db.ocs_usage_records.deleteMany({session_id: /^test-re-/});
-    " $DB 2>/dev/null || true
+    " "$OCS_TEST_MONGODB_URI" 2>/dev/null || true
 }
 
 setup_subscriber() {
@@ -47,7 +52,7 @@ setup_subscriber() {
         voice_total: NumberLong($voice_total), voice_used: NumberLong($voice_used), voice_reserved: NumberLong($voice_reserved), voice_available: NumberLong($voice_available),
         version: 1
     }}, {upsert: true});
-    " $DB
+    " "$OCS_TEST_MONGODB_URI"
 }
 
 get_balance() {
@@ -57,7 +62,7 @@ get_balance() {
     var d = db.ocs_balances.findOne({imsi: '$imsi'});
     if (d && d.$field !== undefined) print(d.$field.toString());
     else print('0');
-    " $DB
+    " "$OCS_TEST_MONGODB_URI"
 }
 
 # ============================================================
@@ -100,14 +105,14 @@ for i in $(seq 1 20); do
         service_identifier: NumberLong(0), tariff_rule_id: '',
         started_at: '2026-08-07T00:00:00Z', last_update_at: '2026-08-07T00:00:00Z'
     });
-    " $DB
+    " "$OCS_TEST_MONGODB_URI"
 
     # Gap check: voice_reserved should equal SUM(active current_reservation)
     bal_reserved=$(get_balance "$IMSI" voice_reserved)
     active_sum=$($MONGO --eval "
     var result = db.ocs_sessions.aggregate([{\$match: {imsi: '$IMSI', state: 'active', interface_type: 'ro'}}, {\$group: {_id: null, total: {\$sum: '\$current_reservation'}}}]).toArray();
     print(result.length > 0 ? result[0].total.toString() : '0');
-    " $DB)
+    " "$OCS_TEST_MONGODB_URI")
 
     if [ "$bal_reserved" != "$active_sum" ]; then
         false_reject=$((false_reject+1))
@@ -128,7 +133,7 @@ fi
 active_sum=$($MONGO --eval "
 var result = db.ocs_sessions.aggregate([{\$match: {imsi: '$IMSI', state: 'active', interface_type: 'ro'}}, {\$group: {_id: null, total: {\$sum: '\$current_reservation'}}}]).toArray();
 print(result.length > 0 ? result[0].total.toString() : '0');
-" $DB)
+" "$OCS_TEST_MONGODB_URI")
 gap=$((bal_reserved - active_sum))
 if [ "$gap" -eq 0 ]; then
     pass "Gate 0A: no reservation gap (reserved=$bal_reserved active_sum=$active_sum)"
@@ -160,7 +165,7 @@ for proImsi in 417010000000001 417010000000002 417010000000003 417010000000012; 
               ' active_ro_sessions=' + sessions.length +
               ' sum_current_reservation=' + sum);
     }
-    " $DB)
+    " "$OCS_TEST_MONGODB_URI")
     echo "  $result"
 done
 pass "Gate 0B: production IMSI inventory complete (read-only)"
@@ -183,13 +188,13 @@ db.ocs_sessions.insertOne({
     service_identifier: NumberLong(0), tariff_rule_id: '',
     started_at: '2026-08-07T00:00:00Z', last_update_at: '2026-08-07T00:00:00Z'
 });
-" $DB
+" "$OCS_TEST_MONGODB_URI"
 # RV1 should detect: voice_reserved(120) != SUM(60) = 60
 bal_reserved=$(get_balance "$IMSI" voice_reserved)
 active_sum=$($MONGO --eval "
 var result = db.ocs_sessions.aggregate([{\$match: {imsi: '$IMSI', state: 'active', interface_type: 'ro'}}, {\$group: {_id: null, total: {\$sum: '\$current_reservation'}}}]).toArray();
 print(result.length > 0 ? result[0].total.toString() : '0');
-" $DB)
+" "$OCS_TEST_MONGODB_URI")
 if [ "$bal_reserved" != "$active_sum" ]; then
     pass "RV1 fixture: mismatch detected (reserved=$bal_reserved active_sum=$active_sum)"
 else
@@ -210,9 +215,9 @@ db.ocs_reservations.insertOne({
     validity_time: 300, final_unit: false, final_unit_action: 0,
     created_at: '2026-08-07T00:00:00Z', updated_at: '2026-08-07T00:00:00Z'
 });
-" $DB
-resv_count=$($MONGO --eval "print(db.ocs_reservations.countDocuments({session_id: 'test-re-rv4'}));" $DB)
-sess_count=$($MONGO --eval "print(db.ocs_sessions.countDocuments({session_id: 'test-re-rv4'}));" $DB)
+" "$OCS_TEST_MONGODB_URI"
+resv_count=$($MONGO --eval "print(db.ocs_reservations.countDocuments({session_id: 'test-re-rv4'}));" "$OCS_TEST_MONGODB_URI")
+sess_count=$($MONGO --eval "print(db.ocs_sessions.countDocuments({session_id: 'test-re-rv4'}));" "$OCS_TEST_MONGODB_URI")
 if [ "$resv_count" = "1" ] && [ "$sess_count" = "0" ]; then
     pass "RV4 fixture: reservation=1, session=0"
 else
@@ -242,9 +247,9 @@ db.ocs_usage_records.insertOne({
     charging_type: 'voice_time',
     created_at: new Date()
 });
-" $DB
-sess_state=$($MONGO --eval "var d = db.ocs_sessions.findOne({session_id: 'test-re-rv7'}); print(d ? d.state : 'MISSING');" $DB)
-term_count=$($MONGO --eval "print(db.ocs_usage_records.countDocuments({session_id: 'test-re-rv7', cc_request_type: 3}));" $DB)
+" "$OCS_TEST_MONGODB_URI"
+sess_state=$($MONGO --eval "var d = db.ocs_sessions.findOne({session_id: 'test-re-rv7'}); print(d ? d.state : 'MISSING');" "$OCS_TEST_MONGODB_URI")
+term_count=$($MONGO --eval "print(db.ocs_usage_records.countDocuments({session_id: 'test-re-rv7', cc_request_type: 3}));" "$OCS_TEST_MONGODB_URI")
 # Note: cc_request_type 3 = TERMINATION (integer), but our check compares string "TERMINATION"
 # The usage record stores integer cc_request_type, but the recon reads it as string from BSON
 # Actually the recon reads cc_request_type as UTF8 string. The usage insert stores it as int32.
@@ -272,9 +277,9 @@ db.ocs_sessions.insertOne({
     started_at: '2026-08-07T00:00:00Z', last_update_at: '2026-08-07T00:00:00Z',
     closed_at: '2026-08-07T01:00:00Z'
 });
-" $DB
-sess_state=$($MONGO --eval "var d = db.ocs_sessions.findOne({session_id: 'test-re-rv8'}); print(d ? d.state : 'MISSING');" $DB)
-term_count=$($MONGO --eval "print(db.ocs_usage_records.countDocuments({session_id: 'test-re-rv8', cc_request_type: 'TERMINATION'}));" $DB)
+" "$OCS_TEST_MONGODB_URI"
+sess_state=$($MONGO --eval "var d = db.ocs_sessions.findOne({session_id: 'test-re-rv8'}); print(d ? d.state : 'MISSING');" "$OCS_TEST_MONGODB_URI")
+term_count=$($MONGO --eval "print(db.ocs_usage_records.countDocuments({session_id: 'test-re-rv8', cc_request_type: 'TERMINATION'}));" "$OCS_TEST_MONGODB_URI")
 if [ "$sess_state" = "closed" ] && [ "$term_count" = "0" ]; then
     pass "RV8 fixture: closed session, no TERM usage"
 else
@@ -330,7 +335,7 @@ for proImsi in 417010000000001 417010000000002 417010000000003 417010000000012; 
               ' voice_usage_sum=' + voiceUsage +
               ' active_ro_sessions=' + activeRo);
     }
-    " $DB)
+    " "$OCS_TEST_MONGODB_URI")
     echo "  $result"
 done
 pass "Production analysis: read-only complete"

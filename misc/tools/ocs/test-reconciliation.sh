@@ -1,12 +1,18 @@
 #!/bin/bash
-# test-reconciliation.sh — Phase 34.1.2 Reconciliation Anomaly Detection Tests
-# Uses production DB: xcloud
-# REUSES production ocsd (no test process).
+# test-reconciliation.sh — Reconciliation anomaly detection tests
+#
+# Runs against an isolated OCS + database, never the production deployment.
+# Use misc/tools/ocs/run-recon-isolated.sh, which provisions a disposable
+# mongod and a private ocsd and exports the variables required below.
 
 set -euo pipefail
 
-OCS_HTTP="http://127.0.0.17:9090"
-DB="xcloud"
+HERE="$(cd "$(dirname "$0")" && pwd)"
+. "$HERE/lib/ocs-test-env.sh"
+ocs_test_env_require
+
+OCS_HTTP="$(ocs_test_env_http)"
+DB="$(ocs_test_env_dbname "$OCS_TEST_MONGODB_URI")"
 TEST_IMSI_PREFIX="99999000000200"
 PASS=0
 FAIL=0
@@ -23,14 +29,14 @@ pass() { echo -e "${GREEN}[PASS]${NC} $*"; PASS=$((PASS+1)); TOTAL=$((TOTAL+1));
 fail() { echo -e "${RED}[FAIL]${NC} $*"; FAIL=$((FAIL+1)); TOTAL=$((TOTAL+1)); }
 
 mongo_cmd() {
-    mongosh "$DB" --quiet --eval "$1" 2>/dev/null
+    mongosh "$OCS_TEST_MONGODB_URI" --quiet --eval "$1" 2>/dev/null
 }
 
 cleanup() {
     log "Deleting test documents from $DB"
     for prefix in "$TEST_IMSI_PREFIX"; do
         for coll in ocs_subscribers ocs_balances ocs_sessions ocs_reservations ocs_usage_records ocs_events ocs_reconciliation_anomalies; do
-            mongosh "$DB" --quiet --eval "db.${coll}.deleteMany({imsi:/^${prefix}/})" 2>/dev/null || true
+            mongosh "$OCS_TEST_MONGODB_URI" --quiet --eval "db.${coll}.deleteMany({imsi:/^${prefix}/})" 2>/dev/null || true
         done
     done
     log "Cleanup complete."

@@ -9,7 +9,8 @@ This document defines the safety model for repairing anomalies detected by the r
 **Repair engine:** `src/ocs/repair-engine.c` / `repair-engine.h`
 - CAS single-document apply only
 - Production apply: DISABLED by default
-- Test DB: `xcloud_test_repair` with synthetic IMSI `999000000000001`
+- Test environment: disposable MongoDB + private `ocsd`
+  (`misc/tools/ocs/run-recon-isolated.sh`), synthetic IMSI `999000000000001`
 
 ---
 
@@ -729,14 +730,13 @@ All production anomalies return `NO_SAFE_REPAIR` recommendation (no PROVEN evide
 |-----------|-------------|
 | `?anomaly-id=<id>` | Generate review for specific anomaly |
 | `?imsi=<imsi>` | Generate reviews for all anomalies of an IMSI |
-| `?test_db=<name>` | Override DB for anomaly lookup (test isolation) |
-| `?synthetic=1` | Bypass anomaly lookup, test recommendation logic directly |
-| `?action=<type>` | Synthetic: BALANCE_DELTA, SESSION_STATE, RESERVATION_STATE, NO_SAFE_REPAIR, METADATA_ONLY |
-| `?confidence=<level>` | Synthetic: PROVEN, HIGH, AMBIGUOUS, UNSAFE |
-| `?exec_safety=<level>` | Synthetic: SAFE_AUTO, SAFE_MANUAL, NOT_SAFE |
-| `?app_mode=<mode>` | Synthetic: CAS_SINGLE |
-| `?automatic_allowed=true` | Synthetic: enable automatic path |
-| `?manual_allowed=true` | Synthetic: enable manual path |
+
+The endpoint always reads the databases configured in `ocs.yaml`. It accepts no
+parameter that changes the database target: `?test_db=…` is ignored. The
+synthetic review generator (`?synthetic=1`, `?action=`, `?confidence=`,
+`?exec_safety=`, `?app_mode=`, `?automatic_allowed=`, `?manual_allowed=`) is no
+longer routed over HTTP; it is exercised in-process by
+`ocs-recon-harness review-closure` (see `test-repair-review-closure.sh`).
 
 **CLI:** `misc/tools/ocs/ocs-repair-review.sh`
 

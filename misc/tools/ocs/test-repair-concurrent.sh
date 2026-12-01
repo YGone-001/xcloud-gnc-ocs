@@ -11,8 +11,12 @@
 
 set -euo pipefail
 
+HERE="$(cd "$(dirname "$0")" && pwd)"
+. "$HERE/lib/ocs-test-env.sh"
+ocs_test_env_require
+
 MONGO="${MONGO:-mongosh}"
-TEST_DB="xcloud_test_repair"
+TEST_DB="$(ocs_test_env_dbname "$OCS_TEST_MONGODB_URI")"
 TEST_IMSI="999000000000002"
 ROUNDS=20
 
@@ -33,7 +37,7 @@ assert_eq() {
 }
 
 mongo_eval() {
-    $MONGO --quiet "$TEST_DB" --eval "$1" 2>/dev/null
+    $MONGO --quiet "$OCS_TEST_MONGODB_URI" --eval "$1" 2>/dev/null
 }
 
 cleanup() {

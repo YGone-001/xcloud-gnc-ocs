@@ -13,7 +13,12 @@
 
 set -uo pipefail
 
-MONGO="mongosh --quiet --norc xcloud 2>/dev/null"
+HERE="$(cd "$(dirname "$0")" && pwd)"
+. "$HERE/lib/ocs-test-env.sh"
+ocs_test_env_require
+
+
+MONGO="mongosh --quiet --norc \"$OCS_TEST_MONGODB_URI\" 2>/dev/null"
 SESSION_ID="test-sess-lock-$(date +%s)-$$"
 IMSI="001010000990001"
 APN="internet"

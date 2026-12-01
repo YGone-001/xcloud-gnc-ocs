@@ -54,3 +54,20 @@ ocs_test_env_require() {
         ocs_test_env_die "OCS_TEST_ISOLATION_CONFIRMED is not set (disposable instance not verified)"
     fi
 }
+
+# Return the HTTP base URL of the isolated OCS instance, or abort.
+# The URL must be loopback: a remote host would be a shared deployment.
+ocs_test_env_http() {
+    local url
+    url="$(printenv OCS_TEST_OCS_HTTP 2>/dev/null || true)"
+    if [ -z "$url" ]; then
+        ocs_test_env_die "OCS_TEST_OCS_HTTP is not set (use run-recon-isolated.sh)"
+    fi
+    case "$url" in
+        http://127.0.0.1:*|http://localhost:*|http://[::1]:*) ;;
+        *)
+            ocs_test_env_die "OCS_TEST_OCS_HTTP must point at a loopback host, got '$url'"
+            ;;
+    esac
+    printf '%s' "$url"
+}

@@ -127,9 +127,6 @@ int ocs_initialize(void)
     ogs_metrics_register_custom_ep_conn(ocs_dump_tariff_check, "/tariff-check");
     ogs_metrics_register_custom_ep_conn(ocs_dump_repair_review, "/repair-review");
 
-    /* Test-only: concurrent scan overlap test endpoint */
-    ogs_metrics_register_custom_ep_conn(ocs_dump_scan_overlap_test, "/reconciliation/scan-overlap-test");
-
 
     /* Session lifecycle: init config and register endpoint */
     ocs_session_lifecycle_init();

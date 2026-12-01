@@ -12,8 +12,12 @@
 
 set -euo pipefail
 
-BASE_URL="http://127.0.0.17:9090"
-DB="xcloud"
+HERE="$(cd "$(dirname "$0")" && pwd)"
+. "$HERE/lib/ocs-test-env.sh"
+ocs_test_env_require
+
+BASE_URL="$(ocs_test_env_http)"
+DB="$(ocs_test_env_dbname "$OCS_TEST_MONGODB_URI")"
 
 PASS=0
 FAIL=0
@@ -22,7 +26,7 @@ TOTAL=0
 pass() { PASS=$((PASS + 1)); TOTAL=$((TOTAL + 1)); echo "  PASS $1"; }
 fail() { FAIL=$((FAIL + 1)); TOTAL=$((TOTAL + 1)); echo "  FAIL $1: $2"; }
 
-mongo_cmd() { mongosh --quiet --eval "$1" "$DB" 2>/dev/null; }
+mongo_cmd() { mongosh "$OCS_TEST_MONGODB_URI" --quiet --eval "$1" 2>/dev/null; }
 cleanup() {
     echo "[cleanup] Deleting test documents from $DB"
     for prefix in PAGE_SUB_ OVERLAP_ SUMMARY_ DETAIL_ FILTER_; do
@@ -187,7 +191,7 @@ else
 fi
 
 # Verify skipped metric endpoint is reachable (metric may be 0 if no overlap occurred)
-SKIPPED=$(curl -s http://127.0.0.17:9090/metrics 2>/dev/null | grep "ocs_reconciliation_global_scan_skipped_total" | awk '{print $2}' || echo "0")
+SKIPPED=$(curl -s "$BASE_URL/metrics" 2>/dev/null | grep "ocs_reconciliation_global_scan_skipped_total" | awk '{print $2}' || echo "0")
 echo "  Skipped metric: $SKIPPED (0 = no overlap triggered, expected with sequential MHD)"
 
 cleanup

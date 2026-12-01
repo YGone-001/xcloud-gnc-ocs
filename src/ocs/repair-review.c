@@ -825,115 +825,25 @@ size_t ocs_dump_repair_review(struct MHD_Connection *connection,
 
     const char *anomaly_id = NULL;
     const char *imsi = NULL;
-    const char *test_db = NULL;
-    const char *synthetic = NULL;
 
+    /*
+     * The database is fixed by configuration: no query parameter is read for
+     * it. A request that still carries ?test_db=… is ignored, so it cannot
+     * redirect the lookup away from the production database.
+     */
     if (connection) {
         anomaly_id = MHD_lookup_connection_value(connection,
                 MHD_GET_ARGUMENT_KIND, "anomaly-id");
         imsi = MHD_lookup_connection_value(connection,
                 MHD_GET_ARGUMENT_KIND, "imsi");
-        test_db = MHD_lookup_connection_value(connection,
-                MHD_GET_ARGUMENT_KIND, "test_db");
-        synthetic = MHD_lookup_connection_value(connection,
-                MHD_GET_ARGUMENT_KIND, "synthetic");
     }
     if (anomaly_id && !*anomaly_id) anomaly_id = NULL;
     if (imsi && !*imsi) imsi = NULL;
-    if (test_db && !*test_db) test_db = NULL;
-    if (synthetic && !*synthetic) synthetic = NULL;
-
-    /* Synthetic plan testing */
-    if (synthetic) {
-        /* Production safety: synthetic endpoint requires test_db to avoid
-         * writing test data into the production database (xcloud). */
-        if (!test_db) {
-            ogs_warn("[repair-review] Synthetic endpoint BLOCKED: "
-                     "requires test_db parameter (production safety)");
-            const char *err = "{\"error\":\"synthetic_requires_test_db\","
-                "\"message\":\"Synthetic endpoint blocked in production mode. "
-                "Pass test_db=<name> to use.\"}";
-            size_t len = strlen(err);
-            if (len >= buflen) len = buflen - 1;
-            memcpy(buf, err, len);
-            buf[len] = '\0';
-            return len;
-        }
-
-        /* Parse plan properties from query params */
-        const char *p_action = NULL, *p_conf = NULL, *p_exec = NULL;
-        const char *p_mode = NULL, *p_auto = NULL, *p_manual = NULL;
-        if (connection) {
-            p_action = MHD_lookup_connection_value(connection,
-                    MHD_GET_ARGUMENT_KIND, "action");
-            p_conf = MHD_lookup_connection_value(connection,
-                    MHD_GET_ARGUMENT_KIND, "confidence");
-            p_exec = MHD_lookup_connection_value(connection,
-                    MHD_GET_ARGUMENT_KIND, "exec_safety");
-            p_mode = MHD_lookup_connection_value(connection,
-                    MHD_GET_ARGUMENT_KIND, "app_mode");
-            p_auto = MHD_lookup_connection_value(connection,
-                    MHD_GET_ARGUMENT_KIND, "automatic_allowed");
-            p_manual = MHD_lookup_connection_value(connection,
-                    MHD_GET_ARGUMENT_KIND, "manual_allowed");
-        }
-
-        ocs_repair_action_type_t action = OCS_REPAIR_ACTION_NO_SAFE_REPAIR;
-        ocs_repair_confidence_t conf = OCS_REPAIR_CONFIDENCE_AMBIGUOUS;
-        ocs_repair_exec_safety_t exec = OCS_REPAIR_EXEC_NOT_SAFE;
-        ocs_repair_app_mode_t mode = OCS_REPAIR_APP_CAS_SINGLE;
-        bool auto_allowed = false;
-        bool manual_allowed = false;
-
-        if (p_action) {
-            if (strcmp(p_action, "NO_SAFE_REPAIR") == 0)
-                action = OCS_REPAIR_ACTION_NO_SAFE_REPAIR;
-            else if (strcmp(p_action, "RESERVATION_STATE") == 0)
-                action = OCS_REPAIR_ACTION_RESERVATION_STATE;
-            else if (strcmp(p_action, "BALANCE_DELTA") == 0)
-                action = OCS_REPAIR_ACTION_BALANCE_DELTA;
-            else if (strcmp(p_action, "SESSION_STATE") == 0)
-                action = OCS_REPAIR_ACTION_SESSION_STATE;
-        }
-        if (p_conf) {
-            if (strcmp(p_conf, "PROVEN") == 0)
-                conf = OCS_REPAIR_CONFIDENCE_PROVEN;
-            else if (strcmp(p_conf, "HIGH") == 0)
-                conf = OCS_REPAIR_CONFIDENCE_HIGH;
-            else if (strcmp(p_conf, "AMBIGUOUS") == 0)
-                conf = OCS_REPAIR_CONFIDENCE_AMBIGUOUS;
-            else if (strcmp(p_conf, "UNSAFE") == 0)
-                conf = OCS_REPAIR_CONFIDENCE_UNSAFE;
-        }
-        if (p_exec) {
-            if (strcmp(p_exec, "SAFE_AUTO") == 0)
-                exec = OCS_REPAIR_EXEC_SAFE_AUTO;
-            else if (strcmp(p_exec, "SAFE_MANUAL") == 0)
-                exec = OCS_REPAIR_EXEC_SAFE_MANUAL;
-            else if (strcmp(p_exec, "NOT_SAFE") == 0)
-                exec = OCS_REPAIR_EXEC_NOT_SAFE;
-        }
-        if (p_mode) {
-            if (strcmp(p_mode, "CAS_SINGLE") == 0)
-                mode = OCS_REPAIR_APP_CAS_SINGLE;
-        }
-        if (p_auto && strcmp(p_auto, "true") == 0) auto_allowed = true;
-        if (p_manual && strcmp(p_manual, "true") == 0) manual_allowed = true;
-
-        ocs_repair_review_t review;
-        ocs_repair_review_generate_from_plan(
-                action, conf, exec, mode,
-                auto_allowed, manual_allowed,
-                "test_collection", "test_doc_id",
-                &review);
-        return ocs_repair_review_json(&review, buf, buflen);
-    }
 
     /* Single anomaly review */
     if (anomaly_id) {
         ocs_recon_anomaly_history_t anomaly;
-        int rc = ocs_recon_history_get_by_anomaly_id_db(
-                anomaly_id, &anomaly, test_db);
+        int rc = ocs_recon_history_get_by_anomaly_id(anomaly_id, &anomaly);
         if (rc != OGS_OK) {
             snprintf(buf, buflen,
                     "{\"error\":\"anomaly_not_found\",\"anomaly_id\":\"%s\"}",
@@ -949,7 +859,7 @@ size_t ocs_dump_repair_review(struct MHD_Connection *connection,
     if (imsi) {
         ocs_recon_anomaly_history_t anomalies[64];
         size_t count = 0;
-        int rc = ocs_recon_history_list_db(imsi, anomalies, 64, &count, test_db);
+        int rc = ocs_recon_history_list(imsi, anomalies, 64, &count);
         if (rc != OGS_OK || count == 0) {
             snprintf(buf, buflen,
                     "{\"imsi\":\"%s\",\"reviews\":[]}", imsi);

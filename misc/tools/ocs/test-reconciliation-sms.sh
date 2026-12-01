@@ -17,8 +17,13 @@
 
 set -euo pipefail
 
+HERE="$(cd "$(dirname "$0")" && pwd)"
+. "$HERE/lib/ocs-test-env.sh"
+ocs_test_env_require
+
+
 MONGO="mongosh --quiet"
-DB="xcloud"
+DB="$(ocs_test_env_dbname "$OCS_TEST_MONGODB_URI")"
 PREFIX="99999000000800"
 PASS=0
 FAIL=0
@@ -32,7 +37,7 @@ cleanup() {
     db.ocs_balances.deleteMany({imsi: /^${PREFIX}/});
     db.ocs_sessions.deleteMany({session_id: /^test-sms-re-/});
     db.ocs_usage_records.deleteMany({session_id: /^test-sms-re-/});
-    " $DB >/dev/null 2>&1 || true
+    " "$OCS_TEST_MONGODB_URI" >/dev/null 2>&1 || true
 }
 
 setup_sms_subscriber() {
@@ -49,7 +54,7 @@ setup_sms_subscriber() {
         voice_total: NumberLong(0), voice_used: NumberLong(0), voice_reserved: NumberLong(0), voice_available: NumberLong(0),
         version: 1
     }}, {upsert: true});
-    " $DB >/dev/null 2>&1
+    " "$OCS_TEST_MONGODB_URI" >/dev/null 2>&1
 }
 
 insert_sms_usage() {
@@ -66,7 +71,7 @@ insert_sms_usage() {
         charging_type: 'sms_event',
         created_at: new Date()
     });
-    " $DB >/dev/null 2>&1
+    " "$OCS_TEST_MONGODB_URI" >/dev/null 2>&1
 }
 
 get_balance() {
@@ -76,14 +81,14 @@ get_balance() {
     var d = db.ocs_balances.findOne({imsi: '$imsi'});
     if (d && d.$field !== undefined) print(d.$field.toString());
     else print('0');
-    " $DB
+    " "$OCS_TEST_MONGODB_URI"
 }
 
 get_usage_count() {
     local imsi="$1"
     $MONGO --eval "
     print(db.ocs_usage_records.countDocuments({imsi: '$imsi', charging_type: 'sms_event'}).toString());
-    " $DB
+    " "$OCS_TEST_MONGODB_URI"
 }
 
 get_usage_sum() {
@@ -94,7 +99,7 @@ get_usage_sum() {
         {\$group: {_id: null, total: {\$sum: '\$used_events'}}}
     ]).toArray();
     print(result.length > 0 ? result[0].total.toString() : '0');
-    " $DB
+    " "$OCS_TEST_MONGODB_URI"
 }
 
 # ============================================================
@@ -192,7 +197,7 @@ db.ocs_balances.updateOne({imsi: '$IMSI'}, {\$set: {
     voice_total: NumberLong(0), voice_used: NumberLong(0), voice_reserved: NumberLong(0), voice_available: NumberLong(0),
     version: 1
 }}, {upsert: true});
-" $DB >/dev/null 2>&1
+" "$OCS_TEST_MONGODB_URI" >/dev/null 2>&1
 
 sms_total=$(get_balance "$IMSI" sms_total)
 sms_used=$(get_balance "$IMSI" sms_used)
@@ -217,7 +222,7 @@ db.ocs_balances.updateOne({imsi: '$IMSI'}, {\$set: {
     voice_total: NumberLong(0), voice_used: NumberLong(0), voice_reserved: NumberLong(0), voice_available: NumberLong(0),
     version: 1
 }}, {upsert: true});
-" $DB >/dev/null 2>&1
+" "$OCS_TEST_MONGODB_URI" >/dev/null 2>&1
 
 sms_used=$(get_balance "$IMSI" sms_used)
 sms_available=$(get_balance "$IMSI" sms_available)
@@ -347,7 +352,7 @@ for proImsi in 417010000000001 417010000000002 417010000000003 417010000000012; 
               ' diff=' + diff +
               ' invariant=' + invariant);
     }
-    " $DB)
+    " "$OCS_TEST_MONGODB_URI")
     echo "  $result"
 done
 pass "Production analysis: read-only complete"
