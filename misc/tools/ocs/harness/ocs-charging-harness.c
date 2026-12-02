@@ -195,26 +195,68 @@ static void put_data_reservation_with_id(const char *imsi,
     mongoc_collection_destroy(c);
 }
 
-static void mark_settle_token_applied(const char *imsi, const char *oid_hex)
+/*
+ * Fixture: the balance delta was applied and the reservation still shows the
+ * plan, but the balance token was already retired (crash before the terminal
+ * update). Under the current contract the token exists only while the delta is
+ * unapplied, so its absence plus a recorded plan means "delta already done".
+ */
+static void mark_settle_delta_applied(const char *imsi, const char *session_id,
+        const char *oid_hex, bool apply_delta)
 {
-    mongoc_collection_t *c = coll("ocs_balances");
-    bson_t *query = BCON_NEW("imsi", BCON_UTF8(imsi));
-    bson_t *update = BCON_NEW(
-            "$push", "{",
-                "settle_tokens", "{",
-                    "$each", "[", BCON_UTF8(oid_hex), "]",
-                "}",
-            "}");
+    mongoc_collection_t *bal = coll("ocs_balances");
+    bson_t *query;
+
+    if (apply_delta) {
+        bson_t *inc = BCON_NEW("$inc", "{",
+                "data_used", BCON_INT64(150),
+                "data_reserved", BCON_INT64(-200),
+                "data_available", BCON_INT64(50), "}");
+        bson_error_t derr;
+        query = BCON_NEW("imsi", BCON_UTF8(imsi));
+        if (!mongoc_collection_update(bal, MONGOC_UPDATE_NONE, query, inc,
+                    NULL, &derr)) {
+            fprintf(stderr, "harness: delta fixture failed: %s\n", derr.message);
+            exit(2);
+        }
+        bson_destroy(query);
+        bson_destroy(inc);
+    }
+
+    query = BCON_NEW("imsi", BCON_UTF8(imsi));
+    bson_t *update = BCON_NEW("$pull", "{", "settle_tokens",
+            BCON_UTF8(oid_hex), "}");
     bson_error_t error;
 
-    if (!mongoc_collection_update(c, MONGOC_UPDATE_NONE, query, update,
+    if (!mongoc_collection_update(bal, MONGOC_UPDATE_NONE, query, update,
                 NULL, &error)) {
-        fprintf(stderr, "harness: token fixture failed: %s\n", error.message);
+        fprintf(stderr, "harness: token cleanup failed: %s\n", error.message);
         exit(2);
     }
     bson_destroy(query);
     bson_destroy(update);
-    mongoc_collection_destroy(c);
+    mongoc_collection_destroy(bal);
+
+    mongoc_collection_t *res = coll("ocs_reservations");
+    query = BCON_NEW("session_id", BCON_UTF8(session_id));
+    update = BCON_NEW(
+            "$set", "{",
+                "settle_token", BCON_UTF8(oid_hex),
+                "settle_state", BCON_UTF8("pending"),
+                "settle_used", BCON_INT64(150),
+                "settle_debit", BCON_INT64(150),
+                "settle_reserved", BCON_INT64(200),
+                "settle_released", BCON_INT64(50),
+                "settle_overuse", BCON_INT64(0),
+            "}");
+    if (!mongoc_collection_update(res, MONGOC_UPDATE_NONE, query, update,
+                NULL, &error)) {
+        fprintf(stderr, "harness: plan fixture failed: %s\n", error.message);
+        exit(2);
+    }
+    bson_destroy(query);
+    bson_destroy(update);
+    mongoc_collection_destroy(res);
 }
 
 static char *reservation_state(const char *session_id, char *buf, size_t len)
@@ -618,7 +660,7 @@ static void scenario_settle_crash_recovery(void)
     put_subscriber(IMSI, "active");
     put_balance(IMSI, &applied);
     put_data_reservation_with_id(IMSI, "sess-gy-1", "internet", 200, oid_hex);
-    mark_settle_token_applied(IMSI, oid_hex);
+    mark_settle_delta_applied(IMSI, "sess-gy-1", oid_hex, false);
 
     rc = ocs_db_settle_active_reservation(IMSI, "sess-gy-1", "internet",
             150, &new_available, &exhausted);
@@ -1222,7 +1264,11 @@ static void scenario_settle_resume_plan(void)
 
     settle_fixture();
 
-    /* Emulate the claim of a crashed attempt: plan recorded, no balance write. */
+    /*
+     * Emulate a crashed attempt: plan recorded and the balance claim already
+     * pushed (the contract writes the plan only after the claim), delta not
+     * yet applied.
+     */
     {
         mongoc_collection_t *c = coll("ocs_reservations");
         bson_t *query = BCON_NEW("session_id", BCON_UTF8("sess-gy-1"));
@@ -1240,6 +1286,23 @@ static void scenario_settle_resume_plan(void)
         if (!mongoc_collection_update(c, MONGOC_UPDATE_NONE, query, update,
                     NULL, &error)) {
             fprintf(stderr, "harness: claim fixture failed: %s\n",
+                    error.message);
+            exit(2);
+        }
+        bson_destroy(query);
+        bson_destroy(update);
+        mongoc_collection_destroy(c);
+    }
+
+    {
+        mongoc_collection_t *c = coll("ocs_balances");
+        bson_t *query = BCON_NEW("imsi", BCON_UTF8(IMSI));
+        bson_t *update = BCON_NEW("$push", "{", "settle_tokens",
+                BCON_UTF8("aaaaaaaaaaaaaaaaaaaaaaaa"), "}");
+        bson_error_t error;
+        if (!mongoc_collection_update(c, MONGOC_UPDATE_NONE, query, update,
+                    NULL, &error)) {
+            fprintf(stderr, "harness: token fixture failed: %s\n",
                     error.message);
             exit(2);
         }
@@ -1797,70 +1860,11 @@ static void scenario_settle_unresolved_100(void)
     put_data_reservation_with_id(IMSI, "sess-gy-A", "internet", 200,
             "64b7f0c2a1d3e4f5a6b7c8d9");
 
-    /* A: plan recorded and balance delta applied, reservation left active. */
-    {
-        mongoc_collection_t *c = coll("ocs_reservations");
-        bson_t *query = BCON_NEW("session_id", BCON_UTF8("sess-gy-A"));
-        bson_t *update = BCON_NEW(
-                "$set", "{",
-                    "settle_token", BCON_UTF8("64b7f0c2a1d3e4f5a6b7c8d9"),
-                    "settle_state", BCON_UTF8("applied"),
-                    "settle_used", BCON_INT64(150),
-                    "settle_debit", BCON_INT64(150),
-                    "settle_reserved", BCON_INT64(200),
-                    "settle_released", BCON_INT64(50),
-                    "settle_overuse", BCON_INT64(0),
-                "}");
-        bson_error_t error;
-
-        if (!mongoc_collection_update(c, MONGOC_UPDATE_NONE, query, update,
-                    NULL, &error)) {
-            fprintf(stderr, "harness: plan fixture failed: %s\n",
-                    error.message);
-            exit(2);
-        }
-        bson_destroy(query);
-        bson_destroy(update);
-        mongoc_collection_destroy(c);
-    }
-    /* The delta has been applied: used 100->250, reserved 200->0, avail +50. */
-    {
-        mongoc_collection_t *c = coll("ocs_balances");
-        bson_t *query = BCON_NEW("imsi", BCON_UTF8(IMSI));
-        bson_t *update = BCON_NEW("$inc", "{",
-                "data_used", BCON_INT64(150),
-                "data_reserved", BCON_INT64(-200),
-                "data_available", BCON_INT64(50), "}");
-        bson_error_t error;
-
-        if (!mongoc_collection_update(c, MONGOC_UPDATE_NONE, query, update,
-                    NULL, &error)) {
-            fprintf(stderr, "harness: balance fixture failed: %s\n",
-                    error.message);
-            exit(2);
-        }
-        bson_destroy(query);
-        bson_destroy(update);
-        mongoc_collection_destroy(c);
-    }
-    /* The in-flight token must be present, exactly as after a crash. */
-    {
-        mongoc_collection_t *c = coll("ocs_balances");
-        bson_t *query = BCON_NEW("imsi", BCON_UTF8(IMSI));
-        bson_t *update = BCON_NEW("$push", "{", "settle_tokens",
-                BCON_UTF8("64b7f0c2a1d3e4f5a6b7c8d9"), "}");
-        bson_error_t error;
-
-        if (!mongoc_collection_update(c, MONGOC_UPDATE_NONE, query, update,
-                    NULL, &error)) {
-            fprintf(stderr, "harness: token fixture failed: %s\n",
-                    error.message);
-            exit(2);
-        }
-        bson_destroy(query);
-        bson_destroy(update);
-        mongoc_collection_destroy(c);
-    }
+    /*
+     * A: plan recorded, delta applied, terminal update missing. The balance
+     * token is already retired, exactly as the current contract leaves it.
+     */
+    mark_settle_delta_applied(IMSI, "sess-gy-A", "64b7f0c2a1d3e4f5a6b7c8d9", true);
 
     ocs_db_find_balance_by_imsi(IMSI, &bal);
     CHECK(bal.data_used == 250, "A's delta applied once (got %ld)",

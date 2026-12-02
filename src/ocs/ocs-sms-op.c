@@ -648,6 +648,25 @@ static int apply_balance_debit(ocs_sms_op_t *op, const char *marker)
     return OGS_OK;
 }
 
+/* Remove a claim token that will never be applied (insufficient quota). */
+static void release_claim(const char *imsi, const char *marker)
+{
+    ocs_context_t *ctx = ocs_self();
+    mongoc_collection_t *coll =
+            (mongoc_collection_t *)ocs_db_get_balance_coll();
+    bson_t *query = BCON_NEW("imsi", BCON_UTF8(imsi),
+            SMS_PENDING_FIELD, BCON_UTF8(marker));
+    bson_t *update = BCON_NEW("$pull", "{", SMS_PENDING_FIELD,
+            BCON_UTF8(marker), "}");
+    bson_error_t error;
+
+    ogs_thread_mutex_lock(&ctx->db_lock);
+    (void)ocs_db_update_one_count(coll, query, update, &error);
+    ogs_thread_mutex_unlock(&ctx->db_lock);
+    bson_destroy(query);
+    bson_destroy(update);
+}
+
 int ocs_sms_op_apply_debit(ocs_sms_op_t *op)
 {
     char marker[OCS_SMS_OP_MARKER_LEN];
@@ -738,6 +757,10 @@ owner:
         sms_test_hook("after-claim");
     rc = apply_balance_debit(op, marker);
     if (rc != OGS_OK) {
+        /* An insufficient-quota claim was never applied: drop it so the
+         * operation can be rejected or retried without a stale token. */
+        if (rc == OCS_DB_DEBIT_INSUFFICIENT)
+            release_claim(op->imsi, marker);
         /* Release the fence so a later retry can own the debit again. */
         (void)op_cas(op->id, "DEBITING", op->attempts, "REGISTERED",
                 op->attempts, 0, "no_charge",

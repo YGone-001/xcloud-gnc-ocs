@@ -3774,6 +3774,55 @@ static int ocs_db_balance_has_settle_token(const char *imsi,
  * Settle the active reservation for a session + apn.
  * Calculates actual debit, updates balance, marks reservation as settled.
  */
+/*
+ * Is a settlement/release token currently recorded on the subscriber balance?
+ */
+static int balance_token_present(const char *imsi, const char *token,
+        bool *present)
+{
+    ocs_context_t *ctx = ocs_self();
+    mongoc_collection_t *coll =
+            (mongoc_collection_t *)db_state.collection.balance;
+    bson_t *query = NULL;
+    mongoc_cursor_t *cursor = NULL;
+    const bson_t *doc = NULL;
+    bson_iter_t iter;
+    bson_error_t error;
+
+    *present = false;
+
+    /* Caller holds ctx->db_lock (settlement runs under it end to end). */
+    (void)ctx;
+    query = BCON_NEW("imsi", BCON_UTF8(imsi));
+    cursor = mongoc_collection_find_with_opts(coll, query, NULL, NULL);
+    if (mongoc_cursor_next(cursor, &doc) &&
+        bson_iter_init_find(&iter, doc, "settle_tokens") &&
+        BSON_ITER_HOLDS_ARRAY(&iter)) {
+        const uint8_t *buf = NULL;
+        uint32_t len = 0;
+        bson_t array;
+        bson_iter_t elem;
+
+        bson_iter_array(&iter, &len, &buf);
+        bson_init_static(&array, buf, len);
+        bson_iter_init(&elem, &array);
+        while (bson_iter_next(&elem)) {
+            if (BSON_ITER_HOLDS_UTF8(&elem) &&
+                !strcmp(bson_iter_utf8(&elem, NULL), token))
+                *present = true;
+        }
+        bson_destroy(&array);
+    }
+    if (mongoc_cursor_error(cursor, &error)) {
+        mongoc_cursor_destroy(cursor);
+        bson_destroy(query);
+        return OGS_ERROR;
+    }
+    mongoc_cursor_destroy(cursor);
+    bson_destroy(query);
+    return OGS_OK;
+}
+
 static ocs_db_test_hook_t db_test_hook = NULL;
 
 void ocs_db_set_test_hook(ocs_db_test_hook_t hook)
@@ -4009,6 +4058,39 @@ int ocs_db_settle_active_reservation(const char *imsi,
 
         settle_used = (int64_t)used_octets;
 
+    /*
+     * Step 3b: claim the settlement on the balance before the delta.
+     *
+     * The token must be present for the delta update to match, so a worker
+     * that resumes after another owner applied and retired the token cannot
+     * apply the same settlement a second time. A crash between claim and
+     * delta leaves the token in place and the retry re-uses it.
+     */
+    {
+        int claim_matched;
+
+        query = BCON_NEW(
+                "imsi", BCON_UTF8(imsi),
+                "settle_tokens", "{", "$ne", BCON_UTF8(token), "}");
+        update = BCON_NEW(
+                "$push", "{", "settle_tokens", BCON_UTF8(token), "}",
+                "$set", "{", "updated_at", BCON_UTF8(timestamp), "}");
+
+        claim_matched = ocs_db_update_one_count(
+                (mongoc_collection_t *)db_state.collection.balance,
+                query, update, &error);
+        bson_destroy(query);
+        bson_destroy(update);
+
+        if (claim_matched < 0) {
+            ogs_error("[ocs] settle_reservation token claim failed: "
+                      "imsi=%s session=%s token=%s error=%s",
+                    imsi, session_id, token, error.message);
+            ogs_thread_mutex_unlock(&ctx->db_lock);
+            return OCS_DB_SETTLE_ERROR;
+        }
+    }
+
         /*
          * Claim the settlement: exactly one attempt may own it. A concurrent
          * CCR-T (another thread or another OCS process) loses this update and
@@ -4156,35 +4238,63 @@ int ocs_db_settle_active_reservation(const char *imsi,
     }
 
     /*
-     * Step 3b: claim the settlement on the balance before the delta.
-     *
-     * The token must be present for the delta update to match, so a worker
-     * that resumes after another owner applied and retired the token cannot
-     * apply the same settlement a second time. A crash between claim and
-     * delta leaves the token in place and the retry re-uses it.
+     * A recorded plan whose token is already gone means the delta was applied
+     * by an earlier attempt (crash before the reservation was finalised). The
+     * delta must not be applied again; only finalisation remains.
      */
-    {
-        int claim_matched;
-
-        query = BCON_NEW(
-                "imsi", BCON_UTF8(imsi),
-                "settle_tokens", "{", "$ne", BCON_UTF8(token), "}");
-        update = BCON_NEW(
-                "$push", "{", "settle_tokens", BCON_UTF8(token), "}",
-                "$set", "{", "updated_at", BCON_UTF8(timestamp), "}");
-
-        claim_matched = ocs_db_update_one_count(
-                (mongoc_collection_t *)db_state.collection.balance,
-                query, update, &error);
-        bson_destroy(query);
-        bson_destroy(update);
-
-        if (claim_matched < 0) {
-            ogs_error("[ocs] settle_reservation token claim failed: "
-                      "imsi=%s session=%s token=%s error=%s",
-                    imsi, session_id, token, error.message);
+    if (plan_token[0]) {
+        bool present = false;
+        if (balance_token_present(imsi, token, &present) != OGS_OK) {
             ogs_thread_mutex_unlock(&ctx->db_lock);
             return OCS_DB_SETTLE_ERROR;
+        }
+        if (!present) {
+            ogs_warn("[ocs] settle_reservation: plan present but token retired, "
+                     "delta already applied imsi=%s session=%s token=%s",
+                    imsi, session_id, token);
+            new_avail = current_available;
+            if (new_avail < 0) new_avail = 0;
+            goto finalise;
+        }
+    }
+
+    /*
+     * Re-check the reservation after the claim. A competing worker may have
+     * settled it between our read and the claim; in that case drop the claim
+     * we just pushed instead of applying a second delta.
+     */
+    {
+        bool active = false;
+        query = BCON_NEW("_id", BCON_OID(&resv_oid));
+        opts = BCON_NEW("limit", BCON_INT64(1));
+        cursor = mongoc_collection_find_with_opts(
+                (mongoc_collection_t *)db_state.collection.reservation,
+                query, opts, NULL);
+        if (cursor && mongoc_cursor_next(cursor, &doc) &&
+            bson_iter_init_find(&iter, doc, "state") &&
+            BSON_ITER_HOLDS_UTF8(&iter) &&
+            !strcmp(bson_iter_utf8(&iter, NULL), "active"))
+            active = true;
+        if (cursor) mongoc_cursor_destroy(cursor);
+        bson_destroy(query);
+        bson_destroy(opts);
+
+        if (!active) {
+            query = BCON_NEW(
+                    "imsi", BCON_UTF8(imsi),
+                    "settle_tokens", BCON_UTF8(token));
+            update = BCON_NEW("$pull", "{", "settle_tokens",
+                    BCON_UTF8(token), "}");
+            (void)ocs_db_update_one_count(
+                    (mongoc_collection_t *)db_state.collection.balance,
+                    query, update, &error);
+            bson_destroy(query);
+            bson_destroy(update);
+
+            ogs_thread_mutex_unlock(&ctx->db_lock);
+            ogs_warn("[ocs] settle_reservation: settled by another worker "
+                     "after the claim imsi=%s session=%s", imsi, session_id);
+            return OCS_DB_SETTLE_ALREADY_SETTLED;
         }
     }
 
@@ -4297,6 +4407,7 @@ int ocs_db_settle_active_reservation(const char *imsi,
         bson_destroy(query);
         bson_destroy(update);
 
+finalise:
         /*
          * Step 5: Finalise the reservation document. Only reached once the
          * balance delta is durable. A zero match is only acceptable when the
