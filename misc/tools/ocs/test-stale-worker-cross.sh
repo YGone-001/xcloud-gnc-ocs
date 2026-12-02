@@ -1,0 +1,228 @@
+#!/bin/bash
+# test-stale-worker-cross.sh — deterministic two-process stale-worker tests.
+#
+# Run through run-recon-isolated.sh. Process A is released only after process B
+# has completed the same financial mutation, so the window under test is "the
+# previous owner resumes after the new owner finished and retired its token".
+
+set -uo pipefail
+
+HERE="$(cd "$(dirname "$0")" && pwd)"
+. "$HERE/lib/ocs-test-env.sh"
+ocs_test_env_require
+
+HARNESS="$HERE/../../../build/src/ocs/ocs-recon-harness"
+IMSI_SMS="999000000000921"
+IMSI_GY="999000000000922"
+SID_GY="cross-process-gy;1"
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/ocs-stale-cross.XXXXXX")"
+PASS=0
+FAIL=0
+
+pass() { echo "PASS  $1"; PASS=$((PASS + 1)); }
+fail() { echo "FAIL  $1"; FAIL=$((FAIL + 1)); }
+
+cleanup() {
+    exec 3>&- 2>/dev/null || true
+    if [ "${OCS_TEST_KEEP:-0}" = "1" ]; then
+        echo "kept test directory: $WORK"
+        return
+    fi
+    rm -rf "$WORK"
+}
+trap cleanup EXIT INT TERM
+
+wait_for_hook() {
+    local file="$1" point="$2"
+    for _ in $(seq 1 100); do
+        grep -q "^HOOK $point$" "$file" 2>/dev/null && return 0
+        sleep 0.1
+    done
+    return 1
+}
+
+# ── SMS: stale worker resumes after the new owner completed ──────────
+mongosh "$OCS_TEST_MONGODB_URI" --quiet --eval "
+    db.ocs_balances.deleteMany({imsi: '$IMSI_SMS'});
+    db.ocs_charging_operations.deleteMany({imsi: '$IMSI_SMS'});
+    db.ocs_usage_records.deleteMany({imsi: '$IMSI_SMS'});
+    db.ocs_balances.insertOne({imsi: '$IMSI_SMS', sms_total: NumberLong(10),
+        sms_used: NumberLong(0), sms_available: NumberLong(10),
+        sms_pending_debits: []});
+" >/dev/null 2>&1
+
+FIFO="$WORK/sms.fifo"
+mkfifo "$FIFO"
+"$HARNESS" sms-cross-a < "$FIFO" > "$WORK/sms-a.log" 2>&1 &
+A_PID=$!
+exec 3>"$FIFO"
+
+if wait_for_hook "$WORK/sms-a.log" "after-claim"; then
+    pass "SMS worker A reached the post-ownership window"
+else
+    fail "SMS worker A never reached the hook"
+    cat "$WORK/sms-a.log"
+fi
+
+# Age the lease so worker B is allowed to take the debit over.
+mongosh "$OCS_TEST_MONGODB_URI" --quiet --eval "
+    db.ocs_charging_operations.updateMany(
+        {imsi: '$IMSI_SMS'},
+        {\$set: {debit_started_at: new Date(Date.now() - 600000).toISOString().replace(/\\.[0-9]+Z/, 'Z')}});
+" >/dev/null 2>&1
+
+"$HARNESS" sms-cross-b > "$WORK/sms-b.log" 2>&1
+B_RC=$?
+printf 'x' >&3
+exec 3>&-
+wait "$A_PID" 2>/dev/null
+A_RC=$?
+
+[ "$B_RC" = "0" ] && pass "SMS worker B completed the operation" \
+                   || fail "SMS worker B failed (rc=$B_RC)"
+[ "$A_RC" = "0" ] && pass "SMS worker A resumed and returned" \
+                   || fail "SMS worker A failed after resume (rc=$A_RC)"
+
+USED_SMS="$(mongosh "$OCS_TEST_MONGODB_URI" --quiet --eval \
+    "print(Number(db.ocs_balances.findOne({imsi:'$IMSI_SMS'}).sms_used))" \
+    | tr -d '\r')"
+USAGE_SMS="$(mongosh "$OCS_TEST_MONGODB_URI" --quiet --eval \
+    "print(db.ocs_usage_records.countDocuments({imsi:'$IMSI_SMS'}))" | tr -d '\r')"
+MARKERS="$(mongosh "$OCS_TEST_MONGODB_URI" --quiet --eval \
+    "print((db.ocs_balances.findOne({imsi:'$IMSI_SMS'}).sms_pending_debits||[]).length)" \
+    | tr -d '\r')"
+STATE_SMS="$(mongosh "$OCS_TEST_MONGODB_URI" --quiet --eval \
+    "print(db.ocs_charging_operations.findOne({imsi:'$IMSI_SMS'}).state)" | tr -d '\r')"
+
+[ "$USED_SMS" = "1" ] && pass "exactly one SMS charge (sms_used=1)" \
+                      || fail "SMS double charge (sms_used=$USED_SMS)"
+[ "$USAGE_SMS" = "1" ] && pass "exactly one SMS usage record" \
+                       || fail "SMS usage records=$USAGE_SMS"
+[ "$MARKERS" = "0" ] && pass "no pending debit marker remains" \
+                     || fail "pending markers=$MARKERS"
+[ "$STATE_SMS" = "COMPLETE" ] && pass "operation is COMPLETE" \
+                             || fail "operation state=$STATE_SMS"
+
+# ── Gy: stale settlement worker resumes after the new owner settled ──
+mongosh "$OCS_TEST_MONGODB_URI" --quiet --eval "
+    db.ocs_balances.deleteMany({imsi: '$IMSI_GY'});
+    db.ocs_reservations.deleteMany({imsi: '$IMSI_GY'});
+    db.ocs_balances.insertOne({imsi: '$IMSI_GY',
+        data_total: NumberLong(10000), data_used: NumberLong(0),
+        data_reserved: NumberLong(1000), data_available: NumberLong(9000),
+        settle_tokens: []});
+    db.ocs_reservations.insertOne({imsi: '$IMSI_GY',
+        session_id: '$SID_GY', apn: 'cmnet', charging_type: 'data_volume',
+        state: 'active', reserved_octets: NumberLong(1000),
+        used_octets: NumberLong(0), released_octets: NumberLong(0),
+        grant_cc_request_type: 'INITIAL', grant_cc_request_number: 0,
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString()});
+" >/dev/null 2>&1
+
+FIFO2="$WORK/gy.fifo"
+mkfifo "$FIFO2"
+"$HARNESS" settle-cross-a < "$FIFO2" > "$WORK/gy-a.log" 2>&1 &
+GA_PID=$!
+exec 4>"$FIFO2"
+
+if wait_for_hook "$WORK/gy-a.log" "after-settle-claim"; then
+    pass "Gy worker A reached the post-plan window"
+else
+    fail "Gy worker A never reached the hook"
+    cat "$WORK/gy-a.log"
+fi
+
+"$HARNESS" settle-cross-b > "$WORK/gy-b.log" 2>&1
+GB_RC=$?
+printf 'x' >&4
+exec 4>&-
+wait "$GA_PID" 2>/dev/null
+GA_RC=$?
+
+[ "$GB_RC" = "0" ] && pass "Gy worker B completed the settlement" \
+                    || fail "Gy worker B failed (rc=$GB_RC)"
+[ "$GA_RC" = "0" ] && pass "Gy worker A resumed and returned" \
+                    || fail "Gy worker A failed after resume (rc=$GA_RC)"
+
+read -r USED_GY RES_GY AVAIL_GY < <(mongosh "$OCS_TEST_MONGODB_URI" --quiet --eval "
+    var b = db.ocs_balances.findOne({imsi: '$IMSI_GY'});
+    print(Number(b.data_used), Number(b.data_reserved), Number(b.data_available));
+" | tr -d '\r')
+GY_STATE="$(mongosh "$OCS_TEST_MONGODB_URI" --quiet --eval \
+    "print(db.ocs_reservations.findOne({imsi:'$IMSI_GY'}).state)" | tr -d '\r')"
+
+[ "$USED_GY" = "100" ] && pass "exactly one Gy debit (data_used=100)" \
+                       || fail "Gy double debit (data_used=$USED_GY)"
+[ "$RES_GY" = "0" ] && pass "reservation released once (data_reserved=0)" \
+                    || fail "data_reserved=$RES_GY"
+[ "$AVAIL_GY" = "9900" ] && pass "balance restored correctly (data_available=9900)" \
+                          || fail "data_available=$AVAIL_GY"
+[ "$GY_STATE" = "settled" ] && pass "reservation is settled" \
+                            || fail "reservation state=$GY_STATE"
+
+
+# ── Explicit release: stale worker resumes after the new owner released ──
+IMSI_REL="999000000000923"
+SID_REL="cross-process-release;1"
+mongosh "$OCS_TEST_MONGODB_URI" --quiet --eval "
+    db.ocs_balances.deleteMany({imsi: '$IMSI_REL'});
+    db.ocs_reservations.deleteMany({imsi: '$IMSI_REL'});
+    db.ocs_balances.insertOne({imsi: '$IMSI_REL',
+        data_total: NumberLong(10000), data_used: NumberLong(0),
+        data_reserved: NumberLong(1000), data_available: NumberLong(9000),
+        settle_tokens: []});
+    db.ocs_reservations.insertOne({imsi: '$IMSI_REL',
+        session_id: '$SID_REL', apn: 'cmnet', charging_type: 'data_volume',
+        state: 'active', reserved_octets: NumberLong(1000),
+        used_octets: NumberLong(200), released_octets: NumberLong(0),
+        grant_cc_request_type: 'INITIAL', grant_cc_request_number: 0,
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString()});
+" >/dev/null 2>&1
+
+FIFO3="$WORK/rel.fifo"
+mkfifo "$FIFO3"
+"$HARNESS" release-cross-a < "$FIFO3" > "$WORK/rel-a.log" 2>&1 &
+RA_PID=$!
+exec 5>"$FIFO3"
+
+if wait_for_hook "$WORK/rel-a.log" "after-release-claim"; then
+    pass "release worker A reached the post-claim window"
+else
+    fail "release worker A never reached the hook"
+fi
+
+"$HARNESS" release-cross-b > "$WORK/rel-b.log" 2>&1
+RB_RC=$?
+printf 'x' >&5
+exec 5>&-
+wait "$RA_PID" 2>/dev/null
+RA_RC=$?
+
+[ "$RB_RC" = "0" ] && pass "release worker B completed" \
+                    || fail "release worker B failed (rc=$RB_RC)"
+[ "$RA_RC" = "0" ] && pass "release worker A resumed and returned" \
+                    || fail "release worker A failed after resume (rc=$RA_RC)"
+
+read -r REL_AVAIL REL_RES REL_RELEASED < <(mongosh "$OCS_TEST_MONGODB_URI" --quiet --eval "
+    var b = db.ocs_balances.findOne({imsi: '$IMSI_REL'});
+    print(Number(b.data_available), Number(b.data_reserved), 0);
+" | tr -d '\r')
+REL_STATE="$(mongosh "$OCS_TEST_MONGODB_URI" --quiet --eval \
+    "print(db.ocs_reservations.findOne({imsi:'$IMSI_REL'}).state)" | tr -d '\r')"
+REL_RET="$(mongosh "$OCS_TEST_MONGODB_URI" --quiet --eval \
+    "print(Number(db.ocs_reservations.findOne({imsi:'$IMSI_REL'}).released_octets))" | tr -d '\r')"
+
+[ "$REL_AVAIL" = "9800" ] && pass "quota returned once (data_available=9800)" \
+                         || fail "data_available=$REL_AVAIL"
+[ "$REL_RES" = "0" ] && pass "reservation released once (data_reserved=0)" \
+                     || fail "data_reserved=$REL_RES"
+[ "$REL_STATE" = "released" ] && pass "reservation state is released" \
+                             || fail "reservation state=$REL_STATE"
+[ "$REL_RET" = "800" ] && pass "released_octets records 800" \
+                      || fail "released_octets=$REL_RET"
+
+echo ""
+echo "stale-worker cross-process: passed=$PASS failed=$FAIL"
+[ "$FAIL" = "0" ] || exit 1

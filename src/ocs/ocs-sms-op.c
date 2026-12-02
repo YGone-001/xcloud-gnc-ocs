@@ -25,11 +25,20 @@
 #define OGS_LOG_DOMAIN __ocs_log_domain
 #define SMS_OP_COLLECTION       "ocs_charging_operations"
 #define SMS_PENDING_FIELD       "sms_pending_debits"
+#define SMS_APPLIED_FIELD       "sms_applied_debits"
 
 #define SET_HOW(v) do { if (how) *how = (v); } while (0)
 
 static mongoc_collection_t *op_coll_handle = NULL;
 static pthread_once_t op_coll_once = PTHREAD_ONCE_INIT;
+
+/* Harness-only synchronization hook; NULL in every production path. */
+static ocs_sms_test_hook_t sms_test_hook = NULL;
+
+void ocs_sms_op_set_test_hook(ocs_sms_test_hook_t hook)
+{
+    sms_test_hook = hook;
+}
 
 static void iso8601_now(char *buf, size_t len)
 {
@@ -265,8 +274,9 @@ static int op_cas(const char *id, const char *from_state, int64_t from_gen,
     return matched;
 }
 
-/* Is an exact marker string present on the subscriber balance? */
-static int marker_present(const char *imsi, const char *marker, bool *present)
+/* Is an exact marker string present in one of the balance token arrays? */
+static int marker_in(const char *imsi, const char *field, const char *marker,
+        bool *present)
 {
     ocs_context_t *ctx = ocs_self();
     mongoc_collection_t *coll =
@@ -285,7 +295,7 @@ static int marker_present(const char *imsi, const char *marker, bool *present)
     cursor = mongoc_collection_find_with_opts(coll, query, NULL, NULL);
     if (mongoc_cursor_next(cursor, &doc)) {
         found = true;
-        if (bson_iter_init_find(&iter, doc, SMS_PENDING_FIELD) &&
+        if (bson_iter_init_find(&iter, doc, field) &&
             BSON_ITER_HOLDS_ARRAY(&iter)) {
             const uint8_t *buf = NULL;
             uint32_t len = 0;
@@ -497,8 +507,14 @@ int ocs_sms_op_begin(ocs_sms_op_t *op, ocs_sms_op_begin_t *how)
     }
 }
 
-/* Apply the balance delta; only ever called by the ownership winner. */
-static int apply_balance_debit(ocs_sms_op_t *op, const char *marker)
+/*
+ * Push the per-attempt claim token onto the balance before the delta.
+ *
+ * Exactly one claim exists per marker; a retry by the same owner is a no-op.
+ * The token survives a crash between claim and debit, and the debit removes it
+ * atomically with the charge, so a stale owner cannot re-enter the window.
+ */
+static int claim_balance_debit(ocs_sms_op_t *op, const char *marker)
 {
     ocs_context_t *ctx = ocs_self();
     mongoc_collection_t *coll =
@@ -514,18 +530,77 @@ static int apply_balance_debit(ocs_sms_op_t *op, const char *marker)
 
     query = BCON_NEW(
             "imsi", BCON_UTF8(op->imsi),
-            "sms_available", "{", "$gte", BCON_INT64(op->count), "}",
             SMS_PENDING_FIELD, "{", "$ne", BCON_UTF8(marker), "}");
     update = BCON_NEW(
-            "$inc", "{",
-                "sms_used", BCON_INT64(op->count),
-                "sms_available", BCON_INT64(-op->count),
+            "$push", "{",
+                SMS_PENDING_FIELD, BCON_UTF8(marker),
             "}",
             "$set", "{",
                 "updated_at", BCON_UTF8(timestamp),
+            "}");
+
+    ogs_thread_mutex_lock(&ctx->db_lock);
+    matched = ocs_db_update_one_count(coll, query, update, &error);
+    ogs_thread_mutex_unlock(&ctx->db_lock);
+    bson_destroy(query);
+    bson_destroy(update);
+
+    if (matched < 0) {
+        ogs_error("[sms-op] claim failed id=%s marker=%s error=%s",
+                op->id, marker, error.message);
+        return OGS_ERROR;
+    }
+    if (matched == 1)
+        return OGS_OK;
+
+    if (marker_in(op->imsi, SMS_PENDING_FIELD, marker, &present) != OGS_OK)
+        return OGS_ERROR;
+    if (present)
+        return OGS_OK;      /* already claimed by this attempt */
+
+    ogs_error("[sms-op] claim not applied and marker absent id=%s", op->id);
+    return OGS_ERROR;
+}
+
+/* Apply the balance delta; only ever called by the ownership winner. */
+static int apply_balance_debit(ocs_sms_op_t *op, const char *marker)
+{
+    ocs_context_t *ctx = ocs_self();
+    mongoc_collection_t *coll =
+            (mongoc_collection_t *)ocs_db_get_balance_coll();
+    bson_t *query = NULL;
+    bson_t *update = NULL;
+    bson_error_t error;
+    char timestamp[32];
+    int matched;
+    bool pending = false;
+    bool applied = false;
+
+    iso8601_now(timestamp, sizeof(timestamp));
+
+    /*
+     * Presence-based fence. The claim pushed by ocs_sms_op_claim_debit() must
+     * still be present: after a takeover debits and retires it, a stale owner
+     * no longer matches and cannot charge again.
+     */
+    query = BCON_NEW(
+            "imsi", BCON_UTF8(op->imsi),
+            "sms_available", "{", "$gte", BCON_INT64(op->count), "}",
+            SMS_PENDING_FIELD, BCON_UTF8(marker),
+            SMS_APPLIED_FIELD, "{", "$ne", BCON_UTF8(marker), "}");
+    update = BCON_NEW(
+            "$inc", "{\"",
+                "sms_used", BCON_INT64(op->count),
+                "sms_available", BCON_INT64(-op->count),
+            "}",
+            "$set", "{\"",
+                "updated_at", BCON_UTF8(timestamp),
+            "}",
+            "$pull", "{",
+                SMS_PENDING_FIELD, BCON_UTF8(marker),
             "}",
             "$push", "{",
-                SMS_PENDING_FIELD, BCON_UTF8(marker),
+                SMS_APPLIED_FIELD, BCON_UTF8(marker),
             "}");
 
     ogs_thread_mutex_lock(&ctx->db_lock);
@@ -541,15 +616,33 @@ static int apply_balance_debit(ocs_sms_op_t *op, const char *marker)
     }
 
     if (matched == 0) {
-        if (marker_present(op->imsi, marker, &present) != OGS_OK)
+        if (marker_in(op->imsi, SMS_APPLIED_FIELD, marker, &applied) != OGS_OK)
             return OGS_ERROR;
-        if (!present) {
+        if (applied) {
+            ogs_info("[sms-op] debit already applied id=%s marker=%s",
+                    op->id, marker);
+            return OGS_OK;
+        }
+
+        if (marker_in(op->imsi, SMS_PENDING_FIELD, marker, &pending) != OGS_OK)
+            return OGS_ERROR;
+        if (pending) {
             ogs_warn("[sms-op] insufficient quota id=%s imsi=%s count=%ld",
                     op->id, op->imsi, (long)op->count);
             return OCS_DB_DEBIT_INSUFFICIENT;
         }
-        ogs_info("[sms-op] debit already applied id=%s marker=%s",
+
+        /* The claim is gone: another owner completed this operation. */
+        ocs_sms_op_state_t state = OCS_SMS_OP_UNKNOWN;
+        int64_t attempts = 0;
+        if (op_read(op->id, &state, &attempts, NULL, 0) &&
+            state == OCS_SMS_OP_COMPLETE) {
+            op->state = state;
+            return OCS_DB_DEBIT_ALREADY_COMPLETE;
+        }
+        ogs_error("[sms-op] debit ownership lost id=%s marker=%s",
                 op->id, marker);
+        return OGS_ERROR;
     }
 
     return OGS_OK;
@@ -638,6 +731,11 @@ int ocs_sms_op_apply_debit(ocs_sms_op_t *op)
     }
 
 owner:
+    rc = claim_balance_debit(op, marker);
+    if (rc != OGS_OK)
+        return rc;
+    if (sms_test_hook)
+        sms_test_hook("after-claim");
     rc = apply_balance_debit(op, marker);
     if (rc != OGS_OK) {
         /* Release the fence so a later retry can own the debit again. */
@@ -735,7 +833,8 @@ static int finish_complete(ocs_sms_op_t *op)
     /* Only now is it safe to retire the marker. */
     ocs_sms_op_make_marker(op, marker);
     query = BCON_NEW("imsi", BCON_UTF8(op->imsi));
-    update = BCON_NEW("$pull", "{", SMS_PENDING_FIELD, BCON_UTF8(marker), "}");
+    update = BCON_NEW("$pull", "{", SMS_PENDING_FIELD, BCON_UTF8(marker),
+            SMS_APPLIED_FIELD, BCON_UTF8(marker), "}");
     ogs_thread_mutex_lock(&ctx->db_lock);
     matched = ocs_db_update_one_count(coll, query, update, &error);
     ogs_thread_mutex_unlock(&ctx->db_lock);
@@ -928,13 +1027,17 @@ int ocs_sms_op_compensate(ocs_sms_op_t *op, const char *reason)
      */
     query = BCON_NEW(
             "imsi", BCON_UTF8(op->imsi),
-            SMS_PENDING_FIELD, BCON_UTF8(marker));
+            "$or", "[",
+                "{", SMS_APPLIED_FIELD, BCON_UTF8(marker), "}",
+                "{", SMS_PENDING_FIELD, BCON_UTF8(marker), "}",
+            "]");
     update = BCON_NEW(
             "$inc", "{",
                 "sms_used", BCON_INT64(-op->count),
                 "sms_available", BCON_INT64(op->count),
             "}",
             "$pull", "{",
+                SMS_APPLIED_FIELD, BCON_UTF8(marker),
                 SMS_PENDING_FIELD, BCON_UTF8(marker),
             "}");
 
@@ -951,9 +1054,12 @@ int ocs_sms_op_compensate(ocs_sms_op_t *op, const char *reason)
     }
 
     if (matched == 0) {
-        if (marker_present(op->imsi, marker, &present) != OGS_OK)
+        bool applied = false;
+        if (marker_in(op->imsi, SMS_APPLIED_FIELD, marker, &applied) != OGS_OK)
             return OGS_ERROR;
-        if (present) {
+        if (marker_in(op->imsi, SMS_PENDING_FIELD, marker, &present) != OGS_OK)
+            return OGS_ERROR;
+        if (applied || present) {
             ogs_error("[sms-op] refund not applied but marker present id=%s",
                     op->id);
             return OGS_ERROR;
@@ -989,8 +1095,14 @@ int ocs_sms_op_reject(ocs_sms_op_t *op, const char *reason)
     if (!op || !op->id[0]) return OGS_ERROR;
 
     ocs_sms_op_make_marker(op, marker);
-    if (marker_present(op->imsi, marker, &present) != OGS_OK)
-        return OGS_ERROR;
+    {
+        bool applied = false;
+        if (marker_in(op->imsi, SMS_APPLIED_FIELD, marker, &applied) != OGS_OK)
+            return OGS_ERROR;
+        if (marker_in(op->imsi, SMS_PENDING_FIELD, marker, &present) != OGS_OK)
+            return OGS_ERROR;
+        present = present || applied;
+    }
     if (present) {
         ogs_warn("[sms-op] reject requested but debit applied id=%s: "
                  "compensating instead", op->id);

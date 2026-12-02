@@ -463,6 +463,14 @@ int ocs_db_settle_active_reservation(const char *imsi,
         int64_t *new_available, int *exhausted);
 
 /*
+ * Test-only synchronization hook (harness only; ocsd never installs one).
+ * Called after a settlement plan has been claimed or adopted and immediately
+ * before the balance delta is applied.
+ */
+typedef void (*ocs_db_test_hook_t)(const char *point);
+void ocs_db_set_test_hook(ocs_db_test_hook_t hook);
+
+/*
  * Release an active reservation without settlement.
  * Returns reserved - used back to data_available.
  * Reservation state → released.

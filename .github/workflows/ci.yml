@@ -128,6 +128,9 @@ jobs:
           ./misc/tools/ocs/run-recon-isolated.sh misc/tools/ocs/test-repair-cas.sh
           ./misc/tools/ocs/run-recon-isolated.sh misc/tools/ocs/test-repair-index.sh
 
+      - name: Stale-worker mutation fencing (two processes)
+        run: ./misc/tools/ocs/run-recon-isolated.sh misc/tools/ocs/test-stale-worker-cross.sh
+
       - name: Reconciliation and repair suites (isolated OCS + MongoDB)
         run: |
           set -e

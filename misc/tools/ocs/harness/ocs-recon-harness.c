@@ -39,6 +39,7 @@
 #include "reconciliation-scanner.h"
 #include "repair-engine.h"
 #include "repair-review.h"
+#include "ocs-sms-op.h"
 #include "ocs-harness-isolation.h"
 
 #undef OGS_LOG_DOMAIN
@@ -629,6 +630,138 @@ static void scenario_repair_index(void)
     mongoc_collection_destroy(ops);
 }
 
+
+/* ── cross-process stale-worker scenarios ────────────────────────── */
+
+/*
+ * Blocking hook: prints the synchronization point and waits for one byte on
+ * stdin. The controlling test script starts the second process, lets it
+ * finish, then releases this one — the exact window a stale worker occupies.
+ */
+static void blocking_hook(const char *point)
+{
+    char c;
+    printf("HOOK %s\n", point);
+    fflush(stdout);
+    if (read(0, &c, 1) != 1) {
+        /* stdin closed: continue rather than hang the process */
+    }
+}
+
+static void sms_cross_init(ocs_sms_op_t *op)
+{
+    memset(op, 0, sizeof(*op));
+    snprintf(op->imsi, sizeof(op->imsi), "999000000000921");
+    snprintf(op->session_id, sizeof(op->session_id), "cross-process-sms;1");
+    op->cc_request_type = 4;
+    op->cc_request_number = 0;
+    op->count = 1;
+}
+
+static int64_t sms_used_of(const char *db, const char *imsi)
+{
+    mongoc_client_t *client = (mongoc_client_t *)ogs_mongoc()->client;
+    mongoc_collection_t *coll = mongoc_client_get_collection(client, db,
+            "ocs_balances");
+    bson_t *q = BCON_NEW("imsi", BCON_UTF8(imsi));
+    mongoc_cursor_t *cur = mongoc_collection_find_with_opts(coll, q, NULL, NULL);
+    const bson_t *doc = NULL;
+    int64_t used = -1;
+    if (mongoc_cursor_next(cur, &doc)) {
+        bson_iter_t it;
+        if (bson_iter_init_find(&it, doc, "sms_used"))
+            used = bson_iter_as_int64(&it);
+    }
+    mongoc_cursor_destroy(cur);
+    bson_destroy(q);
+    mongoc_collection_destroy(coll);
+    return used;
+}
+
+static void scenario_sms_cross_a(void)
+{
+    ocs_sms_op_t op;
+    ocs_sms_op_begin_t how = OCS_SMS_OP_BEGIN_ERROR;
+    int rc;
+
+    sms_cross_init(&op);
+    ocs_sms_op_set_test_hook(blocking_hook);
+
+    rc = ocs_sms_op_begin(&op, &how);
+    printf("begin rc=%d how=%d state=%d\n", rc, (int)how, (int)op.state);
+    if (rc != OGS_OK || how == OCS_SMS_OP_BEGIN_BLOCKED) return;
+
+    rc = ocs_sms_op_apply_debit(&op);
+    printf("apply rc=%d state=%d sms_used=%lld\n", rc, (int)op.state,
+            (long long)sms_used_of(ogs_mongoc()->name, op.imsi));
+    fflush(stdout);
+}
+
+static void scenario_sms_cross_b(void)
+{
+    ocs_sms_op_t op;
+    ocs_sms_op_begin_t how = OCS_SMS_OP_BEGIN_ERROR;
+    int rc;
+
+    sms_cross_init(&op);
+    rc = ocs_sms_op_begin(&op, &how);
+    printf("begin rc=%d how=%d state=%d\n", rc, (int)how, (int)op.state);
+    if (rc != OGS_OK || how == OCS_SMS_OP_BEGIN_BLOCKED) return;
+
+    rc = ocs_sms_op_apply_debit(&op);
+    printf("apply rc=%d state=%d\n", rc, (int)op.state);
+    if (rc != OGS_OK) return;
+
+    rc = ocs_sms_op_complete_with_usage(&op, "sms_rg4001_si1", 4001, 1,
+            "tel:18800000001", "tel:18800000002", 0, "calling",
+            "calling-party-address");
+    printf("complete rc=%d state=%d sms_used=%lld\n", rc, (int)op.state,
+            (long long)sms_used_of(ogs_mongoc()->name, op.imsi));
+    fflush(stdout);
+}
+
+static void settle_cross_run(void)
+{
+    int64_t avail = 0;
+    int exhausted = 0;
+    int rc = ocs_db_settle_active_reservation("999000000000922",
+            "cross-process-gy;1", "cmnet", 100, &avail, &exhausted);
+    printf("settle rc=%d available=%lld exhausted=%d\n",
+            rc, (long long)avail, exhausted);
+    fflush(stdout);
+}
+
+static void scenario_settle_cross_a(void)
+{
+    ocs_db_set_test_hook(blocking_hook);
+    settle_cross_run();
+}
+
+static void scenario_settle_cross_b(void)
+{
+    settle_cross_run();
+}
+
+
+static void release_cross_run(void)
+{
+    int rc = ocs_db_release_active_reservation("999000000000923",
+            "cross-process-release;1", "cmnet");
+    printf("release rc=%d\n", rc);
+    fflush(stdout);
+}
+
+static void scenario_release_cross_a(void)
+{
+    ocs_db_set_test_hook(blocking_hook);
+    release_cross_run();
+}
+
+static void scenario_release_cross_b(void)
+{
+    release_cross_run();
+}
+
 /* ── main ────────────────────────────────────────────────────────── */
 
 static int usage(void)
@@ -662,7 +795,13 @@ int main(int argc, char **argv)
     } else if (!strcmp(scenario, "history-db") ||
                !strcmp(scenario, "repair-cas") ||
                !strcmp(scenario, "isolation-probe") ||
-               !strcmp(scenario, "repair-index")) {
+               !strcmp(scenario, "repair-index") ||
+               !strcmp(scenario, "sms-cross-a") ||
+               !strcmp(scenario, "sms-cross-b") ||
+               !strcmp(scenario, "settle-cross-a") ||
+               !strcmp(scenario, "settle-cross-b") ||
+               !strcmp(scenario, "release-cross-a") ||
+               !strcmp(scenario, "release-cross-b")) {
         if (!uri || !uri[0]) {
             fprintf(stderr, "harness: OCS_TEST_MONGODB_URI is required\n");
             return 2;
@@ -692,6 +831,18 @@ int main(int argc, char **argv)
             scenario_repair_cas();
         } else if (!strcmp(scenario, "repair-index")) {
             scenario_repair_index();
+        } else if (!strcmp(scenario, "sms-cross-a")) {
+            scenario_sms_cross_a();
+        } else if (!strcmp(scenario, "sms-cross-b")) {
+            scenario_sms_cross_b();
+        } else if (!strcmp(scenario, "settle-cross-a")) {
+            scenario_settle_cross_a();
+        } else if (!strcmp(scenario, "settle-cross-b")) {
+            scenario_settle_cross_b();
+        } else if (!strcmp(scenario, "release-cross-a")) {
+            scenario_release_cross_a();
+        } else if (!strcmp(scenario, "release-cross-b")) {
+            scenario_release_cross_b();
         } else {
             int probe_rc = scenario_isolation_probe();
             printf("\nchecks: passed=%d failed=%d\n",

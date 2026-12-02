@@ -3774,6 +3774,13 @@ static int ocs_db_balance_has_settle_token(const char *imsi,
  * Settle the active reservation for a session + apn.
  * Calculates actual debit, updates balance, marks reservation as settled.
  */
+static ocs_db_test_hook_t db_test_hook = NULL;
+
+void ocs_db_set_test_hook(ocs_db_test_hook_t hook)
+{
+    db_test_hook = hook;
+}
+
 int ocs_db_settle_active_reservation(const char *imsi,
         const char *session_id, const char *apn,
         uint64_t used_octets,
@@ -4148,6 +4155,42 @@ int ocs_db_settle_active_reservation(const char *imsi,
         }
     }
 
+    /*
+     * Step 3b: claim the settlement on the balance before the delta.
+     *
+     * The token must be present for the delta update to match, so a worker
+     * that resumes after another owner applied and retired the token cannot
+     * apply the same settlement a second time. A crash between claim and
+     * delta leaves the token in place and the retry re-uses it.
+     */
+    {
+        int claim_matched;
+
+        query = BCON_NEW(
+                "imsi", BCON_UTF8(imsi),
+                "settle_tokens", "{", "$ne", BCON_UTF8(token), "}");
+        update = BCON_NEW(
+                "$push", "{", "settle_tokens", BCON_UTF8(token), "}",
+                "$set", "{", "updated_at", BCON_UTF8(timestamp), "}");
+
+        claim_matched = ocs_db_update_one_count(
+                (mongoc_collection_t *)db_state.collection.balance,
+                query, update, &error);
+        bson_destroy(query);
+        bson_destroy(update);
+
+        if (claim_matched < 0) {
+            ogs_error("[ocs] settle_reservation token claim failed: "
+                      "imsi=%s session=%s token=%s error=%s",
+                    imsi, session_id, token, error.message);
+            ogs_thread_mutex_unlock(&ctx->db_lock);
+            return OCS_DB_SETTLE_ERROR;
+        }
+    }
+
+    if (db_test_hook)
+        db_test_hook("after-settle-claim");
+
     {
         int64_t delta_reserved;
 
@@ -4174,7 +4217,7 @@ int ocs_db_settle_active_reservation(const char *imsi,
          */
         query = BCON_NEW(
                 "imsi", BCON_UTF8(imsi),
-                "settle_tokens", "{", "$ne", BCON_UTF8(token), "}");
+                "settle_tokens", BCON_UTF8(token));
         update = BCON_NEW(
                 "$inc",
                 "{",
@@ -4187,7 +4230,7 @@ int ocs_db_settle_active_reservation(const char *imsi,
                 "{",
                     "updated_at", BCON_UTF8(timestamp),
                 "}",
-                "$push",
+                "$pull",
                 "{",
                     "settle_tokens", BCON_UTF8(token),
                 "}");
@@ -4397,16 +4440,21 @@ int ocs_db_release_active_reservation(const char *imsi,
 
     int64_t reserved = 0;
     int64_t used = 0;
-    int64_t current_available = 0;
-    int64_t current_reserved = 0;
     int64_t return_amount = 0;
+    int64_t plan_return = 0;
+    bson_oid_t resv_oid;
+    char token[25] = "";
+    char plan_token[25] = "";
+    int have_oid = 0;
+    int adopted = 0;
+    int matched;
 
     if (!db_state.initialized) return OGS_ERROR;
     if (!imsi || !session_id || !apn) return OGS_ERROR;
 
     get_iso8601(timestamp, sizeof(timestamp));
 
-    /* Read active reservation */
+    /* Read the newest active reservation for the session. */
     query = BCON_NEW(
             "session_id", BCON_UTF8(session_id),
             "apn", BCON_UTF8(apn),
@@ -4427,110 +4475,191 @@ int ocs_db_release_active_reservation(const char *imsi,
         if (bson_iter_init_find(&iter, doc, "used_octets") &&
             BSON_ITER_HOLDS_INT64(&iter))
             used = bson_iter_int64(&iter);
+        if (bson_iter_init_find(&iter, doc, "_id") &&
+            BSON_ITER_HOLDS_OID(&iter)) {
+            bson_oid_copy(bson_iter_oid(&iter), &resv_oid);
+            have_oid = 1;
+        }
+        if (bson_iter_init_find(&iter, doc, "release_token") &&
+            BSON_ITER_HOLDS_UTF8(&iter))
+            ogs_cpystrn(plan_token, bson_iter_utf8(&iter, NULL),
+                    sizeof(plan_token));
+        if (bson_iter_init_find(&iter, doc, "release_return") &&
+            BSON_ITER_HOLDS_NUMBER(&iter))
+            plan_return = bson_iter_as_int64(&iter);
     }
     mongoc_cursor_destroy(cursor);
     bson_destroy(query);
     bson_destroy(opts);
 
-    return_amount = reserved - used;
-    if (return_amount <= 0) {
-        /* Nothing to release, just close the reservation */
-        query = BCON_NEW(
-                "session_id", BCON_UTF8(session_id),
-                "apn", BCON_UTF8(apn),
-                "state", BCON_UTF8("active"));
-        update = BCON_NEW(
-                "$set",
-                "{",
-                    "state", BCON_UTF8("released"),
-                    "updated_at", BCON_UTF8(timestamp),
-                    "closed_at", BCON_UTF8(timestamp),
-                "}");
-        mongoc_collection_update(
-                (mongoc_collection_t *)db_state.collection.reservation,
-                MONGOC_UPDATE_NONE, query, update, NULL, &error);
-        bson_destroy(query);
-        bson_destroy(update);
+    if (!have_oid) {
+        /* Nothing active: already released or never reserved. */
         ogs_thread_mutex_unlock(&ctx->db_lock);
+        ogs_info("[ocs] release_reservation: no active reservation "
+                 "imsi=%s session=%s", imsi, session_id);
         return OGS_OK;
     }
 
-    /* Read current balance */
-    query = BCON_NEW("imsi", BCON_UTF8(imsi));
-    opts = BCON_NEW("limit", BCON_INT64(1));
+    return_amount = reserved - used;
+    if (return_amount < 0) return_amount = 0;
 
-    cursor = mongoc_collection_find_with_opts(
-            (mongoc_collection_t *)db_state.collection.balance,
-            query, opts, NULL);
+    /*
+     * Claim the release. The token lives on the reservation, so exactly one
+     * worker can release this quota; a crash or a competing process adopts the
+     * recorded plan instead of recomputing it.
+     */
+    if (plan_token[0]) {
+        ogs_cpystrn(token, plan_token, sizeof(token));
+        return_amount = plan_return;
+        adopted = 1;
+    } else {
+        bson_oid_t tok;
+        bson_oid_init(&tok, NULL);
+        bson_oid_to_string(&tok, token);
 
-    if (mongoc_cursor_next(cursor, &doc)) {
-        if (bson_iter_init_find(&iter, doc, "data_available") &&
-            BSON_ITER_HOLDS_INT64(&iter))
-            current_available = bson_iter_int64(&iter);
-        if (bson_iter_init_find(&iter, doc, "data_reserved") &&
-            BSON_ITER_HOLDS_INT64(&iter))
-            current_reserved = bson_iter_int64(&iter);
-    }
-    mongoc_cursor_destroy(cursor);
-    bson_destroy(query);
-    bson_destroy(opts);
+        query = BCON_NEW(
+                "_id", BCON_OID(&resv_oid),
+                "state", BCON_UTF8("active"),
+                "release_token", "{", "$exists", BCON_BOOL(false), "}");
+        update = BCON_NEW(
+                "$set", "{",
+                    "release_token", BCON_UTF8(token),
+                    "release_state", BCON_UTF8("pending"),
+                    "release_return", BCON_INT64(return_amount),
+                    "updated_at", BCON_UTF8(timestamp),
+                "}");
 
-    /* Update balance: return unused to available */
-    query = BCON_NEW("imsi", BCON_UTF8(imsi));
-    update = BCON_NEW(
-            "$set",
-            "{",
-                "data_available", BCON_INT64(current_available + return_amount),
-                "data_reserved", BCON_INT64(current_reserved - reserved),
-                "updated_at", BCON_UTF8(timestamp),
-            "}",
-            "$inc",
-            "{",
-                "version", BCON_INT64(1),
-            "}");
-
-    if (!mongoc_collection_update(
-            (mongoc_collection_t *)db_state.collection.balance,
-            MONGOC_UPDATE_NONE, query, update, NULL, &error)) {
-        ogs_error("[ocs] release_reservation balance update failed: %s",
-                error.message);
-        ogs_thread_mutex_unlock(&ctx->db_lock);
+        matched = ocs_db_update_one_count(
+                (mongoc_collection_t *)db_state.collection.reservation,
+                query, update, &error);
         bson_destroy(query);
         bson_destroy(update);
+
+        if (matched < 0) {
+            ogs_error("[ocs] release_reservation claim failed: "
+                      "imsi=%s session=%s error=%s", imsi, session_id,
+                    error.message);
+            ogs_thread_mutex_unlock(&ctx->db_lock);
+            return OGS_ERROR;
+        }
+        if (matched == 0) {
+            query = BCON_NEW("_id", BCON_OID(&resv_oid));
+            opts = BCON_NEW("limit", BCON_INT64(1));
+            cursor = mongoc_collection_find_with_opts(
+                    (mongoc_collection_t *)db_state.collection.reservation,
+                    query, opts, NULL);
+            if (cursor && mongoc_cursor_next(cursor, &doc)) {
+                if (bson_iter_init_find(&iter, doc, "release_token") &&
+                    BSON_ITER_HOLDS_UTF8(&iter)) {
+                    ogs_cpystrn(token, bson_iter_utf8(&iter, NULL),
+                            sizeof(token));
+                    adopted = 1;
+                }
+                if (bson_iter_init_find(&iter, doc, "release_return") &&
+                    BSON_ITER_HOLDS_NUMBER(&iter))
+                    return_amount = bson_iter_as_int64(&iter);
+            }
+            if (cursor) mongoc_cursor_destroy(cursor);
+            bson_destroy(query);
+            bson_destroy(opts);
+
+            if (!adopted) {
+                ogs_thread_mutex_unlock(&ctx->db_lock);
+                ogs_info("[ocs] release_reservation: already released "
+                         "imsi=%s session=%s", imsi, session_id);
+                return OGS_OK;
+            }
+        }
+    }
+
+    /*
+     * Balance claim + delta, guarded by token presence. After another worker
+     * applies and pulls the token, this update no longer matches.
+     */
+    query = BCON_NEW(
+            "imsi", BCON_UTF8(imsi),
+            "settle_tokens", "{", "$ne", BCON_UTF8(token), "}");
+    update = BCON_NEW(
+            "$push", "{", "settle_tokens", BCON_UTF8(token), "}",
+            "$set", "{", "updated_at", BCON_UTF8(timestamp), "}");
+    matched = ocs_db_update_one_count(
+            (mongoc_collection_t *)db_state.collection.balance,
+            query, update, &error);
+    bson_destroy(query);
+    bson_destroy(update);
+    if (matched < 0) {
+        ogs_error("[ocs] release_reservation token claim failed: %s",
+                error.message);
+        ogs_thread_mutex_unlock(&ctx->db_lock);
         return OGS_ERROR;
     }
+
+    if (db_test_hook)
+        db_test_hook("after-release-claim");
+
+    query = BCON_NEW(
+            "imsi", BCON_UTF8(imsi),
+            "settle_tokens", BCON_UTF8(token));
+    update = BCON_NEW(
+            "$inc", "{",
+                "data_available", BCON_INT64(return_amount),
+                "data_reserved", BCON_INT64(-reserved),
+                "version", BCON_INT64(1),
+            "}",
+            "$set", "{", "updated_at", BCON_UTF8(timestamp), "}",
+            "$pull", "{", "settle_tokens", BCON_UTF8(token), "}");
+
+    matched = ocs_db_update_one_count(
+            (mongoc_collection_t *)db_state.collection.balance,
+            query, update, &error);
     bson_destroy(query);
     bson_destroy(update);
 
-    /* Mark reservation as released */
+    if (matched < 0) {
+        ogs_error("[ocs] release_reservation balance update failed: %s",
+                error.message);
+        ogs_thread_mutex_unlock(&ctx->db_lock);
+        return OGS_ERROR;
+    }
+    if (matched == 0) {
+        ogs_warn("[ocs] release_reservation: delta already applied "
+                 "imsi=%s session=%s token=%s", imsi, session_id, token);
+    }
+
+    /* Terminal state, only from active. */
     query = BCON_NEW(
-            "session_id", BCON_UTF8(session_id),
-            "apn", BCON_UTF8(apn),
+            "_id", BCON_OID(&resv_oid),
             "state", BCON_UTF8("active"));
     update = BCON_NEW(
-            "$set",
-            "{",
+            "$set", "{",
                 "state", BCON_UTF8("released"),
+                "release_state", BCON_UTF8("released"),
                 "released_octets", BCON_INT64(return_amount),
                 "updated_at", BCON_UTF8(timestamp),
                 "closed_at", BCON_UTF8(timestamp),
             "}");
-
-    if (!mongoc_collection_update(
+    matched = ocs_db_update_one_count(
             (mongoc_collection_t *)db_state.collection.reservation,
-            MONGOC_UPDATE_NONE, query, update, NULL, &error)) {
-        ogs_error("[ocs] release_reservation update failed: %s",
-                error.message);
-    }
+            query, update, &error);
     bson_destroy(query);
     bson_destroy(update);
 
     ogs_thread_mutex_unlock(&ctx->db_lock);
 
+    if (matched < 0) {
+        ogs_error("[ocs] release_reservation reservation update failed: %s",
+                error.message);
+        return OGS_ERROR;
+    }
+    if (matched == 0) {
+        ogs_warn("[ocs] release_reservation: reservation already terminal "
+                 "imsi=%s session=%s", imsi, session_id);
+    }
+
     ogs_info("[ocs] release_reservation imsi=%s session=%s apn=%s "
-             "reserved=%ld used=%ld returned=%ld",
-            imsi, session_id, apn,
-            (long)reserved, (long)used, (long)return_amount);
+             "reserved=%ld used=%ld returned=%ld adopted=%d",
+            imsi, session_id, apn, (long)reserved, (long)used,
+            (long)return_amount, adopted);
 
     return OGS_OK;
 }

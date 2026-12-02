@@ -114,6 +114,17 @@ int ocs_sms_op_reject(ocs_sms_op_t *op, const char *reason);
 /* Mark an operation that cannot be reconciled without manual review. */
 int ocs_sms_op_mark_recovery_required(ocs_sms_op_t *op, const char *reason);
 
+/*
+ * Test-only synchronization hook (harness only; ocsd never installs one).
+ *
+ * Called after the ownership CAS has been won and immediately before the
+ * balance mutation, so a two-process test can hold the winner at the exact
+ * window a stale worker would occupy. Not settable from configuration, the
+ * environment or the network.
+ */
+typedef void (*ocs_sms_test_hook_t)(const char *point);
+void ocs_sms_op_set_test_hook(ocs_sms_test_hook_t hook);
+
 #ifdef __cplusplus
 }
 #endif
