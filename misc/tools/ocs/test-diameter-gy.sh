@@ -197,6 +197,14 @@ octet_case output      output        600 800
 octet_case both        both          600 800
 octet_case total_input total+input   600 800
 
+# Zero total with a real directional counter must not undercharge.
+seed 999000000000955 "diam-zero-total;1" plan_zero_total 100000000 1000
+peer_run zero-total 999000000000955 "diam-zero-total;1" --requested 1000 \
+    --used-form zero-total --update-used 600 --terminate-used 0
+read -r USED RES AVAIL TOTAL <<<"$(balance 999000000000955)"
+assert_eq "zero total with input counter charges the counter" 600 "$USED"
+check_b1 999000000000955
+
 # Deliberately contradictory total/input pair: total must win.
 seed 999000000000933 "diam-conflict;1" plan_conflict 100000000 1000
 peer_run conflict-real 999000000000933 "diam-conflict;1" --requested 1000 \

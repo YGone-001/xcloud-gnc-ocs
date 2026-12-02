@@ -35,6 +35,7 @@ enum used_form {
     FORM_BOTH,
     FORM_TOTAL_AND_INPUT,
     FORM_CONFLICT,      /* total != input + output; total must win */
+    FORM_ZERO_TOTAL,    /* total = 0 with a non-zero input counter */
     FORM_OVERFLOW,      /* input + output wraps uint64 */
 };
 
@@ -188,6 +189,10 @@ static int used_unit_add(struct avp *utu, uint64_t value, enum used_form form)
         /* Deliberately contradictory: the total is authoritative. */
         if (avp_add_u64(NULL, utu, "CC-Total-Octets", value) != 0) return -1;
         return avp_add_u64(NULL, utu, "CC-Input-Octets", value / 6);
+    case FORM_ZERO_TOTAL:
+        /* Malformed encoding seen in the field: zero total, real counters. */
+        if (avp_add_u64(NULL, utu, "CC-Total-Octets", 0) != 0) return -1;
+        return avp_add_u64(NULL, utu, "CC-Input-Octets", value);
     case FORM_OVERFLOW:
         if (avp_add_u64(NULL, utu, "CC-Input-Octets",
                     UINT64_MAX) != 0) return -1;
@@ -544,6 +549,8 @@ int main(int argc, char **argv)
                 opt.form = FORM_TOTAL_AND_INPUT;
             else if (!strcmp(optarg, "conflict"))
                 opt.form = FORM_CONFLICT;
+            else if (!strcmp(optarg, "zero-total"))
+                opt.form = FORM_ZERO_TOTAL;
             else if (!strcmp(optarg, "overflow"))
                 opt.form = FORM_OVERFLOW;
             else {
@@ -561,6 +568,8 @@ int main(int argc, char **argv)
                 opt.terminate_form = FORM_TOTAL_AND_INPUT;
             else if (!strcmp(optarg, "conflict"))
                 opt.terminate_form = FORM_CONFLICT;
+            else if (!strcmp(optarg, "zero-total"))
+                opt.terminate_form = FORM_ZERO_TOTAL;
             else if (!strcmp(optarg, "overflow"))
                 opt.terminate_form = FORM_OVERFLOW;
             else {

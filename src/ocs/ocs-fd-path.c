@@ -464,8 +464,20 @@ static int ocs_gy_used_units_total(const ocs_gy_used_units_t *u,
         uint64_t *total)
 {
     if (u->have_total) {
-        *total = u->total;
-        return 0;
+        /*
+         * An explicit non-zero total is authoritative. A zero total together
+         * with non-zero directional counters is a known malformed encoding:
+         * treating it as zero would undercharge, so the counters are used and
+         * the inconsistency is logged. A zero total with no counters is a
+         * genuine zero-usage report.
+         */
+        if (u->total != 0 || (!u->have_input && !u->have_output)) {
+            *total = u->total;
+            return 0;
+        }
+        ogs_warn("[ocs] used-unit zero total with directional counters "
+                 "input=%lu output=%lu, using the directional sum",
+                (unsigned long)u->input, (unsigned long)u->output);
     }
     if (u->have_input || u->have_output) {
         if (u->input > UINT64_MAX - u->output)
