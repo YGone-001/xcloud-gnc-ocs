@@ -93,6 +93,9 @@ jobs:
       - name: Build reconciliation harness
         run: ninja -C build src/ocs/ocs-recon-harness
 
+      - name: Build synthetic Diameter peer (test-only, not installed)
+        run: ninja -C build src/ocs/ocs-diameter-peer
+
       - name: Charging integrity suite (isolated disposable MongoDB)
         run: ./misc/tools/ocs/test-charging-integrity.sh
 
@@ -130,6 +133,9 @@ jobs:
 
       - name: Stale-worker mutation fencing (two processes)
         run: ./misc/tools/ocs/run-recon-isolated.sh misc/tools/ocs/test-stale-worker-cross.sh
+
+      - name: Diameter Gy integration (transport, lifecycle, 64-bit matrix)
+        run: ./misc/tools/ocs/test-diameter-gy.sh
 
       - name: Reconciliation and repair suites (isolated OCS + MongoDB)
         run: |

@@ -1,64 +1,348 @@
 #!/bin/bash
-# test-diameter-gy.sh — real Diameter Gy lifecycle against the isolated OCS.
+# test-diameter-gy.sh — real Diameter Gy integration suite.
 #
-# STATUS: EXPERIMENTAL / NOT PASSING. The peer establishes CER/CEA and can build
-# CCR-I/U/T, but the single-connection handshake with the isolated OCS is not yet
-# stabilised (see reports/SYNTHETIC-DIAMETER-GY-PEER-STATUS.md). Not wired to CI.
+# Runs against the disposable environment produced by run-recon-isolated.sh in
+# explicit Diameter mode (OCS_TEST_DIAMETER_PEER=1). The synthetic peer is the
+# TCP responder; the isolated OCS dials it, and the peer then sends CCR-I/U/T
+# over the same connection so the production Gy handler is exercised.
+#
+# Covered: transport, routing, lifecycle, octet interpretation (total /
+# directional / combined / contradictory / overflow) and the 64-bit matrix.
 set -uo pipefail
+
+PEER_MODE="$(printenv OCS_TEST_DIAMETER_MODE || true)"
+if [ "$PEER_MODE" != "1" ]; then
+    ISO_MANIFEST="$(printenv OCS_TEST_ISOLATION_MANIFEST || true)"
+    if [ -n "$ISO_MANIFEST" ]; then
+        echo "ABORT: Diameter mode is required but not enabled" >&2
+        exit 2
+    fi
+    HERE="$(cd "$(dirname "$0")" && pwd)"
+    exec env OCS_TEST_DIAMETER_PEER=1 "$HERE/run-recon-isolated.sh" "$0" "$@"
+fi
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 . "$HERE/lib/ocs-test-env.sh"
 ocs_test_env_require
 
-PEER="$HERE/../../../build/src/ocs/ocs-diameter-peer"
-IMSI="999000000000930"
-PLAN="default_plan"
-SESS="gy-peer-test;1"
-PASS=0; FAIL=0
+ROOT="$(cd "$HERE/../../.." && pwd)"
+PEER="$(printenv OCS_DIAMETER_PEER_BIN || true)"
+[ -n "$PEER" ] || PEER="$ROOT/build/src/ocs/ocs-diameter-peer"
+URI="$OCS_TEST_MONGODB_URI"
+CASEDIR="$OCS_TEST_WORKDIR/diameter"
+mkdir -p "$CASEDIR"
+
+PASS=0
+FAIL=0
 pass() { echo "PASS  $1"; PASS=$((PASS + 1)); }
 fail() { echo "FAIL  $1"; FAIL=$((FAIL + 1)); }
 
-mongosh "$OCS_TEST_MONGODB_URI" --quiet --eval "
-    db.ocs_subscribers.deleteMany({imsi: '$IMSI'});
-    db.ocs_balances.deleteMany({imsi: '$IMSI'});
-    db.ocs_sessions.deleteMany({session_id: '$SESS'});
-    db.ocs_reservations.deleteMany({session_id: '$SESS'});
-    db.ocs_usage_records.deleteMany({session_id: '$SESS'});
-    db.ocs_tariff_plans.deleteMany({plan_id: '$PLAN'});
-    db.ocs_subscribers.insertOne({imsi: '$IMSI', status: 'active', plan_id: '$PLAN'});
-    db.ocs_balances.insertOne({imsi: '$IMSI',
-        data_total: NumberLong(100000000), data_used: NumberLong(0),
-        data_reserved: NumberLong(0), data_available: NumberLong(100000000)});
-    db.ocs_tariff_plans.insertOne({plan_id: '$PLAN', quota_per_grant: NumberLong(1000),
-        validity_time: 300, rules: [{rule_id: 'peer_test_rule', apn: 'internet',
-        rating_group: NumberLong(1001), service_identifier: NumberLong(1),
-        unit: 'octets', quota_per_grant: NumberLong(1000), validity_time: 300,
-        charging_type: 'data_volume'}]});
-" >/dev/null 2>&1
+if [ ! -x "$PEER" ]; then
+    echo "ABORT: peer binary missing: $PEER" >&2
+    exit 2
+fi
 
-OUT="$("$PEER" "$OCS_TEST_DIAMETER_PEER_CONF" "$OCS_TEST_DIAMETER_OCS_ID" "$OCS_TEST_DIAMETER_PORT" "$IMSI" internet "$SESS" 1000 600 2>&1)"
-RC=$?
-echo "$OUT"
-[ "$RC" = "0" ] && pass "peer lifecycle returned success" \
-                 || fail "peer lifecycle rc=$RC"
-echo "$OUT" | grep -q "CCA type=1 result=2001 granted=1000" \
-    && pass "CCA-I granted 1000" || fail "CCA-I mismatch"
-echo "$OUT" | grep -q "CCA type=2 result=2001" \
-    && pass "CCA-U accepted" || fail "CCA-U mismatch"
-echo "$OUT" | grep -q "CCA type=3 result=2001" \
-    && pass "CCA-T accepted" || fail "CCA-T mismatch"
+mongosh_q() { mongosh "$URI" --quiet --eval "$1"; }
 
-read -r USED RES AVAIL < <(mongosh "$OCS_TEST_MONGODB_URI" --quiet --eval "
-    var b = db.ocs_balances.findOne({imsi: '$IMSI'});
-    print(Number(b.data_used), Number(b.data_reserved), Number(b.data_available));
-" | tr -d '\r')
-[ "$USED" = "600" ] && pass "data_used=600" || fail "data_used=$USED"
-[ "$RES" = "0" ] && pass "data_reserved released" || fail "data_reserved=$RES"
-[ "$AVAIL" = "99999400" ] && pass "data_available decremented once" \
-                          || fail "data_available=$AVAIL"
-ST="$(mongosh "$OCS_TEST_MONGODB_URI" --quiet --eval \
-    "print(db.ocs_sessions.findOne({session_id:'$SESS'}).state)" | tr -d '\r')"
-[ "$ST" = "closed" ] && pass "session closed" || fail "session state=$ST"
+seed() { # imsi session plan total grant
+    local imsi="$1" sid="$2" plan="$3" total="$4" grant="$5"
+    mongosh_q "
+        db.ocs_subscribers.deleteMany({imsi:'$imsi'});
+        db.ocs_balances.deleteMany({imsi:'$imsi'});
+        db.ocs_sessions.deleteMany({session_id:'$sid'});
+        db.ocs_reservations.deleteMany({session_id:'$sid'});
+        db.ocs_usage_records.deleteMany({session_id:'$sid'});
+        db.ocs_charging_operations.deleteMany({imsi:'$imsi'});
+        db.ocs_tariff_plans.deleteMany({plan_id:'$plan'});
+        db.ocs_subscribers.insertOne({imsi:'$imsi', msisdn:'999000000000',
+            status:'active', plan_id:'$plan'});
+        db.ocs_balances.insertOne({imsi:'$imsi',
+            data_total:NumberLong('$total'), data_used:NumberLong(0),
+            data_reserved:NumberLong(0),
+            data_available:NumberLong('$total'), version:NumberInt(1)});
+        db.ocs_tariff_plans.insertOne({plan_id:'$plan',
+            quota_per_grant:NumberLong('$grant'), validity_time:NumberInt(300),
+            rules:[{rule_id:'r1', apn:'internet', rating_group:NumberInt(1001),
+                service_identifier:NumberInt(1), unit:'octets',
+                quota_per_grant:NumberLong('$grant'),
+                validity_time:NumberInt(300), charging_type:'data_volume'}]});
+    " >/dev/null 2>&1
+}
+
+peer_run() { # name imsi sid [peer args...]
+    local name="$1" imsi="$2" sid="$3"
+    shift 3
+    local log="$CASEDIR/$name.log"
+    timeout 120 "$PEER" \
+        --conf "$OCS_TEST_DIAMETER_PEER_CONF" \
+        --ocs-id "$OCS_TEST_DIAMETER_OCS_ID" \
+        --ocs-realm "$OCS_TEST_DIAMETER_OCS_REALM" \
+        --imsi "$imsi" --apn internet --session "$sid" \
+        "$@" > "$log" 2>&1
+    local rc=$?
+    PEER_RC=$rc
+    PEER_OUT="$(cat "$log")"
+    return $rc
+}
+
+balance() { # imsi -> used reserved available total (exact integers)
+    mongosh_q "
+        var b = db.ocs_balances.findOne({imsi:'$1'});
+        print(b.data_used.toString() + ' ' + b.data_reserved.toString() +
+              ' ' + b.data_available.toString() + ' ' +
+              b.data_total.toString());
+    " | tr -d '\r'
+}
+
+session_state() {
+    mongosh_q "
+        var s = db.ocs_sessions.findOne({session_id:'$1'});
+        print(s ? s.state : 'missing');
+    " | tr -d '\r'
+}
+
+usage_count() {
+    mongosh_q "print(db.ocs_usage_records.countDocuments({session_id:'$1'}))" \
+        | tr -d '\r'
+}
+
+active_reserved() {
+    mongosh_q "
+        var r = db.ocs_reservations.aggregate([
+            {\$match:{imsi:'$1', state:'active'}},
+            {\$group:{_id:null, t:{\$sum:'\$reserved_octets'}}}]).toArray();
+        print(r.length ? r[0].t.toString() : '0');
+    " | tr -d '\r'
+}
+
+check_b1() { # imsi
+    local diff
+    diff="$(mongosh_q "
+        var r = db.ocs_balances.aggregate([
+            {\$match:{imsi:'$1'}},
+            {\$project:{d:{\$subtract:[
+                {\$add:['\$data_used','\$data_reserved','\$data_available']},
+                '\$data_total']}}}]).toArray();
+        print(r[0].d.toString());
+    " | tr -d '\r')"
+    [ "$diff" = "0" ] && pass "B1 holds for $1" || fail "B1 broken for $1 (delta=$diff)"
+}
+
+check_b2() { # imsi
+    local bal_reserved sum
+    bal_reserved="$(balance "$1" | awk '{print $2}')"
+    sum="$(active_reserved "$1")"
+    [ "$bal_reserved" = "$sum" ] && pass "B2 holds for $1" \
+        || fail "B2 broken for $1 (balance=$bal_reserved rows=$sum)"
+}
+
+assert_eq() { # description expected actual
+    if [ "$2" = "$3" ]; then
+        pass "$1"
+    else
+        fail "$1 (expected $2, got $3)"
+    fi
+}
+
+expect_result() { # name step expected
+    echo "$PEER_OUT" | grep -q "^RESULT $2 result=$3 " \
+        && pass "$1: $2 result $3" \
+        || fail "$1: $2 did not return $3"
+}
+
+# ── 1. transport ─────────────────────────────────────────────────────
+echo ""
+echo "== transport / negotiation =="
+seed 999000000000931 "diam-transport;1" plan_diam_transport 100000000 1000
+peer_run transport 999000000000931 "diam-transport;1" \
+    --requested 1000 --update-used 600 --terminate-used 200
+assert_eq "peer exited cleanly after the full lifecycle" 0 "$PEER_RC"
+echo "$PEER_OUT" | grep -q "^PEER open" \
+    && pass "OCS peer reached STATE_OPEN" \
+    || fail "OCS peer never reached STATE_OPEN"
+expect_result transport I 2001
+expect_result transport U 2001
+expect_result transport T 2001
+read -r USED RES AVAIL TOTAL <<<"$(balance 999000000000931)"
+assert_eq "smoke data_used = 800" 800 "$USED"
+assert_eq "smoke data_reserved = 0" 0 "$RES"
+assert_eq "smoke data_available = 99999200" 99999200 "$AVAIL"
+assert_eq "smoke session closed" closed "$(session_state 'diam-transport;1')"
+assert_eq "smoke usage records = 2" 2 "$(usage_count 'diam-transport;1')"
+check_b1 999000000000931
+check_b2 999000000000931
+
+# ── 2. octet interpretation matrix ───────────────────────────────────
+echo ""
+echo "== used-unit interpretation =="
+
+octet_case() { # name form update_value expected_used
+    local name="$1" form="$2" value="$3" expected="$4"
+    local imsi="999000000000932" sid="diam-$name;1" plan="plan_$name"
+    seed "$imsi" "$sid" "$plan" 100000000 1000
+    peer_run "$name" "$imsi" "$sid" --requested 1000 --used-form "$form" \
+        --update-used "$value" --terminate-used 200
+    local used res avail total
+    read -r used res avail total <<<"$(balance "$imsi")"
+    assert_eq "$name: charged $expected octets" "$expected" "$used"
+    assert_eq "$name: reservation released" 0 "$res"
+    assert_eq "$name: session closed" closed "$(session_state "$sid")"
+    check_b1 "$imsi"
+    check_b2 "$imsi"
+}
+
+octet_case total       total         600 800
+octet_case input       input         600 800
+octet_case output      output        600 800
+octet_case both        both          600 800
+octet_case total_input total+input   600 800
+
+# Deliberately contradictory total/input pair: total must win.
+seed 999000000000933 "diam-conflict;1" plan_conflict 100000000 1000
+peer_run conflict-real 999000000000933 "diam-conflict;1" --requested 1000 \
+    --used-form conflict --update-used 600 --terminate-used 0
+read -r USED RES AVAIL TOTAL <<<"$(balance 999000000000933)"
+assert_eq "conflict: total wins over input (600, not 700)" 600 "$USED"
+
+# ── 3. lifecycle variants ────────────────────────────────────────────
+echo ""
+echo "== lifecycle =="
+
+seed 999000000000934 "diam-multi;1" plan_multi 100000000 1000
+peer_run multi 999000000000934 "diam-multi;1" --requested 1000 \
+    --update-used 300 --update-used 300 --terminate-used 200
+read -r USED RES AVAIL TOTAL <<<"$(balance 999000000000934)"
+assert_eq "multiple CCR-U accumulate (300+300+200)" 800 "$USED"
+
+seed 999000000000935 "diam-zero;1" plan_zero 100000000 1000
+peer_run zero 999000000000935 "diam-zero;1" --requested 1000 \
+    --update-used 0 --terminate-used 0
+read -r USED RES AVAIL TOTAL <<<"$(balance 999000000000935)"
+assert_eq "zero usage charges nothing" 0 "$USED"
+assert_eq "zero usage releases the reservation" 0 "$RES"
+assert_eq "zero usage session closed" closed "$(session_state 'diam-zero;1')"
+
+seed 999000000000936 "diam-replay;1" plan_replay 100000000 1000
+peer_run replay 999000000000936 "diam-replay;1" --requested 1000 \
+    --update-used 600 --terminate-used 200 --duplicate-update \
+    --duplicate-terminate
+read -r USED RES AVAIL TOTAL <<<"$(balance 999000000000936)"
+assert_eq "duplicate CCR-U/T do not double charge" 800 "$USED"
+assert_eq "duplicate CCR-U replay answered 2001" 1 \
+    "$(echo "$PEER_OUT" | grep -c '^RESULT U-dup result=2001')"
+assert_eq "duplicate CCR-T replay answered 2001" 1 \
+    "$(echo "$PEER_OUT" | grep -c '^RESULT T-dup result=2001')"
+assert_eq "replay keeps two usage records" 2 "$(usage_count 'diam-replay;1')"
+
+# Overuse: report more than the grant.
+seed 999000000000937 "diam-overuse;1" plan_overuse 100000000 1000
+peer_run overuse 999000000000937 "diam-overuse;1" --requested 1000 \
+    --update-used 1500 --terminate-used 0
+read -r USED RES AVAIL TOTAL <<<"$(balance 999000000000937)"
+assert_eq "overuse charges the reported amount" 1500 "$USED"
+assert_eq "overuse decrements availability" 99998500 "$AVAIL"
+check_b1 999000000000937
+
+# Grant limited by balance.
+seed 999000000000938 "diam-exhaust;1" plan_exhaust 500 1000
+peer_run exhaust 999000000000938 "diam-exhaust;1" --requested 1000 \
+    --update-used 500 --terminate-used 0
+expect_result exhaust I 2001
+assert_eq "grant capped at available balance (500)" 1 \
+    "$(echo "$PEER_OUT" | grep -c '^RESULT I result=2001 granted=500')"
+
+# Unknown session: CCR-U without INITIAL must be refused and change nothing.
+seed 999000000000939 "diam-missing;1" plan_missing 100000000 1000
+peer_run missing 999000000000939 "diam-missing;1" --skip-initial \
+    --skip-terminate --update-used 100 --expect-update 5012
+read -r USED RES AVAIL TOTAL <<<"$(balance 999000000000939)"
+assert_eq "missing session charges nothing" 0 "$USED"
+assert_eq "missing session keeps the balance intact" 100000000 "$AVAIL"
+
+# Repeated updates drain the balance down to an explicit zero grant.
+seed 999000000000953 "diam-drain;1" plan_drain 1000 400
+peer_run drain 999000000000953 "diam-drain;1" --requested 400 \
+    --update-used 400 --update-used 400 --update-used 200 --terminate-used 0
+read -r USED RES AVAIL TOTAL <<<"$(balance 999000000000953)"
+assert_eq "drain: all quota charged" 1000 "$USED"
+assert_eq "drain: nothing left reserved" 0 "$RES"
+assert_eq "drain: availability exhausted" 0 "$AVAIL"
+assert_eq "drain: first update granted 400" 1 \
+    "$(echo "$PEER_OUT" | grep -c '^RESULT U result=2001 granted=400')"
+assert_eq "drain: second update granted the remainder (200)" 1 \
+    "$(echo "$PEER_OUT" | grep -c '^RESULT U result=2001 granted=200')"
+assert_eq "drain: final update granted zero" 1 \
+    "$(echo "$PEER_OUT" | grep -c '^RESULT U result=2001 granted=0')"
+check_b1 999000000000953
+check_b2 999000000000953
+
+# Unsupported charging type must be refused without accounting effects.
+seed 999000000000954 "diam-unsupported;1" plan_unsupported 100000 1000
+mongosh_q "
+    db.ocs_tariff_plans.updateOne({plan_id:'plan_unsupported'},
+        {\$set:{'rules.0.charging_type':'voice_time'}});" >/dev/null 2>&1
+peer_run unsupported 999000000000954 "diam-unsupported;1" --requested 1000 \
+    --skip-terminate --expect-initial 5012
+read -r USED RES AVAIL TOTAL <<<"$(balance 999000000000954)"
+assert_eq "unsupported units: nothing charged" 0 "$USED"
+assert_eq "unsupported units: balance intact" 100000 "$AVAIL"
+
+# ── 4. 64-bit matrix through the production handler ──────────────────
+echo ""
+echo "== 64-bit matrix =="
+TOTAL64=100000000000
+GRANT64=40000000000
+idx=0
+for V in 2147483647 2147483648 4294967295 4294967296 4294967297 \
+         8589934592 36920333088; do
+    idx=$((idx + 1))
+    imsi="99900000000094$idx"
+    sid="diam-64-$V;1"
+    plan="plan_64_$idx"
+    seed "$imsi" "$sid" "$plan" "$TOTAL64" "$GRANT64"
+    peer_run "64-$V" "$imsi" "$sid" --requested "$GRANT64" \
+        --update-used "$V" --terminate-used 0
+    read -r used res avail total <<<"$(balance "$imsi")"
+    expected_avail=$((TOTAL64 - V))
+    assert_eq "64-bit $V: charged exactly" "$V" "$used"
+    assert_eq "64-bit $V: reservation retired" 0 "$res"
+    assert_eq "64-bit $V: availability exact" "$expected_avail" "$avail"
+    check_b1 "$imsi"
+    check_b2 "$imsi"
+done
+
+# INT64_MAX is representable end to end.
+seed 999000000000951 "diam-int64max;1" plan_int64max \
+    9223372036854775807 9223372036854775807
+peer_run int64max 999000000000951 "diam-int64max;1" \
+    --requested 9223372036854775807 \
+    --update-used 9223372036854775807 --terminate-used 0
+read -r used res avail total <<<"$(balance 999000000000951)"
+assert_eq "INT64_MAX: charged exactly" 9223372036854775807 "$used"
+assert_eq "INT64_MAX: reservation retired" 0 "$res"
+assert_eq "INT64_MAX: availability is zero" 0 "$avail"
+check_b1 999000000000951
+
+# Values above INT64_MAX must be refused without touching the balance.
+reject_case() { # name used_value extra_args
+    local name="$1" value="$2"
+    shift 2
+    local imsi="999000000000952" sid="diam-$name;1" plan="plan_$name"
+    seed "$imsi" "$sid" "$plan" 1000 1000
+    peer_run "$name" "$imsi" "$sid" --requested 1000 \
+        --update-used "$value" --expect-update 5004 --terminate-used 0 "$@"
+    local used res avail total
+    read -r used res avail total <<<"$(balance "$imsi")"
+    assert_eq "$name: rejected update charges nothing" 0 "$used"
+    assert_eq "$name: rejected update keeps availability" 1000 "$avail"
+    assert_eq "$name: rejected update leaves one usage record (CCR-T only)" \
+        1 "$(usage_count "$sid")"
+    check_b1 "$imsi"
+}
+
+reject_case int64max_plus_one 9223372036854775808
+reject_case uint64max 18446744073709551615
+reject_case directional_overflow 0 --used-form overflow --terminate-form total
 
 echo ""
 echo "diameter gy: passed=$PASS failed=$FAIL"

@@ -43,13 +43,32 @@ grep -q '^ListenOn = "127.0.0.1"' "$CONF" \
 grep -q "^SecPort = 0" "$CONF" \
     && pass "secure port is explicitly disabled" \
     || fail "secure port is not explicitly disabled"
+PEER_MODE="$(printenv OCS_TEST_DIAMETER_MODE || true)"
+[ -n "$PEER_MODE" ] || PEER_MODE=0
 peers="$(grep -ci "^ConnectPeer" "$CONF" || true)"
-if [ "$peers" = "0" ]; then
-    pass "generated configuration contains no Diameter peer"
-elif [ "$peers" = "1" ] && grep -q '^ConnectPeer = "gy-peer-' "$CONF"; then
-    pass "generated configuration contains exactly the synthetic test peer"
+
+if [ "$PEER_MODE" = "1" ]; then
+    if [ "$peers" = "1" ] && grep -q '^ConnectPeer = "gy-peer-' "$CONF"; then
+        pass "explicit Diameter mode configures exactly one synthetic peer"
+    else
+        fail "explicit Diameter mode peer configuration is wrong ($peers)"
+    fi
+    grep -q 'ConnectTo = "127.0.0.1";' "$CONF"         && pass "test peer is addressed on numeric loopback"         || fail "test peer endpoint is not numeric loopback"
+    if [ -n "$(printenv OCS_TEST_DIAMETER_PEER_PORT || true)" ] &&
+       grep -q "Port = $OCS_TEST_DIAMETER_PEER_PORT;" "$CONF"; then
+        pass "test peer port matches the verified allocation"
+    else
+        fail "test peer port does not match the verified allocation"
+    fi
+    if [ -f "$(printenv OCS_TEST_DIAMETER_PEER_CONF || true)" ] &&
+       grep -q '^ListenOn = "127.0.0.1"'            "$(printenv OCS_TEST_DIAMETER_PEER_CONF || true)"; then
+        pass "synthetic peer configuration binds loopback only"
+    else
+        fail "synthetic peer configuration is missing or not loopback-only"
+    fi
 else
-    fail "generated configuration contains an unexpected Diameter peer"
+    [ "$peers" = "0" ] && pass "database-only run configures no Diameter peer"                        || fail "database-only run unexpectedly configures $peers peer(s)"
+    [ ! -f "$WORK/peer.conf" ] && pass "database-only run has no peer config"                                || fail "peer.conf exists without explicit mode"
 fi
 if grep -q "$PROD_IP" "$CONF" "$YAML"; then
     fail "generated configuration references a production address"

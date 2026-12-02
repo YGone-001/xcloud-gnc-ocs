@@ -252,8 +252,25 @@ ocs:
         port: $HTTP_PORT
 EOF
 
+# Synthetic Diameter peer mode is explicit opt-in. Database-only runs must
+# never configure or open a Diameter peer.
+PEER_MODE="$(printenv OCS_TEST_DIAMETER_PEER || true)"
+[ -n "$PEER_MODE" ] || PEER_MODE=0
 PEER_ID="gy-peer-$RUN_ID.localdomain"
-PEER_PORT=$((FD_PORT + 1))
+PEER_PORT=0
+if [ "$PEER_MODE" = "1" ]; then
+    for attempt in $(seq 1 60); do
+        candidate=$((5600 + attempt))
+        if [ "$candidate" != "$FD_PORT" ] && free_port "$candidate"; then
+            PEER_PORT=$candidate
+            break
+        fi
+    done
+    if [ "$PEER_PORT" = "0" ] || ! free_port "$PEER_PORT"; then
+        echo "ABORT: could not allocate a verified loopback peer port" >&2
+        exit 2
+    fi
+fi
 
 cat > "$WORK/ocs.conf" <<EOF
 Identity = "$IDENTITY";
@@ -275,21 +292,23 @@ LoadExtension = "$FD_EXT_DIR/dict_nas_mipv6.fdx";
 LoadExtension = "$FD_EXT_DIR/dict_dcca.fdx";
 LoadExtension = "$FD_EXT_DIR/dict_dcca_3gpp.fdx";
 
-ConnectPeer = "$PEER_ID" { No_SCTP; No_TLS; Port = $PEER_PORT; };
 EOF
 
-if grep -qi "ConnectPeer" "$WORK/ocs.conf" &&
-   ! grep -q "ConnectPeer = \"gy-peer-" "$WORK/ocs.conf"; then
-    echo "ABORT: generated freeDiameter configuration contains a non-test peer" >&2
-    exit 3
-fi
-if [ "$(grep -ci "ConnectPeer" "$WORK/ocs.conf")" -gt 1 ]; then
-    echo "ABORT: more than one peer in the generated configuration" >&2
-    exit 3
-fi
+if [ "$PEER_MODE" = "1" ]; then
+    cat >> "$WORK/ocs.conf" <<EOF
 
-# ── synthetic Diameter peer configuration ───────────────────────────
-cat > "$WORK/peer.conf" <<EOF
+ConnectPeer = "$PEER_ID" {
+    No_SCTP;
+    No_TLS;
+    ConnectTo = "127.0.0.1";
+    Port = $PEER_PORT;
+    TwTimer = 2;
+    TcTimer = 10;
+};
+EOF
+
+    # ── synthetic Diameter peer configuration (loopback only) ────────
+    cat > "$WORK/peer.conf" <<EOF
 Identity = "$PEER_ID";
 Realm = "$REALM";
 
@@ -297,6 +316,7 @@ Port = $PEER_PORT;
 SecPort = 0;
 No_SCTP;
 NoRelay;
+ListenOn = "127.0.0.1";
 
 LoadExtension = "$FD_EXT_DIR/dict_rfc5777.fdx";
 LoadExtension = "$FD_EXT_DIR/dict_mip6i.fdx";
@@ -304,8 +324,26 @@ LoadExtension = "$FD_EXT_DIR/dict_nasreq.fdx";
 LoadExtension = "$FD_EXT_DIR/dict_nas_mipv6.fdx";
 LoadExtension = "$FD_EXT_DIR/dict_dcca.fdx";
 LoadExtension = "$FD_EXT_DIR/dict_dcca_3gpp.fdx";
-
 EOF
+fi
+
+peers="$(grep -ci "^ConnectPeer" "$WORK/ocs.conf" || true)"
+if [ "$peers" != "0" ] && [ "$peers" != "1" ]; then
+    echo "ABORT: generated configuration has $peers peers" >&2
+    exit 3
+fi
+if [ "$peers" = "1" ] && [ "$PEER_MODE" != "1" ]; then
+    echo "ABORT: a peer appeared without explicit Diameter integration mode" >&2
+    exit 3
+fi
+if [ "$peers" = "1" ] && ! grep -q '^ConnectPeer = "gy-peer-' "$WORK/ocs.conf"; then
+    echo "ABORT: generated configuration contains a non-test peer" >&2
+    exit 3
+fi
+if [ "$PEER_MODE" = "1" ] && [ "$peers" != "1" ]; then
+    echo "ABORT: Diameter integration mode requires exactly one test peer" >&2
+    exit 3
+fi
 
 # ── private OCS daemon ───────────────────────────────────────────────
 cd "$PREFIX/bin" || exit 2
@@ -431,16 +469,27 @@ export OCS_TEST_OCS_HTTP="$BASE_URL"
 export OCS_TEST_RUN_ID="$RUN_ID"
 export OCS_TEST_ISOLATION_MANIFEST="$MANIFEST"
 export OCS_TEST_ISOLATION_CONFIRMED="$RUN_ID"
-export OCS_TEST_DIAMETER_PEER_CONF="$WORK/peer.conf"
-export OCS_TEST_DIAMETER_PEER_ID="$PEER_ID"
-export OCS_TEST_DIAMETER_OCS_ID="$IDENTITY"
-export OCS_TEST_DIAMETER_HOST="127.0.0.1"
-export OCS_TEST_DIAMETER_PORT="$FD_PORT"
 export OCS_TEST_WORKDIR="$WORK"
+export OCS_TEST_DIAMETER_MODE="$PEER_MODE"
+if [ "$PEER_MODE" = "1" ]; then
+    test -f "$WORK/peer.conf" || { echo "ABORT: peer.conf missing" >&2; exit 3; }
+    export OCS_TEST_DIAMETER_PEER_CONF="$WORK/peer.conf"
+    export OCS_TEST_DIAMETER_PEER_ID="$PEER_ID"
+    export OCS_TEST_DIAMETER_PEER_PORT="$PEER_PORT"
+    export OCS_TEST_DIAMETER_OCS_ID="$IDENTITY"
+    export OCS_TEST_DIAMETER_OCS_REALM="$REALM"
+    export OCS_TEST_DIAMETER_HOST="127.0.0.1"
+    export OCS_TEST_DIAMETER_PORT="$FD_PORT"
+fi
 
 echo "isolated run:    $RUN_ID"
 echo "isolated mongod: pid=$MONGO_PID port=$MONGO_PORT db=$TEST_DB"
 echo "isolated ocsd:   pid=$OCSD_PID http=127.0.0.1:$HTTP_PORT diameter=$IDENTITY:127.0.0.1:$FD_PORT"
+if [ "$PEER_MODE" = "1" ]; then
+    echo "test peer mode:  enabled id=$PEER_ID port=127.0.0.1:$PEER_PORT"
+else
+    echo "test peer mode:  disabled (database-only run)"
+fi
 echo ""
 
 bash "$SCRIPT" "$@"
