@@ -252,6 +252,9 @@ ocs:
         port: $HTTP_PORT
 EOF
 
+PEER_ID="gy-peer-$RUN_ID.localdomain"
+PEER_PORT=$((FD_PORT + 1))
+
 cat > "$WORK/ocs.conf" <<EOF
 Identity = "$IDENTITY";
 Realm = "$REALM";
@@ -271,12 +274,38 @@ LoadExtension = "$FD_EXT_DIR/dict_nasreq.fdx";
 LoadExtension = "$FD_EXT_DIR/dict_nas_mipv6.fdx";
 LoadExtension = "$FD_EXT_DIR/dict_dcca.fdx";
 LoadExtension = "$FD_EXT_DIR/dict_dcca_3gpp.fdx";
+
+ConnectPeer = "$PEER_ID" { No_SCTP; No_TLS; Port = $PEER_PORT; };
 EOF
 
-if grep -qi "ConnectPeer" "$WORK/ocs.conf"; then
-    echo "ABORT: generated freeDiameter configuration contains a peer" >&2
+if grep -qi "ConnectPeer" "$WORK/ocs.conf" &&
+   ! grep -q "ConnectPeer = \"gy-peer-" "$WORK/ocs.conf"; then
+    echo "ABORT: generated freeDiameter configuration contains a non-test peer" >&2
     exit 3
 fi
+if [ "$(grep -ci "ConnectPeer" "$WORK/ocs.conf")" -gt 1 ]; then
+    echo "ABORT: more than one peer in the generated configuration" >&2
+    exit 3
+fi
+
+# ── synthetic Diameter peer configuration ───────────────────────────
+cat > "$WORK/peer.conf" <<EOF
+Identity = "$PEER_ID";
+Realm = "$REALM";
+
+Port = $PEER_PORT;
+SecPort = 0;
+No_SCTP;
+NoRelay;
+
+LoadExtension = "$FD_EXT_DIR/dict_rfc5777.fdx";
+LoadExtension = "$FD_EXT_DIR/dict_mip6i.fdx";
+LoadExtension = "$FD_EXT_DIR/dict_nasreq.fdx";
+LoadExtension = "$FD_EXT_DIR/dict_nas_mipv6.fdx";
+LoadExtension = "$FD_EXT_DIR/dict_dcca.fdx";
+LoadExtension = "$FD_EXT_DIR/dict_dcca_3gpp.fdx";
+
+EOF
 
 # ── private OCS daemon ───────────────────────────────────────────────
 cd "$PREFIX/bin" || exit 2
@@ -402,6 +431,12 @@ export OCS_TEST_OCS_HTTP="$BASE_URL"
 export OCS_TEST_RUN_ID="$RUN_ID"
 export OCS_TEST_ISOLATION_MANIFEST="$MANIFEST"
 export OCS_TEST_ISOLATION_CONFIRMED="$RUN_ID"
+export OCS_TEST_DIAMETER_PEER_CONF="$WORK/peer.conf"
+export OCS_TEST_DIAMETER_PEER_ID="$PEER_ID"
+export OCS_TEST_DIAMETER_OCS_ID="$IDENTITY"
+export OCS_TEST_DIAMETER_HOST="127.0.0.1"
+export OCS_TEST_DIAMETER_PORT="$FD_PORT"
+export OCS_TEST_WORKDIR="$WORK"
 
 echo "isolated run:    $RUN_ID"
 echo "isolated mongod: pid=$MONGO_PID port=$MONGO_PORT db=$TEST_DB"

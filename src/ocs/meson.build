@@ -143,6 +143,16 @@ executable('ocs-charging-harness',
 # facilities that used to sit on the production port (synthetic review and
 # scan-overlap test). Development and CI only.
 # Build with: ninja -C build ocs-recon-harness
+fd_proj = subproject('freeDiameter')
+libfdcore_dep = fd_proj.get_variable('libfdcore_dep')
+
+executable('ocs-diameter-peer',
+    sources : files('../../misc/tools/ocs/harness/ocs-diameter-peer.c'),
+    include_directories : [srcinc],
+    dependencies : [libfdcore_dep],
+    build_by_default : false,
+    install : false)
+
 executable('ocs-recon-harness',
     sources : files('../../misc/tools/ocs/harness/ocs-recon-harness.c'),
     include_directories : [srcinc, lic_inc],

@@ -43,10 +43,13 @@ grep -q '^ListenOn = "127.0.0.1"' "$CONF" \
 grep -q "^SecPort = 0" "$CONF" \
     && pass "secure port is explicitly disabled" \
     || fail "secure port is not explicitly disabled"
-if grep -qi "ConnectPeer" "$CONF"; then
-    fail "generated configuration contains a Diameter peer"
-else
+peers="$(grep -ci "^ConnectPeer" "$CONF" || true)"
+if [ "$peers" = "0" ]; then
     pass "generated configuration contains no Diameter peer"
+elif [ "$peers" = "1" ] && grep -q '^ConnectPeer = "gy-peer-' "$CONF"; then
+    pass "generated configuration contains exactly the synthetic test peer"
+else
+    fail "generated configuration contains an unexpected Diameter peer"
 fi
 if grep -q "$PROD_IP" "$CONF" "$YAML"; then
     fail "generated configuration references a production address"
