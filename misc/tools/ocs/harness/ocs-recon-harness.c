@@ -820,6 +820,89 @@ static void scenario_sms_reclaim_b(void)
     fflush(stdout);
 }
 
+
+static void sms_postreval_init(ocs_sms_op_t *op)
+{
+    memset(op, 0, sizeof(*op));
+    snprintf(op->imsi, sizeof(op->imsi), "999000000000925");
+    snprintf(op->session_id, sizeof(op->session_id),
+            "cross-process-sms-reval;1");
+    op->cc_request_type = 4;
+    op->cc_request_number = 0;
+    op->count = 1;
+}
+
+static void scenario_sms_postreval_a(void)
+{
+    ocs_sms_op_t op;
+    ocs_sms_op_begin_t how = OCS_SMS_OP_BEGIN_ERROR;
+    int rc;
+
+    sms_postreval_init(&op);
+    blocking_point = "after-revalidate";
+    ocs_sms_op_set_test_hook(blocking_hook);
+    rc = ocs_sms_op_begin(&op, &how);
+    if (rc != OGS_OK) { printf("begin rc=%d\n", rc); return; }
+    rc = ocs_sms_op_apply_debit(&op);
+    printf("apply rc=%d state=%d sms_used=%lld\n", rc, (int)op.state,
+            (long long)sms_used_of(ogs_mongoc()->name, op.imsi));
+    fflush(stdout);
+}
+
+static void scenario_sms_postreval_b(void)
+{
+    ocs_sms_op_t op;
+    ocs_sms_op_begin_t how = OCS_SMS_OP_BEGIN_ERROR;
+    int rc;
+
+    sms_postreval_init(&op);
+    rc = ocs_sms_op_begin(&op, &how);
+    if (rc != OGS_OK) { printf("begin rc=%d\n", rc); return; }
+    rc = ocs_sms_op_apply_debit(&op);
+    if (rc != OGS_OK) { printf("apply rc=%d\n", rc); return; }
+    rc = ocs_sms_op_complete_with_usage(&op, "sms_rg4001_si1", 4001, 1,
+            "tel:18800000001", "tel:18800000002", 0, "calling",
+            "calling-party-address");
+    printf("complete rc=%d state=%d sms_used=%lld\n", rc, (int)op.state,
+            (long long)sms_used_of(ogs_mongoc()->name, op.imsi));
+    fflush(stdout);
+}
+
+static void scenario_release_delta_a(void)
+{
+    blocking_point = "after-release-delta";
+    ocs_db_set_test_hook(blocking_hook);
+    printf("release rc=%d\n", ocs_db_release_active_reservation(
+            "999000000000926", "cross-process-release-delta;1", "cmnet"));
+    fflush(stdout);
+}
+
+static void scenario_release_delta_b(void)
+{
+    printf("release rc=%d\n", ocs_db_release_active_reservation(
+            "999000000000926", "cross-process-release-delta;1", "cmnet"));
+    fflush(stdout);
+}
+
+
+static void scenario_settle_vs_release(int settle_first)
+{
+    int rc;
+    int64_t avail = 0;
+    int ex = 0;
+
+    if (settle_first) {
+        rc = ocs_db_settle_active_reservation("999000000000927",
+                "mutex-gy;1", "cmnet", 100, &avail, &ex);
+        printf("settle rc=%d\n", rc);
+    } else {
+        rc = ocs_db_release_active_reservation("999000000000927",
+                "mutex-gy;1", "cmnet");
+        printf("release rc=%d\n", rc);
+    }
+    fflush(stdout);
+}
+
 /* ── main ────────────────────────────────────────────────────────── */
 
 static int usage(void)
@@ -861,7 +944,13 @@ int main(int argc, char **argv)
                !strcmp(scenario, "release-cross-a") ||
                !strcmp(scenario, "release-cross-b") ||
                !strcmp(scenario, "sms-reclaim-a") ||
-               !strcmp(scenario, "sms-reclaim-b")) {
+               !strcmp(scenario, "sms-reclaim-b") ||
+               !strcmp(scenario, "sms-postreval-a") ||
+               !strcmp(scenario, "sms-postreval-b") ||
+               !strcmp(scenario, "release-delta-a") ||
+               !strcmp(scenario, "release-delta-b") ||
+               !strcmp(scenario, "settle-mutex") ||
+               !strcmp(scenario, "release-mutex")) {
         if (!uri || !uri[0]) {
             fprintf(stderr, "harness: OCS_TEST_MONGODB_URI is required\n");
             return 2;
@@ -907,6 +996,18 @@ int main(int argc, char **argv)
             scenario_sms_reclaim_a();
         } else if (!strcmp(scenario, "sms-reclaim-b")) {
             scenario_sms_reclaim_b();
+        } else if (!strcmp(scenario, "sms-postreval-a")) {
+            scenario_sms_postreval_a();
+        } else if (!strcmp(scenario, "sms-postreval-b")) {
+            scenario_sms_postreval_b();
+        } else if (!strcmp(scenario, "release-delta-a")) {
+            scenario_release_delta_a();
+        } else if (!strcmp(scenario, "release-delta-b")) {
+            scenario_release_delta_b();
+        } else if (!strcmp(scenario, "settle-mutex")) {
+            scenario_settle_vs_release(1);
+        } else if (!strcmp(scenario, "release-mutex")) {
+            scenario_settle_vs_release(0);
         } else {
             int probe_rc = scenario_isolation_probe();
             printf("\nchecks: passed=%d failed=%d\n",

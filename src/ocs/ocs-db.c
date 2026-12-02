@@ -4099,7 +4099,8 @@ int ocs_db_settle_active_reservation(const char *imsi,
         query = BCON_NEW(
                 "_id", BCON_OID(&resv_oid),
                 "state", BCON_UTF8("active"),
-                "settle_token", "{", "$exists", BCON_BOOL(false), "}");
+                "settle_token", "{", "$exists", BCON_BOOL(false), "}",
+                "release_token", "{", "$exists", BCON_BOOL(false), "}");
         update = BCON_NEW(
                 "$set",
                 "{",
@@ -4151,6 +4152,16 @@ int ocs_db_settle_active_reservation(const char *imsi,
                              "worker, already settled imsi=%s session=%s",
                             imsi, session_id);
                     return OCS_DB_SETTLE_ALREADY_SETTLED;
+                }
+                if (bson_iter_init_find(&iter, doc, "release_token") &&
+                    BSON_ITER_HOLDS_UTF8(&iter)) {
+                    mongoc_cursor_destroy(cursor);
+                    bson_destroy(query);
+                    bson_destroy(opts);
+                    ogs_thread_mutex_unlock(&ctx->db_lock);
+                    ogs_error("[ocs] settle_reservation: release in progress "
+                              "imsi=%s session=%s", imsi, session_id);
+                    return OCS_DB_SETTLE_ERROR;
                 }
                 if (bson_iter_init_find(&iter, doc, "settle_token") &&
                     BSON_ITER_HOLDS_UTF8(&iter)) {
@@ -4628,10 +4639,34 @@ int ocs_db_release_active_reservation(const char *imsi,
         bson_oid_init(&tok, NULL);
         bson_oid_to_string(&tok, token);
 
+        /*
+         * Claim on the balance before recording the plan, so "plan present"
+         * always implies "token was pushed" (and token absent implies the
+         * delta was applied, not that the claim was never made).
+         */
+        query = BCON_NEW(
+                "imsi", BCON_UTF8(imsi),
+                "settle_tokens", "{", "$ne", BCON_UTF8(token), "}");
+        update = BCON_NEW(
+                "$push", "{", "settle_tokens", BCON_UTF8(token), "}",
+                "$set", "{", "updated_at", BCON_UTF8(timestamp), "}");
+        matched = ocs_db_update_one_count(
+                (mongoc_collection_t *)db_state.collection.balance,
+                query, update, &error);
+        bson_destroy(query);
+        bson_destroy(update);
+        if (matched < 0) {
+            ogs_error("[ocs] release_reservation token claim failed: %s",
+                    error.message);
+            ogs_thread_mutex_unlock(&ctx->db_lock);
+            return OGS_ERROR;
+        }
+
         query = BCON_NEW(
                 "_id", BCON_OID(&resv_oid),
                 "state", BCON_UTF8("active"),
-                "release_token", "{", "$exists", BCON_BOOL(false), "}");
+                "release_token", "{", "$exists", BCON_BOOL(false), "}",
+                "settle_token", "{", "$exists", BCON_BOOL(false), "}");
         update = BCON_NEW(
                 "$set", "{",
                     "release_token", BCON_UTF8(token),
@@ -4660,6 +4695,16 @@ int ocs_db_release_active_reservation(const char *imsi,
                     (mongoc_collection_t *)db_state.collection.reservation,
                     query, opts, NULL);
             if (cursor && mongoc_cursor_next(cursor, &doc)) {
+                if (bson_iter_init_find(&iter, doc, "settle_token") &&
+                    BSON_ITER_HOLDS_UTF8(&iter)) {
+                    if (cursor) mongoc_cursor_destroy(cursor);
+                    bson_destroy(query);
+                    bson_destroy(opts);
+                    ogs_thread_mutex_unlock(&ctx->db_lock);
+                    ogs_error("[ocs] release_reservation: settlement in "
+                              "progress imsi=%s session=%s", imsi, session_id);
+                    return OGS_ERROR;
+                }
                 if (bson_iter_init_find(&iter, doc, "release_token") &&
                     BSON_ITER_HOLDS_UTF8(&iter)) {
                     ogs_cpystrn(token, bson_iter_utf8(&iter, NULL),
@@ -4684,26 +4729,27 @@ int ocs_db_release_active_reservation(const char *imsi,
     }
 
     /*
+     * A recorded release plan whose token is gone means the delta was already
+     * applied (crash before the terminal update). Do not recreate the claim.
+     */
+    if (plan_token[0]) {
+        bool present = false;
+        if (balance_token_present(imsi, token, &present) != OGS_OK) {
+            ogs_thread_mutex_unlock(&ctx->db_lock);
+            return OGS_ERROR;
+        }
+        if (!present) {
+            ogs_warn("[ocs] release_reservation: plan present but token retired, "
+                     "delta already applied imsi=%s session=%s token=%s",
+                    imsi, session_id, token);
+            goto release_finalise;
+        }
+    }
+
+    /*
      * Balance claim + delta, guarded by token presence. After another worker
      * applies and pulls the token, this update no longer matches.
      */
-    query = BCON_NEW(
-            "imsi", BCON_UTF8(imsi),
-            "settle_tokens", "{", "$ne", BCON_UTF8(token), "}");
-    update = BCON_NEW(
-            "$push", "{", "settle_tokens", BCON_UTF8(token), "}",
-            "$set", "{", "updated_at", BCON_UTF8(timestamp), "}");
-    matched = ocs_db_update_one_count(
-            (mongoc_collection_t *)db_state.collection.balance,
-            query, update, &error);
-    bson_destroy(query);
-    bson_destroy(update);
-    if (matched < 0) {
-        ogs_error("[ocs] release_reservation token claim failed: %s",
-                error.message);
-        ogs_thread_mutex_unlock(&ctx->db_lock);
-        return OGS_ERROR;
-    }
 
     if (db_test_hook)
         db_test_hook("after-release-claim");
@@ -4737,6 +4783,10 @@ int ocs_db_release_active_reservation(const char *imsi,
                  "imsi=%s session=%s token=%s", imsi, session_id, token);
     }
 
+    if (db_test_hook)
+        db_test_hook("after-release-delta");
+
+release_finalise:
     /* Terminal state, only from active. */
     query = BCON_NEW(
             "_id", BCON_OID(&resv_oid),

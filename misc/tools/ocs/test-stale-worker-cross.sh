@@ -282,6 +282,155 @@ RC_APPL="$(mongosh "$OCS_TEST_MONGODB_URI" --quiet --eval \
 [ "$RC_PEND" = "0" ] && [ "$RC_APPL" = "0" ] && pass "no tokens left behind" \
                     || fail "tokens pending=$RC_PEND applied=$RC_APPL"
 
+
+# ── SMS: worker resumes after revalidation, before the delta ─────────
+IMSI_PR="999000000000925"
+mongosh "$OCS_TEST_MONGODB_URI" --quiet --eval "
+    db.ocs_balances.deleteMany({imsi: '$IMSI_PR'});
+    db.ocs_charging_operations.deleteMany({imsi: '$IMSI_PR'});
+    db.ocs_usage_records.deleteMany({imsi: '$IMSI_PR'});
+    db.ocs_balances.insertOne({imsi: '$IMSI_PR', sms_total: NumberLong(10),
+        sms_used: NumberLong(0), sms_available: NumberLong(10),
+        sms_pending_debits: [], sms_applied_debits: []});
+" >/dev/null 2>&1
+
+FIFO5="$WORK/pr.fifo"
+mkfifo "$FIFO5"
+"$HARNESS" sms-postreval-a < "$FIFO5" > "$WORK/pr-a.log" 2>&1 &
+PRA_PID=$!
+exec 7>"$FIFO5"
+
+if wait_for_hook "$WORK/pr-a.log" "after-revalidate"; then
+    pass "post-revalidation worker paused after a durable claim"
+else
+    fail "post-revalidation worker never reached the window"
+fi
+
+IMSI_PR="$IMSI_PR" mongosh "$OCS_TEST_MONGODB_URI" --quiet --eval '
+    var i = process.env.IMSI_PR;
+    db.ocs_charging_operations.updateMany(
+        {imsi: i},
+        {$set: {debit_started_at:
+            new Date(Date.now() - 600000).toISOString().replace(/\.[0-9]+Z/, "Z")}});
+' >/dev/null 2>&1
+
+"$HARNESS" sms-postreval-b > "$WORK/pr-b.log" 2>&1
+PRB_RC=$?
+printf 'x' >&7
+exec 7>&-
+wait "$PRA_PID" 2>/dev/null
+PRA_RC=$?
+
+[ "$PRB_RC" = "0" ] && pass "post-revalidation worker B completed" \
+                     || fail "post-revalidation worker B failed (rc=$PRB_RC)"
+[ "$PRA_RC" = "0" ] && pass "post-revalidation worker A exited cleanly" \
+                     || fail "post-revalidation worker A failed (rc=$PRA_RC)"
+
+PR_USED="$(mongosh "$OCS_TEST_MONGODB_URI" --quiet --eval \
+    "print(Number(db.ocs_balances.findOne({imsi:'$IMSI_PR'}).sms_used))" | tr -d '\r')"
+PR_USAGE="$(mongosh "$OCS_TEST_MONGODB_URI" --quiet --eval \
+    "print(db.ocs_usage_records.countDocuments({imsi:'$IMSI_PR'}))" | tr -d '\r')"
+
+[ "$PR_USED" = "1" ] && pass "one debit after the post-revalidation race" \
+                     || fail "post-revalidation double debit: sms_used=$PR_USED"
+[ "$PR_USAGE" = "1" ] && pass "one usage record after the post-revalidation race" \
+                      || fail "post-revalidation usage records=$PR_USAGE"
+
+# ── Gy release: crash after the delta, before the terminal update ────
+IMSI_RD="999000000000926"
+SID_RD="cross-process-release-delta;1"
+mongosh "$OCS_TEST_MONGODB_URI" --quiet --eval "
+    db.ocs_balances.deleteMany({imsi: '$IMSI_RD'});
+    db.ocs_reservations.deleteMany({imsi: '$IMSI_RD'});
+    db.ocs_balances.insertOne({imsi: '$IMSI_RD',
+        data_total: NumberLong(10000), data_used: NumberLong(0),
+        data_reserved: NumberLong(1000), data_available: NumberLong(9000),
+        settle_tokens: []});
+    db.ocs_reservations.insertOne({imsi: '$IMSI_RD',
+        session_id: '$SID_RD', apn: 'cmnet', charging_type: 'data_volume',
+        state: 'active', reserved_octets: NumberLong(1000),
+        used_octets: NumberLong(200), released_octets: NumberLong(0),
+        grant_cc_request_type: 'INITIAL', grant_cc_request_number: 0,
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString()});
+" >/dev/null 2>&1
+
+FIFO6="$WORK/rd.fifo"
+mkfifo "$FIFO6"
+"$HARNESS" release-delta-a < "$FIFO6" > "$WORK/rd-a.log" 2>&1 &
+RDA_PID=$!
+exec 8>"$FIFO6"
+
+if wait_for_hook "$WORK/rd-a.log" "after-release-delta"; then
+    pass "release worker paused after the balance delta"
+else
+    fail "release worker never reached the post-delta window"
+fi
+
+"$HARNESS" release-delta-b > "$WORK/rd-b.log" 2>&1
+printf 'x' >&8
+exec 8>&-
+wait "$RDA_PID" 2>/dev/null
+
+read -r RD_AVAIL RD_RES < <(mongosh "$OCS_TEST_MONGODB_URI" --quiet --eval "
+    var b = db.ocs_balances.findOne({imsi: '$IMSI_RD'});
+    print(Number(b.data_available), Number(b.data_reserved));
+" | tr -d '\r')
+RD_STATE="$(mongosh "$OCS_TEST_MONGODB_URI" --quiet --eval \
+    "print(db.ocs_reservations.findOne({imsi:'$IMSI_RD'}).state)" | tr -d '\r')"
+
+[ "$RD_AVAIL" = "9800" ] && pass "release delta applied once after recovery (available=9800)" \
+                         || fail "release delta reapplied (available=$RD_AVAIL)"
+[ "$RD_RES" = "0" ] && pass "reserved returned once (data_reserved=0)" \
+                    || fail "data_reserved=$RD_RES"
+[ "$RD_STATE" = "released" ] && pass "reservation terminal after recovery" \
+                             || fail "reservation state=$RD_STATE"
+
+
+# ── Settlement vs release mutual exclusion ───────────────────────────
+IMSI_MX="999000000000927"
+SID_MX="mutex-gy;1"
+for holder in release_token settle_token; do
+    mongosh "$OCS_TEST_MONGODB_URI" --quiet --eval "
+        db.ocs_balances.deleteMany({imsi: '$IMSI_MX'});
+        db.ocs_reservations.deleteMany({imsi: '$IMSI_MX'});
+        db.ocs_balances.insertOne({imsi: '$IMSI_MX',
+            data_total: NumberLong(10000), data_used: NumberLong(0),
+            data_reserved: NumberLong(1000), data_available: NumberLong(9000),
+            settle_tokens: []});
+        db.ocs_reservations.insertOne({imsi: '$IMSI_MX',
+            session_id: '$SID_MX', apn: 'cmnet', charging_type: 'data_volume',
+            state: 'active', reserved_octets: NumberLong(1000),
+            used_octets: NumberLong(200), released_octets: NumberLong(0),
+            $holder: 'holder-token', settle_state: 'pending',
+            created_at: new Date().toISOString(),
+            updated_at: new Date().toISOString()});
+    " >/dev/null 2>&1
+
+    if [ "$holder" = "release_token" ]; then
+        OUT="$("$HARNESS" settle-mutex 2>&1)"
+    else
+        OUT="$("$HARNESS" release-mutex 2>&1)"
+    fi
+    RC="$(echo "$OUT" | grep -oE 'rc=[-0-9]+' | head -1)"
+
+    read -r MX_USED MX_RES MX_AVAIL < <(mongosh "$OCS_TEST_MONGODB_URI" --quiet --eval "
+        var b = db.ocs_balances.findOne({imsi: '$IMSI_MX'});
+        print(Number(b.data_used), Number(b.data_reserved), Number(b.data_available));
+    " | tr -d '\r')
+
+    if [ "$RC" != "rc=0" ]; then
+        pass "mutation refused while $holder is held ($RC)"
+    else
+        fail "mutation not refused while $holder is held"
+    fi
+    if [ "$MX_USED" = "0" ] && [ "$MX_RES" = "1000" ] && [ "$MX_AVAIL" = "9000" ]; then
+        pass "balance untouched while $holder is held"
+    else
+        fail "balance changed: used=$MX_USED res=$MX_RES avail=$MX_AVAIL"
+    fi
+done
+
 echo ""
 echo "stale-worker cross-process: passed=$PASS failed=$FAIL"
 [ "$FAIL" = "0" ] || exit 1
