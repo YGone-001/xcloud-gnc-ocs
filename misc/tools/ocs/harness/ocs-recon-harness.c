@@ -514,6 +514,121 @@ static int scenario_isolation_probe(void)
     return ok ? 0 : 1;
 }
 
+
+/* ── repair-index ────────────────────────────────────────────────── */
+
+static void scenario_repair_index(void)
+{
+    const char *db = ogs_mongoc()->name;
+    mongoc_client_t *client = (mongoc_client_t *)ogs_mongoc()->client;
+    mongoc_collection_t *ops = mongoc_client_get_collection(client, db,
+            "ocs_repair_operations");
+    const char *expected = "{\"_id\":\"repair-index-target\",\"sms_used\":1}";
+    const char *desired = "{\"sms_used\":2}";
+    ocs_repair_apply_result_t res;
+    ocs_repair_plan_t plan;
+
+    mongoc_collection_drop(ops, NULL);
+
+    /* Target fixture for the eligible apply in case C. */
+    {
+        mongoc_collection_t *bal = mongoc_client_get_collection(client, db,
+                "ocs_balances");
+        mongoc_collection_drop(bal, NULL);
+        bson_t *doc = BCON_NEW(
+                "_id", BCON_UTF8("repair-index-target"),
+                "imsi", BCON_UTF8("999000000000913"),
+                "sms_total", BCON_INT64(10),
+                "sms_used", BCON_INT64(1),
+                "sms_available", BCON_INT64(9));
+        bson_error_t error;
+        mongoc_collection_insert_one(bal, doc, NULL, NULL, &error);
+        bson_destroy(doc);
+        mongoc_collection_destroy(bal);
+    }
+
+    /* A. Duplicate historical documents make the unique index impossible. */
+    {
+        bson_t *d1 = BCON_NEW("repair_operation_id", BCON_UTF8("dup-op"),
+                              "state", BCON_INT32(OCS_REPAIR_OP_APPLIED));
+        bson_t *d2 = BCON_NEW("repair_operation_id", BCON_UTF8("dup-op"),
+                              "state", BCON_INT32(OCS_REPAIR_OP_APPLIED));
+        bson_error_t e1, e2;
+        mongoc_collection_insert_one(ops, d1, NULL, NULL, &e1);
+        mongoc_collection_insert_one(ops, d2, NULL, NULL, &e2);
+        bson_destroy(d1);
+        bson_destroy(d2);
+    }
+    ocs_repair_engine_term();
+    CHECK(ocs_repair_engine_init(true, db) == OGS_ERROR,
+            "init fails when duplicate operations block the unique index");
+    plan_init(&plan, "op-index-dup", expected, desired,
+            OCS_REPAIR_CONFIDENCE_PROVEN, OCS_REPAIR_EXEC_SAFE_AUTO,
+            OCS_REPAIR_APP_CAS_SINGLE, true);
+    res = OCS_REPAIR_APPLY_OK;
+    ocs_repair_apply(&plan, &res);
+    CHECK(res == OCS_REPAIR_APPLY_PRODUCTION_BLOCKED ||
+          res == OCS_REPAIR_APPLY_NOT_ALLOWED,
+            "apply is refused while init is failed (got %d)", (int)res);
+
+    /* B. An existing non-unique index is not accepted. */
+    mongoc_collection_drop(ops, NULL);
+    {
+        bson_t *keys = BCON_NEW("repair_operation_id", BCON_INT32(1));
+        mongoc_index_model_t *model = mongoc_index_model_new(keys, NULL);
+        bson_error_t error;
+        mongoc_collection_create_indexes_with_opts(ops, &model, 1, NULL, NULL,
+                &error);
+        bson_destroy(keys);
+        mongoc_index_model_destroy(model);
+    }
+    ocs_repair_engine_term();
+    CHECK(ocs_repair_engine_init(true, db) == OGS_ERROR,
+            "init rejects an existing non-unique operation index");
+    res = OCS_REPAIR_APPLY_OK;
+    ocs_repair_apply(&plan, &res);
+    CHECK(res != OCS_REPAIR_APPLY_OK,
+            "apply cannot run on a non-unique index contract");
+
+    /* C. Correct index: init succeeds; losing the index later blocks apply. */
+    mongoc_collection_drop(ops, NULL);
+    ocs_repair_engine_term();
+    CHECK(ocs_repair_engine_init(true, db) == OGS_OK,
+            "init succeeds once the unique index can be created");
+
+    plan_init(&plan, "op-index-ok", expected, desired,
+            OCS_REPAIR_CONFIDENCE_PROVEN, OCS_REPAIR_EXEC_SAFE_AUTO,
+            OCS_REPAIR_APP_CAS_SINGLE, true);
+    res = OCS_REPAIR_APPLY_ERROR;
+    ocs_repair_apply(&plan, &res);
+    CHECK(res == OCS_REPAIR_APPLY_OK,
+            "eligible apply runs with the unique index present (got %d)",
+            (int)res);
+
+    {
+        bson_t *cmd = BCON_NEW("dropIndexes",
+                BCON_UTF8("ocs_repair_operations"),
+                "index", BCON_UTF8("repair_operation_id_1"));
+        bson_t reply;
+        bson_error_t error;
+        mongoc_collection_command_simple(ops, cmd, NULL, &reply, &error);
+        bson_destroy(cmd);
+        bson_destroy(&reply);
+    }
+    plan_init(&plan, "op-index-gone", expected, desired,
+            OCS_REPAIR_CONFIDENCE_PROVEN, OCS_REPAIR_EXEC_SAFE_AUTO,
+            OCS_REPAIR_APP_CAS_SINGLE, true);
+    res = OCS_REPAIR_APPLY_OK;
+    ocs_repair_apply(&plan, &res);
+    CHECK(res == OCS_REPAIR_APPLY_NOT_ALLOWED,
+            "apply refuses when the index disappears after init (got %d)",
+            (int)res);
+
+    ocs_repair_engine_term();
+    mongoc_collection_drop(ops, NULL);
+    mongoc_collection_destroy(ops);
+}
+
 /* ── main ────────────────────────────────────────────────────────── */
 
 static int usage(void)
@@ -521,7 +636,7 @@ static int usage(void)
     fprintf(stderr,
             "usage: ocs-recon-harness "
             "<review-closure|scan-overlap|repair-guard|history-db|"
-            "repair-cas|isolation-probe>\n");
+            "repair-cas|repair-index|isolation-probe>\n");
     return 2;
 }
 
@@ -546,7 +661,8 @@ int main(int argc, char **argv)
         scenario_repair_guard(NULL);
     } else if (!strcmp(scenario, "history-db") ||
                !strcmp(scenario, "repair-cas") ||
-               !strcmp(scenario, "isolation-probe")) {
+               !strcmp(scenario, "isolation-probe") ||
+               !strcmp(scenario, "repair-index")) {
         if (!uri || !uri[0]) {
             fprintf(stderr, "harness: OCS_TEST_MONGODB_URI is required\n");
             return 2;
@@ -555,15 +671,15 @@ int main(int argc, char **argv)
             fprintf(stderr, "harness: cannot connect to the test database\n");
             return 2;
         }
-        if (ocs_db_init() != OGS_OK) {
-            fprintf(stderr, "harness: ocs_db_init failed\n");
-            return 2;
-        }
-
         const char *iso_err = harness_iso_verify(
                 (mongoc_client_t *)ogs_mongoc()->client);
         if (iso_err) {
             fprintf(stderr, "harness: isolation check failed: %s\n", iso_err);
+            return 2;
+        }
+
+        if (ocs_db_init() != OGS_OK) {
+            fprintf(stderr, "harness: ocs_db_init failed\n");
             return 2;
         }
 
@@ -574,6 +690,8 @@ int main(int argc, char **argv)
             scenario_history_db();
         } else if (!strcmp(scenario, "repair-cas")) {
             scenario_repair_cas();
+        } else if (!strcmp(scenario, "repair-index")) {
+            scenario_repair_index();
         } else {
             int probe_rc = scenario_isolation_probe();
             printf("\nchecks: passed=%d failed=%d\n",

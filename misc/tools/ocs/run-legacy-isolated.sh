@@ -47,7 +47,10 @@ cleanup() {
                 kill -0 "$pid" 2>/dev/null || break
                 sleep 0.1
             done
-            kill -9 "$pid" 2>/dev/null
+            if kill -0 "$pid" 2>/dev/null &&
+               [ "$(awk '{print $22}' "/proc/$pid/stat" 2>/dev/null)" = "$MONGO_START" ]; then
+                kill -9 "$pid" 2>/dev/null
+            fi
         elif [ -n "$pid" ] && [ -d "/proc/$pid" ]; then
             echo "WARN: not signalling PID $pid (identity changed)" >&2
         fi

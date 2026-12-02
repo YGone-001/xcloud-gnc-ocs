@@ -48,7 +48,10 @@ cleanup() {
             [ -d "/proc/$SECOND_PID" ] || break
             sleep 0.1
         done
-        kill -9 "$SECOND_PID" 2>/dev/null
+        if [ -d "/proc/$SECOND_PID" ] &&
+           [ "$(awk '{print $22}' "/proc/$SECOND_PID/stat" 2>/dev/null)" = "$(awk '{print $22}' "/proc/$SECOND_PID/stat" 2>/dev/null)" ]; then
+            kill -9 "$SECOND_PID" 2>/dev/null
+        fi
     fi
     case "$WORK" in
         "${TMPDIR:-/tmp}"/ocs-isolation-negative.*) rm -rf "$WORK" ;;

@@ -2174,16 +2174,18 @@ int main(int argc, char **argv)
         return 2;
     }
 
-    rc = ocs_db_init();
-    if (rc != OGS_OK) {
-        fprintf(stderr, "harness: ocs_db_init failed\n");
-        return 2;
-    }
-
+    /* Identity first: ocs_db_init() opens collection handles and every later
+     * step may write, so nothing may run before the environment is verified. */
     const char *iso_err = harness_iso_verify(
             (mongoc_client_t *)ogs_mongoc()->client);
     if (iso_err) {
         fprintf(stderr, "harness: isolation check failed: %s\n", iso_err);
+        return 2;
+    }
+
+    rc = ocs_db_init();
+    if (rc != OGS_OK) {
+        fprintf(stderr, "harness: ocs_db_init failed\n");
         return 2;
     }
 

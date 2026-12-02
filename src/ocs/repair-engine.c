@@ -120,12 +120,103 @@ static mongoc_collection_t *get_ops_coll(void)
 }
 
 /*
- * Ensure unique index on repair_operation_id.
+ * Verify that the live operation collection carries the unique index the claim
+ * fence depends on. Reads listIndexes and checks both the key and the option.
  */
-static void ensure_ops_indexes(void)
+static bool ops_index_ok(void)
 {
     mongoc_collection_t *coll = get_ops_coll();
-    if (!coll) return;
+    if (!coll) return false;
+
+    bson_t *cmd = BCON_NEW("listIndexes", BCON_UTF8("ocs_repair_operations"));
+    bson_t reply;
+    bson_error_t error;
+    bool ok = mongoc_collection_command_simple(coll, cmd, NULL, &reply, &error);
+    bson_destroy(cmd);
+    if (!ok) {
+        bson_destroy(&reply);
+        return false;
+    }
+
+    bool found = false;
+    bson_iter_t it;
+    if (bson_iter_init_find(&it, &reply, "cursor") &&
+        BSON_ITER_HOLDS_DOCUMENT(&it)) {
+        const uint8_t *buf;
+        uint32_t len;
+        bson_iter_document(&it, &len, &buf);
+        bson_t cursor;
+        bson_init_static(&cursor, buf, len);
+
+        bson_iter_t batch;
+        if (bson_iter_init_find(&batch, &cursor, "firstBatch") &&
+            BSON_ITER_HOLDS_ARRAY(&batch)) {
+            const uint8_t *abuf;
+            uint32_t alen;
+            bson_iter_array(&batch, &alen, &abuf);
+            bson_t arr;
+            bson_init_static(&arr, abuf, alen);
+
+            bson_iter_t ai;
+            bson_iter_init(&ai, &arr);
+            bson_iter_t idx;
+            while (bson_iter_next(&ai)) {
+                if (!BSON_ITER_HOLDS_DOCUMENT(&ai)) continue;
+                const uint8_t *dbuf;
+                uint32_t dlen;
+                bson_iter_document(&ai, &dlen, &dbuf);
+                bson_t idxdoc;
+                bson_init_static(&idxdoc, dbuf, dlen);
+
+                bool key_ok = false;
+                if (bson_iter_init_find(&idx, &idxdoc, "key") &&
+                    BSON_ITER_HOLDS_DOCUMENT(&idx)) {
+                    const uint8_t *kbuf;
+                    uint32_t klen;
+                    bson_iter_document(&idx, &klen, &kbuf);
+                    bson_t keydoc;
+                    bson_init_static(&keydoc, kbuf, klen);
+                    bson_iter_t ki;
+                    int fields = 0;
+                    bool one = false;
+                    bson_iter_init(&ki, &keydoc);
+                    while (bson_iter_next(&ki)) {
+                        fields++;
+                        if (!strcmp(bson_iter_key(&ki), "repair_operation_id"))
+                            one = bson_iter_as_int64(&ki) == 1;
+                    }
+                    key_ok = (fields == 1 && one);
+                }
+
+                bool unique_ok = false;
+                if (bson_iter_init_find(&idx, &idxdoc, "unique") &&
+                    BSON_ITER_HOLDS_BOOL(&idx))
+                    unique_ok = bson_iter_bool(&idx);
+
+                if (key_ok && unique_ok) {
+                    found = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    bson_destroy(&reply);
+    return found;
+}
+
+/*
+ * Create the unique operation index and confirm it. Returns false when the
+ * index is missing, has the wrong specification, or cannot be created because
+ * historical documents collide; the caller must not enable apply in that case.
+ */
+static bool ensure_ops_indexes(void)
+{
+    mongoc_collection_t *coll = get_ops_coll();
+    if (!coll) return false;
+
+    if (ops_index_ok())
+        return true;
 
     bson_t *keys = BCON_NEW("repair_operation_id", BCON_INT32(1));
     /* The claim relies on this index rejecting a second insert of the same
@@ -138,12 +229,15 @@ static void ensure_ops_indexes(void)
     bool ok = mongoc_collection_create_indexes_with_opts(
             coll, &model, 1, NULL, NULL, &error);
     if (!ok) {
-        ogs_warn("[repair] Failed to create unique index: %s", error.message);
+        ogs_error("[repair] Cannot create the unique operation index: %s",
+                error.message);
     }
 
     bson_destroy(opts);
     bson_destroy(keys);
     mongoc_index_model_destroy(model);
+
+    return ops_index_ok();
 }
 
 int ocs_repair_engine_init(bool production_disabled, const char *test_db)
@@ -158,7 +252,12 @@ int ocs_repair_engine_init(bool production_disabled, const char *test_db)
         strncpy(repair_ctx.test_db, test_db, sizeof(repair_ctx.test_db) - 1);
     }
 
-    ensure_ops_indexes();
+    if (!ensure_ops_indexes()) {
+        ogs_error("[repair] Engine init failed: unique operation index "
+                "is not available");
+        repair_ctx.test_db[0] = '\0';
+        return OGS_ERROR;
+    }
 
     repair_ctx.initialized = true;
     ogs_info("[repair] Engine initialized: production_disabled=%s, test_db=%s",
@@ -683,6 +782,14 @@ int ocs_repair_apply(const ocs_repair_plan_t *plan,
     if (!is_apply_allowed()) {
         *result = OCS_REPAIR_APPLY_PRODUCTION_BLOCKED;
         ogs_warn("[repair] Apply blocked: production environment");
+        return OGS_OK;
+    }
+
+    /* 2b. Claim-fence contract: without the unique index a duplicate attempt
+     * would be inserted twice, so refuse to execute. */
+    if (!ops_index_ok()) {
+        *result = OCS_REPAIR_APPLY_NOT_ALLOWED;
+        ogs_error("[repair] Apply refused: unique operation index missing");
         return OGS_OK;
     }
 

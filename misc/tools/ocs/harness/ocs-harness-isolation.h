@@ -17,7 +17,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <limits.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <mongoc/mongoc.h>
@@ -142,18 +144,38 @@ static bool harness_iso_server_dbpath(mongoc_client_t *client, char *out, size_t
     return found;
 }
 
+/*
+ * Parse and validate a mongodb URI: scheme, exactly one loopback host, numeric
+ * port, one database name, and nothing else. Credentials, host lists and URI
+ * options are rejected outright.
+ */
 static bool harness_iso_uri_db(const char *uri, char *out, size_t len)
 {
-    const char *p = strstr(uri, "://");
-    if (!p) return false;
-    p += 3;
-    const char *slash = strchr(p, '/');
-    if (!slash) return false;
-    const char *db = slash + 1;
-    if (!*db) return false;
+    static const char *scheme = "mongodb://";
+    size_t scheme_len = strlen(scheme);
+
+    if (strncmp(uri, scheme, scheme_len) != 0) return false;
+    if (strchr(uri, '@') || strchr(uri, ',') || strchr(uri, '?')) return false;
+
+    const char *p = uri + scheme_len;
+    const char *host = p;
+    const char *host_end = strchr(p, ':');
+    if (!host_end) return false;
+
+    if (!((host_end - host == 9 && !strncmp(host, "127.0.0.1", 9)) ||
+          (host_end - host == 9 && !strncmp(host, "localhost", 9)) ||
+          (host_end - host == 5 && !strncmp(host, "[::1]", 5))))
+        return false;
+
+    const char *port = host_end + 1;
+    if (*port < '0' || *port > '9') return false;
+    while (*port >= '0' && *port <= '9') port++;
+    if (*port != '/') return false;
+
+    const char *db = port + 1;
+    if (!*db || strchr(db, '/')) return false;
+
     snprintf(out, len, "%s", db);
-    char *q = strchr(out, '?');
-    if (q) *q = '\0';
     return out[0] != '\0';
 }
 
@@ -182,6 +204,23 @@ static const char *harness_iso_verify(mongoc_client_t *client)
     if (st.st_uid != geteuid())
         return harness_iso_fail("isolation manifest is not owned by this user");
 
+    {
+        long max_age = 7200;
+        const char *env_age = getenv("OCS_TEST_MANIFEST_MAX_AGE");
+        if (env_age && *env_age) {
+            char *end = NULL;
+            long v = strtol(env_age, &end, 10);
+            if (end && *end == '\0' && v > 0) max_age = v;
+        }
+        time_t now = time(NULL);
+        if (st.st_mtime > now + 60) {
+            return harness_iso_fail("isolation manifest has a future timestamp");
+        }
+        if (now - st.st_mtime > max_age) {
+            return harness_iso_fail("isolation manifest is stale");
+        }
+    }
+
     char *text = harness_iso_read_file(manifest_path, NULL);
     if (!text)
         return harness_iso_fail("cannot read the isolation manifest");
@@ -199,6 +238,7 @@ static const char *harness_iso_verify(mongoc_client_t *client)
     const char *m_work = harness_iso_json(doc, "workdir");
     const char *m_pid = harness_iso_json(doc, "mongo_pid");
     const char *m_start = harness_iso_json(doc, "mongo_start");
+    const char *m_port = harness_iso_json(doc, "mongo_port");
 
     char uri_db[128] = {0};
     char live_path[512] = {0};
@@ -207,7 +247,7 @@ static const char *harness_iso_verify(mongoc_client_t *client)
         msg = harness_iso_fail("run identity does not match the manifest");
     else if (!m_uri || strcmp(m_uri, uri) != 0)
         msg = harness_iso_fail("URI does not match the manifest");
-    else if (!m_db || !m_path || !m_work || !m_pid || !m_start)
+    else if (!m_db || !m_path || !m_work || !m_pid || !m_start || !m_port)
         msg = harness_iso_fail("isolation manifest is incomplete");
     else if (!harness_iso_uri_db(uri, uri_db, sizeof(uri_db)) ||
              strcmp(uri_db, m_db) != 0)
@@ -218,10 +258,26 @@ static const char *harness_iso_verify(mongoc_client_t *client)
         msg = harness_iso_fail("cannot read the server dbPath");
     else if (strcmp(live_path, m_path) != 0)
         msg = harness_iso_fail("dbPath mismatch between manifest and server");
-    else if (strncmp(live_path, m_work, strlen(m_work)) != 0)
-        msg = harness_iso_fail("dbPath is outside the runner working directory");
     else {
+        /* Canonical containment: resolve both paths before comparing. */
+        char real_live[PATH_MAX];
+        char real_work[PATH_MAX];
+        if (!realpath(live_path, real_live) || !realpath(m_work, real_work))
+            msg = harness_iso_fail("cannot resolve the dbPath or working directory");
+        else {
+            size_t wlen = strlen(real_work);
+            if (strncmp(real_live, real_work, wlen) != 0 ||
+                (real_live[wlen] != '\0' && real_live[wlen] != '/'))
+                msg = harness_iso_fail(
+                        "dbPath is outside the runner working directory");
+        }
+    }
+
+    if (!msg) {
         char start[64] = {0};
+        char port_arg[32];
+        snprintf(port_arg, sizeof(port_arg), "--port %s ", m_port);
+
         if (!harness_iso_proc_start(m_pid, start, sizeof(start)))
             msg = harness_iso_fail("manifest mongod is not running");
         else if (strcmp(start, m_start) != 0)
@@ -230,16 +286,20 @@ static const char *harness_iso_verify(mongoc_client_t *client)
             msg = harness_iso_fail("mongod command line does not carry a dbPath");
         else if (!harness_iso_cmdline_has(m_pid, m_path))
             msg = harness_iso_fail("mongod does not own the manifest dbPath");
+        else if (!harness_iso_cmdline_has(m_pid, port_arg))
+            msg = harness_iso_fail("mongod does not own the manifest port");
     }
 
     if (!msg) {
         bson_t *q = BCON_NEW("_id", BCON_UTF8(run_id),
                              "db_path", BCON_UTF8(m_path));
         bson_error_t error;
+        mongoc_collection_t *marker_coll = mongoc_client_get_collection(
+                client, m_db, "ocs_test_isolation");
         int64_t marker = mongoc_collection_count_documents(
-                mongoc_client_get_collection(client, m_db, "ocs_test_isolation"),
-                q, NULL, NULL, NULL, &error);
+                marker_coll, q, NULL, NULL, NULL, &error);
         bson_destroy(q);
+        mongoc_collection_destroy(marker_coll);
         if (marker != 1)
             msg = harness_iso_fail("run marker missing from the test database");
     }

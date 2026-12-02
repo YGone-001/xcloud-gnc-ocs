@@ -118,7 +118,10 @@ cleanup() {
             [ -d "/proc/$OCSD_PID" ] || break
             sleep 0.1
         done
-        [ -d "/proc/$OCSD_PID" ] && kill -9 "$OCSD_PID" 2>/dev/null
+        if [ -d "/proc/$OCSD_PID" ] &&
+           [ "$(proc_start "$OCSD_PID")" = "$OCSD_START" ]; then
+            kill -9 "$OCSD_PID" 2>/dev/null
+        fi
     elif [ -n "$OCSD_PID" ]; then
         echo "WARN: not signalling PID $OCSD_PID (identity changed)" >&2
     fi
@@ -130,7 +133,10 @@ cleanup() {
             [ -d "/proc/$MONGO_PID" ] || break
             sleep 0.1
         done
-        [ -d "/proc/$MONGO_PID" ] && kill -9 "$MONGO_PID" 2>/dev/null
+        if [ -d "/proc/$MONGO_PID" ] &&
+           [ "$(proc_start "$MONGO_PID")" = "$MONGO_START" ]; then
+            kill -9 "$MONGO_PID" 2>/dev/null
+        fi
     elif [ -n "$MONGO_PID" ]; then
         echo "WARN: not signalling PID $MONGO_PID (identity changed)" >&2
     fi

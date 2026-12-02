@@ -68,7 +68,15 @@ print(d['mongo_port'], d['diameter_port'], d['http'].rsplit(':',1)[1])
 set -- $ports
 MONGO_PORT="$1"; FD_PORT="$2"; HTTP_PORT="$3"
 for p in "$FD_PORT" "$HTTP_PORT"; do
-    if ss -ltnp 2>/dev/null | grep -q "127.0.0.1:$p .*pid=$PID,"; then
+    owned=0
+    for _ in $(seq 1 25); do
+        if ss -ltnp 2>/dev/null | grep -q "127.0.0.1:$p .*pid=$PID,"; then
+            owned=1
+            break
+        fi
+        sleep 0.2
+    done
+    if [ "$owned" = "1" ]; then
         pass "listener $p is owned by the isolated daemon"
     else
         fail "listener $p is not owned by the isolated daemon"
