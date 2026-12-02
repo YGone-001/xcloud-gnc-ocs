@@ -223,6 +223,65 @@ REL_RET="$(mongosh "$OCS_TEST_MONGODB_URI" --quiet --eval \
 [ "$REL_RET" = "800" ] && pass "released_octets records 800" \
                       || fail "released_octets=$REL_RET"
 
+
+# ── SMS claim recreation after terminal completion ───────────────────
+IMSI_RC="999000000000924"
+mongosh "$OCS_TEST_MONGODB_URI" --quiet --eval "
+    db.ocs_balances.deleteMany({imsi: '$IMSI_RC'});
+    db.ocs_charging_operations.deleteMany({imsi: '$IMSI_RC'});
+    db.ocs_usage_records.deleteMany({imsi: '$IMSI_RC'});
+    db.ocs_balances.insertOne({imsi: '$IMSI_RC', sms_total: NumberLong(10),
+        sms_used: NumberLong(0), sms_available: NumberLong(10),
+        sms_pending_debits: [], sms_applied_debits: []});
+" >/dev/null 2>&1
+
+FIFO4="$WORK/rc.fifo"
+mkfifo "$FIFO4"
+"$HARNESS" sms-reclaim-a < "$FIFO4" > "$WORK/rc-a.log" 2>&1 &
+RCA_PID=$!
+exec 6>"$FIFO4"
+
+if wait_for_hook "$WORK/rc-a.log" "before-claim"; then
+    pass "reclaim worker paused before the balance claim"
+else
+    fail "reclaim worker never reached the pre-claim window"
+fi
+
+mongosh "$OCS_TEST_MONGODB_URI" --quiet --eval "
+    db.ocs_charging_operations.updateMany(
+        {imsi: '$IMSI_RC'},
+        {\$set: {debit_started_at:
+            new Date(Date.now() - 600000).toISOString().replace(/\\.[0-9]+Z/, 'Z')}});
+" >/dev/null 2>&1
+
+"$HARNESS" sms-reclaim-b > "$WORK/rc-b.log" 2>&1
+RCB_RC=$?
+printf 'x' >&6
+exec 6>&-
+wait "$RCA_PID" 2>/dev/null
+RCA_RC=$?
+
+[ "$RCB_RC" = "0" ] && pass "reclaim worker B completed the charge" \
+                     || fail "reclaim worker B failed (rc=$RCB_RC)"
+[ "$RCA_RC" = "0" ] && pass "reclaim worker A resumed and exited cleanly" \
+                     || fail "reclaim worker A failed (rc=$RCA_RC)"
+
+RC_USED="$(mongosh "$OCS_TEST_MONGODB_URI" --quiet --eval \
+    "print(Number(db.ocs_balances.findOne({imsi:'$IMSI_RC'}).sms_used))" | tr -d '\r')"
+RC_USAGE="$(mongosh "$OCS_TEST_MONGODB_URI" --quiet --eval \
+    "print(db.ocs_usage_records.countDocuments({imsi:'$IMSI_RC'}))" | tr -d '\r')"
+RC_PEND="$(mongosh "$OCS_TEST_MONGODB_URI" --quiet --eval \
+    "print((db.ocs_balances.findOne({imsi:'$IMSI_RC'}).sms_pending_debits||[]).length)" | tr -d '\r')"
+RC_APPL="$(mongosh "$OCS_TEST_MONGODB_URI" --quiet --eval \
+    "print((db.ocs_balances.findOne({imsi:'$IMSI_RC'}).sms_applied_debits||[]).length)" | tr -d '\r')"
+
+[ "$RC_USED" = "1" ] && pass "terminal claim is not recreated (sms_used=1)" \
+                     || fail "claim recreated: sms_used=$RC_USED"
+[ "$RC_USAGE" = "1" ] && pass "one usage record for the reclaimed operation" \
+                      || fail "usage records=$RC_USAGE"
+[ "$RC_PEND" = "0" ] && [ "$RC_APPL" = "0" ] && pass "no tokens left behind" \
+                    || fail "tokens pending=$RC_PEND applied=$RC_APPL"
+
 echo ""
 echo "stale-worker cross-process: passed=$PASS failed=$FAIL"
 [ "$FAIL" = "0" ] || exit 1

@@ -638,9 +638,15 @@ static void scenario_repair_index(void)
  * stdin. The controlling test script starts the second process, lets it
  * finish, then releases this one — the exact window a stale worker occupies.
  */
+static const char *blocking_point = NULL;
+
 static void blocking_hook(const char *point)
 {
     char c;
+
+    if (blocking_point && strcmp(blocking_point, point) != 0)
+        return;
+
     printf("HOOK %s\n", point);
     fflush(stdout);
     if (read(0, &c, 1) != 1) {
@@ -685,6 +691,7 @@ static void scenario_sms_cross_a(void)
     int rc;
 
     sms_cross_init(&op);
+    blocking_point = "after-claim";
     ocs_sms_op_set_test_hook(blocking_hook);
 
     rc = ocs_sms_op_begin(&op, &how);
@@ -733,6 +740,7 @@ static void settle_cross_run(void)
 
 static void scenario_settle_cross_a(void)
 {
+    blocking_point = "after-settle-claim";
     ocs_db_set_test_hook(blocking_hook);
     settle_cross_run();
 }
@@ -753,6 +761,7 @@ static void release_cross_run(void)
 
 static void scenario_release_cross_a(void)
 {
+    blocking_point = "after-release-claim";
     ocs_db_set_test_hook(blocking_hook);
     release_cross_run();
 }
@@ -760,6 +769,55 @@ static void scenario_release_cross_a(void)
 static void scenario_release_cross_b(void)
 {
     release_cross_run();
+}
+
+
+static void sms_reclaim_init(ocs_sms_op_t *op)
+{
+    memset(op, 0, sizeof(*op));
+    snprintf(op->imsi, sizeof(op->imsi), "999000000000924");
+    snprintf(op->session_id, sizeof(op->session_id),
+            "cross-process-sms-reclaim;1");
+    op->cc_request_type = 4;
+    op->cc_request_number = 0;
+    op->count = 1;
+}
+
+static void scenario_sms_reclaim_a(void)
+{
+    ocs_sms_op_t op;
+    ocs_sms_op_begin_t how = OCS_SMS_OP_BEGIN_ERROR;
+    int rc;
+
+    sms_reclaim_init(&op);
+    blocking_point = "before-claim";
+    ocs_sms_op_set_test_hook(blocking_hook);
+    rc = ocs_sms_op_begin(&op, &how);
+    printf("begin rc=%d how=%d\n", rc, (int)how);
+    if (rc != OGS_OK) return;
+    rc = ocs_sms_op_apply_debit(&op);
+    printf("apply rc=%d state=%d sms_used=%lld\n", rc, (int)op.state,
+            (long long)sms_used_of(ogs_mongoc()->name, op.imsi));
+    fflush(stdout);
+}
+
+static void scenario_sms_reclaim_b(void)
+{
+    ocs_sms_op_t op;
+    ocs_sms_op_begin_t how = OCS_SMS_OP_BEGIN_ERROR;
+    int rc;
+
+    sms_reclaim_init(&op);
+    rc = ocs_sms_op_begin(&op, &how);
+    if (rc != OGS_OK) { printf("begin rc=%d\n", rc); return; }
+    rc = ocs_sms_op_apply_debit(&op);
+    if (rc != OGS_OK) { printf("apply rc=%d\n", rc); return; }
+    rc = ocs_sms_op_complete_with_usage(&op, "sms_rg4001_si1", 4001, 1,
+            "tel:18800000001", "tel:18800000002", 0, "calling",
+            "calling-party-address");
+    printf("complete rc=%d state=%d sms_used=%lld\n", rc, (int)op.state,
+            (long long)sms_used_of(ogs_mongoc()->name, op.imsi));
+    fflush(stdout);
 }
 
 /* ── main ────────────────────────────────────────────────────────── */
@@ -801,7 +859,9 @@ int main(int argc, char **argv)
                !strcmp(scenario, "settle-cross-a") ||
                !strcmp(scenario, "settle-cross-b") ||
                !strcmp(scenario, "release-cross-a") ||
-               !strcmp(scenario, "release-cross-b")) {
+               !strcmp(scenario, "release-cross-b") ||
+               !strcmp(scenario, "sms-reclaim-a") ||
+               !strcmp(scenario, "sms-reclaim-b")) {
         if (!uri || !uri[0]) {
             fprintf(stderr, "harness: OCS_TEST_MONGODB_URI is required\n");
             return 2;
@@ -843,6 +903,10 @@ int main(int argc, char **argv)
             scenario_release_cross_a();
         } else if (!strcmp(scenario, "release-cross-b")) {
             scenario_release_cross_b();
+        } else if (!strcmp(scenario, "sms-reclaim-a")) {
+            scenario_sms_reclaim_a();
+        } else if (!strcmp(scenario, "sms-reclaim-b")) {
+            scenario_sms_reclaim_b();
         } else {
             int probe_rc = scenario_isolation_probe();
             printf("\nchecks: passed=%d failed=%d\n",

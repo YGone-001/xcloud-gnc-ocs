@@ -750,6 +750,34 @@ int ocs_sms_op_apply_debit(ocs_sms_op_t *op)
     }
 
 owner:
+    if (sms_test_hook)
+        sms_test_hook("before-claim");
+
+    /*
+     * Revalidate ownership immediately before creating the balance claim.
+     * A worker that resumed after the operation reached a terminal state must
+     * not be able to recreate a claim that was already consumed and retired.
+     */
+    {
+        ocs_sms_op_state_t st = OCS_SMS_OP_UNKNOWN;
+        int64_t gen = 0;
+
+        if (!op_read(op->id, &st, &gen, NULL, 0))
+            return OGS_ERROR;
+        if (st == OCS_SMS_OP_COMPLETE) {
+            op->state = st;
+            ogs_info("[sms-op] claim skipped, operation already complete id=%s",
+                    op->id);
+            return OCS_DB_DEBIT_ALREADY_COMPLETE;
+        }
+        if (st != OCS_SMS_OP_DEBITING || gen != op->attempts) {
+            ogs_error("[sms-op] claim refused id=%s state=%s gen=%ld/%ld",
+                    op->id, ocs_sms_op_state_name(st), (long)gen,
+                    (long)op->attempts);
+            return OGS_ERROR;
+        }
+    }
+
     rc = claim_balance_debit(op, marker);
     if (rc != OGS_OK)
         return rc;
