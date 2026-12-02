@@ -124,7 +124,9 @@ jobs:
         run: ./misc/tools/ocs/run-recon-isolated.sh misc/tools/ocs/test-http-boundary.sh
 
       - name: Repair Engine actual C apply path
-        run: ./misc/tools/ocs/run-recon-isolated.sh misc/tools/ocs/test-repair-cas.sh
+        run: |
+          ./misc/tools/ocs/run-recon-isolated.sh misc/tools/ocs/test-repair-cas.sh
+          ./misc/tools/ocs/run-recon-isolated.sh misc/tools/ocs/test-repair-index.sh
 
       - name: Reconciliation and repair suites (isolated OCS + MongoDB)
         run: |
