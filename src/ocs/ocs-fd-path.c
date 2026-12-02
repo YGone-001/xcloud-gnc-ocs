@@ -392,6 +392,97 @@ static int ocs_gy_send_cca_terminate(
  * Gy CCR callback.
  * Phase 5: handles CCR-I, CCR-U, CCR-T.
  */
+/*
+ * Used-Service-Unit octet interpretation (RFC 4006 section 8.27, TS 32.299).
+ *
+ * A Used-Service-Unit carries either CC-Total-Octets or the directional
+ * counters CC-Input-Octets / CC-Output-Octets, and may carry both. The total
+ * is authoritative when present; directional counters are never added on top
+ * of it, otherwise a single report would be charged twice. CCR-U and CCR-T
+ * share this helper so their semantics cannot drift apart again.
+ */
+typedef struct {
+    uint64_t total;
+    uint64_t input;
+    uint64_t output;
+    int have_total;
+    int have_input;
+    int have_output;
+} ocs_gy_used_units_t;
+
+static int ocs_gy_avp_u64(struct avp *parent, struct dict_object *what,
+        uint64_t *value, int *present)
+{
+    struct avp *found = NULL;
+    struct avp_hdr *hdr = NULL;
+
+    *present = 0;
+    *value = 0;
+
+    if (!parent || !what)
+        return OGS_OK;
+    if (fd_avp_search_avp(parent, what, &found) != 0 || !found)
+        return OGS_OK;
+    if (fd_msg_avp_hdr(found, &hdr) != 0 || !hdr || !hdr->avp_value) {
+        ogs_error("[ocs] malformed used-unit AVP parent=%p", (void *)parent);
+        return OGS_ERROR;
+    }
+    *value = hdr->avp_value->u64;
+    *present = 1;
+    return OGS_OK;
+}
+
+static int ocs_gy_parse_used_units(struct avp *usu, ocs_gy_used_units_t *u)
+{
+    memset(u, 0, sizeof(*u));
+
+    if (ocs_gy_avp_u64(usu, ogs_diam_gy_cc_total_octets, &u->total,
+                &u->have_total) != OGS_OK ||
+        ocs_gy_avp_u64(usu, ogs_diam_gy_cc_input_octets, &u->input,
+                &u->have_input) != OGS_OK ||
+        ocs_gy_avp_u64(usu, ogs_diam_gy_cc_output_octets, &u->output,
+                &u->have_output) != OGS_OK)
+        return OGS_ERROR;
+
+    if (u->have_total && (u->have_input || u->have_output) &&
+        u->total != u->input + u->output) {
+        ogs_warn("[ocs] used-unit total/directional mismatch "
+                 "total=%lu input=%lu output=%lu (total is authoritative)",
+                (unsigned long)u->total, (unsigned long)u->input,
+                (unsigned long)u->output);
+    }
+
+    return OGS_OK;
+}
+
+/*
+ * Resolve the number of octets to charge. Returns 0 on success, -1 when the
+ * reported units cannot be represented, in which case no accounting mutation
+ * may happen (adding directional counters must never wrap uint64).
+ */
+static int ocs_gy_used_units_total(const ocs_gy_used_units_t *u,
+        uint64_t *total)
+{
+    if (u->have_total) {
+        *total = u->total;
+        return 0;
+    }
+    if (u->have_input || u->have_output) {
+        if (u->input > UINT64_MAX - u->output)
+            return -1;
+        *total = u->input + u->output;
+        return 0;
+    }
+    *total = 0;
+    return 0;
+}
+
+/* Accounting state is signed 64-bit: larger reports cannot be persisted. */
+static int ocs_gy_octets_representable(uint64_t total)
+{
+    return total <= (uint64_t)INT64_MAX;
+}
+
 static int ocs_gy_ccr_cb(
         struct msg **msg, struct avp *avp,
         struct session *sess, void *opaque,
@@ -895,24 +986,35 @@ static int ocs_gy_ccr_cb(
             CHECK_FCT(fd_avp_search_avp(avpch1,
                     ogs_diam_gy_used_service_unit, &avpch2));
             if (avpch2) {
-                struct avp *avpch3 = NULL;
+                ocs_gy_used_units_t used;
 
-                CHECK_FCT(fd_avp_search_avp(avpch2,
-                        ogs_diam_gy_cc_input_octets, &avpch3));
-                if (avpch3) {
-                    CHECK_FCT(fd_msg_avp_hdr(avpch3, &hdr));
-                    input_octets = hdr->avp_value->u64;
+                if (ocs_gy_parse_used_units(avpch2, &used) != OGS_OK ||
+                    ocs_gy_used_units_total(&used, &total_octets) != 0) {
+                    ogs_error("[ocs] CCR-U unusable used units: "
+                              "imsi=%s session=%s total=%lu input=%lu "
+                              "output=%lu",
+                            imsi[0] ? imsi : "unknown",
+                            sid ? (char *)sid : "unknown",
+                            (unsigned long)used.total,
+                            (unsigned long)used.input,
+                            (unsigned long)used.output);
+                    return ocs_gy_send_error_cca(msg,
+                            "DIAMETER_INVALID_AVP_VALUE",
+                            cc_request_type, cc_request_number);
                 }
+                input_octets = used.input;
+                output_octets = used.output;
 
-                avpch3 = NULL;
-                CHECK_FCT(fd_avp_search_avp(avpch2,
-                        ogs_diam_gy_cc_output_octets, &avpch3));
-                if (avpch3) {
-                    CHECK_FCT(fd_msg_avp_hdr(avpch3, &hdr));
-                    output_octets = hdr->avp_value->u64;
+                if (!ocs_gy_octets_representable(total_octets)) {
+                    ogs_error("[ocs] CCR-U octets exceed int64: imsi=%s "
+                              "session=%s total=%lu",
+                            imsi[0] ? imsi : "unknown",
+                            sid ? (char *)sid : "unknown",
+                            (unsigned long)total_octets);
+                    return ocs_gy_send_error_cca(msg,
+                            "DIAMETER_INVALID_AVP_VALUE",
+                            cc_request_type, cc_request_number);
                 }
-
-                total_octets = input_octets + output_octets;
             }
 
             /* Also parse Requested-Service-Unit from MSCC */
@@ -1237,35 +1339,35 @@ static int ocs_gy_ccr_cb(
             CHECK_FCT(fd_avp_search_avp(avpch1,
                     ogs_diam_gy_used_service_unit, &avpch2));
             if (avpch2) {
-                struct avp *avpch3 = NULL;
+                ocs_gy_used_units_t used;
 
-                /* Prefer CC-Total-Octets if present */
-                CHECK_FCT(fd_avp_search_avp(avpch2,
-                        ogs_diam_gy_cc_total_octets, &avpch3));
-                if (avpch3) {
-                    CHECK_FCT(fd_msg_avp_hdr(avpch3, &hdr));
-                    total_octets = hdr->avp_value->u64;
+                if (ocs_gy_parse_used_units(avpch2, &used) != OGS_OK ||
+                    ocs_gy_used_units_total(&used, &total_octets) != 0) {
+                    ogs_error("[ocs] CCR-T unusable used units: "
+                              "imsi=%s session=%s total=%lu input=%lu "
+                              "output=%lu",
+                            imsi[0] ? imsi : "unknown",
+                            sid ? (char *)sid : "unknown",
+                            (unsigned long)used.total,
+                            (unsigned long)used.input,
+                            (unsigned long)used.output);
+                    return ocs_gy_send_error_cca(msg,
+                            "DIAMETER_INVALID_AVP_VALUE",
+                            cc_request_type, cc_request_number);
                 }
+                input_octets = used.input;
+                output_octets = used.output;
 
-                avpch3 = NULL;
-                CHECK_FCT(fd_avp_search_avp(avpch2,
-                        ogs_diam_gy_cc_input_octets, &avpch3));
-                if (avpch3) {
-                    CHECK_FCT(fd_msg_avp_hdr(avpch3, &hdr));
-                    input_octets = hdr->avp_value->u64;
+                if (!ocs_gy_octets_representable(total_octets)) {
+                    ogs_error("[ocs] CCR-T octets exceed int64: imsi=%s "
+                              "session=%s total=%lu",
+                            imsi[0] ? imsi : "unknown",
+                            sid ? (char *)sid : "unknown",
+                            (unsigned long)total_octets);
+                    return ocs_gy_send_error_cca(msg,
+                            "DIAMETER_INVALID_AVP_VALUE",
+                            cc_request_type, cc_request_number);
                 }
-
-                avpch3 = NULL;
-                CHECK_FCT(fd_avp_search_avp(avpch2,
-                        ogs_diam_gy_cc_output_octets, &avpch3));
-                if (avpch3) {
-                    CHECK_FCT(fd_msg_avp_hdr(avpch3, &hdr));
-                    output_octets = hdr->avp_value->u64;
-                }
-
-                /* Fallback: if no CC-Total-Octets, use input + output */
-                if (total_octets == 0)
-                    total_octets = input_octets + output_octets;
             }
         }
 
