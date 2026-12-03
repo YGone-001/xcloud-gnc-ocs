@@ -82,6 +82,8 @@ peer_run() { # name imsi sid [peer args...]
     local rc=$?
     PEER_RC=$rc
     PEER_OUT="$(cat "$log")"
+    [ "$rc" = "0" ] && pass "$name: peer exited 0" \
+                    || fail "$name: peer exit $rc"
     return $rc
 }
 
@@ -98,6 +100,15 @@ session_state() {
     mongosh_q "
         var s = db.ocs_sessions.findOne({session_id:'$1'});
         print(s ? s.state : 'missing');
+    " | tr -d '\r'
+}
+
+usage_octets() { # session request-type-name -> exact charged octets
+    mongosh_q "
+        var r = db.ocs_usage_records.aggregate([
+            {\$match:{session_id:'$1', cc_request_type:'$2'}},
+            {\$group:{_id:null, t:{\$sum:'\$total_octets'}}}]).toArray();
+        print(r.length ? r[0].t.toString() : '0');
     " | tr -d '\r'
 }
 
@@ -169,6 +180,11 @@ assert_eq "smoke data_reserved = 0" 0 "$RES"
 assert_eq "smoke data_available = 99999200" 99999200 "$AVAIL"
 assert_eq "smoke session closed" closed "$(session_state 'diam-transport;1')"
 assert_eq "smoke usage records = 2" 2 "$(usage_count 'diam-transport;1')"
+assert_eq "CCR-U usage record holds exactly 600 octets" 600 \
+    "$(usage_octets 'diam-transport;1' UPDATE)"
+assert_eq "CCR-T usage record holds exactly 200 octets" 200 \
+    "$(usage_octets 'diam-transport;1' TERMINATION)"
+check_b2 999000000000931
 check_b1 999000000000931
 check_b2 999000000000931
 
@@ -275,12 +291,13 @@ read -r USED RES AVAIL TOTAL <<<"$(balance 999000000000953)"
 assert_eq "drain: all quota charged" 1000 "$USED"
 assert_eq "drain: nothing left reserved" 0 "$RES"
 assert_eq "drain: availability exhausted" 0 "$AVAIL"
-assert_eq "drain: first update granted 400" 1 \
-    "$(echo "$PEER_OUT" | grep -c '^RESULT U result=2001 granted=400')"
+assert_eq "drain: first update granted 400 with a GSU" 1 \
+    "$(echo "$PEER_OUT" | grep -c '^RESULT U result=2001 granted=400 gsu=1')"
 assert_eq "drain: second update granted the remainder (200)" 1 \
     "$(echo "$PEER_OUT" | grep -c '^RESULT U result=2001 granted=200')"
-assert_eq "drain: final update granted zero" 1 \
-    "$(echo "$PEER_OUT" | grep -c '^RESULT U result=2001 granted=0')"
+# A zero grant is reported by omitting the GSU, not by a zero-valued GSU.
+assert_eq "drain: zero grant omits the GSU" 1 \
+    "$(echo "$PEER_OUT" | grep -c '^RESULT U result=2001 granted=0 gsu=0')"
 check_b1 999000000000953
 check_b2 999000000000953
 
@@ -310,6 +327,8 @@ for V in 2147483647 2147483648 4294967295 4294967296 4294967297 \
     seed "$imsi" "$sid" "$plan" "$TOTAL64" "$GRANT64"
     peer_run "64-$V" "$imsi" "$sid" --requested "$GRANT64" \
         --update-used "$V" --terminate-used 0
+    assert_eq "64-bit $V: CCA-I granted the exact large GSU" 1 \
+        "$(echo "$PEER_OUT" | grep -c "^RESULT I result=2001 granted=$GRANT64 gsu=1")"
     read -r used res avail total <<<"$(balance "$imsi")"
     expected_avail=$((TOTAL64 - V))
     assert_eq "64-bit $V: charged exactly" "$V" "$used"
@@ -337,14 +356,26 @@ reject_case() { # name used_value extra_args
     shift 2
     local imsi="999000000000952" sid="diam-$name;1" plan="plan_$name"
     seed "$imsi" "$sid" "$plan" 1000 1000
-    peer_run "$name" "$imsi" "$sid" --requested 1000 \
-        --update-used "$value" --expect-update 5004 --terminate-used 0 "$@"
+
+    # Stop at the rejected request: no CCR-T may hide a mutation here.
+    peer_run "$name-before" "$imsi" "$sid" --requested 1000 \
+        --update-used "$value" --expect-update 5004 --skip-terminate "$@"
     local used res avail total
     read -r used res avail total <<<"$(balance "$imsi")"
     assert_eq "$name: rejected update charges nothing" 0 "$used"
-    assert_eq "$name: rejected update keeps availability" 1000 "$avail"
-    assert_eq "$name: rejected update leaves one usage record (CCR-T only)" \
-        1 "$(usage_count "$sid")"
+    assert_eq "$name: rejected update keeps the reservation" 1000 "$res"
+    assert_eq "$name: rejected update leaves availability reserved" 0 "$avail"
+    assert_eq "$name: rejected update writes no usage record" 0 \
+        "$(usage_count "$sid")"
+    assert_eq "$name: reservation still active after the refusal" active \
+        "$(mongosh_q "var r=db.ocs_reservations.findOne({session_id:'$sid',state:'active'}); print(r ? r.state : 'missing');" | tr -d '\r')"
+    check_b1 "$imsi"
+
+    # Close the session afterwards and verify the refusal was not concealed.
+    peer_run "$name-after" "$imsi" "$sid" --skip-initial --terminate-used 0
+    read -r used res avail total <<<"$(balance "$imsi")"
+    assert_eq "$name: closing does not add a charge" 0 "$used"
+    assert_eq "$name: closing releases the reservation" "0 1000" "$res $avail"
     check_b1 "$imsi"
 }
 
