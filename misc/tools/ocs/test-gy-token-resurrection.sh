@@ -7,6 +7,16 @@
 # silently. The interleaving does not require a crash: a worker that loses the
 # plan race after pushing the deterministic token leaves it recreated.
 set -uo pipefail
+
+# This script asserts the CONFIRMED DEFECT. It passes only against the
+# pre-fence implementation (build from 6fd56cc or earlier) and must never be
+# used as a safety regression. The correctness regression for the corrected
+# implementation is test-gy-mutation-fencing.sh.
+if [ "$(printenv OCS_BASELINE_REPRODUCTION || true)" != "1" ]; then
+    echo "SKIP: baseline reproduction only; set OCS_BASELINE_REPRODUCTION=1" >&2
+    echo "      and run against a pre-fence build (<= 6fd56cc)." >&2
+    exit 2
+fi
 HERE="$(cd "$(dirname "$0")" && pwd)"
 . "$HERE/lib/ocs-test-env.sh"
 ocs_test_env_require

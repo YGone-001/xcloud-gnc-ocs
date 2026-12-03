@@ -137,6 +137,9 @@ jobs:
       - name: Unified accounting mutation contract (R1-R5)
         run: ./misc/tools/ocs/run-recon-isolated.sh misc/tools/ocs/test-accounting-contract.sh
 
+      - name: Gy durable mutation fencing and receipt retirement
+        run: ./misc/tools/ocs/run-recon-isolated.sh misc/tools/ocs/test-gy-mutation-fencing.sh
+
       - name: Diameter Gy integration (transport, lifecycle, 64-bit matrix)
         run: ./misc/tools/ocs/test-diameter-gy.sh
 

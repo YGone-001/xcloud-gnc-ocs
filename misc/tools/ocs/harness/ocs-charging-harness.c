@@ -206,6 +206,7 @@ static void mark_settle_delta_applied(const char *imsi, const char *session_id,
 {
     mongoc_collection_t *bal = coll("ocs_balances");
     bson_t *query;
+    bson_t *update;
 
     if (apply_delta) {
         bson_t *inc = BCON_NEW("$inc", "{",
@@ -224,17 +225,37 @@ static void mark_settle_delta_applied(const char *imsi, const char *session_id,
     }
 
     query = BCON_NEW("imsi", BCON_UTF8(imsi));
-    bson_t *update = BCON_NEW("$pull", "{", "settle_tokens",
-            BCON_UTF8(oid_hex), "}");
     bson_error_t error;
+    {
+        char fence_path[128];
+        char receipt_path[128];
 
-    if (!mongoc_collection_update(bal, MONGOC_UPDATE_NONE, query, update,
-                NULL, &error)) {
-        fprintf(stderr, "harness: token cleanup failed: %s\n", error.message);
-        exit(2);
+        snprintf(fence_path, sizeof(fence_path), "gy_fence.%s", oid_hex);
+        snprintf(receipt_path, sizeof(receipt_path), "gy_receipts.%s", oid_hex);
+        update = BCON_NEW(
+                "$pull", "{", "settle_tokens", BCON_UTF8(oid_hex), "}",
+                "$set", "{",
+                    fence_path, BCON_INT64(1),
+                    receipt_path, "{",
+                        "token", BCON_UTF8(oid_hex),
+                        "protocol", BCON_INT32(3),
+                        "fence", BCON_INT64(1),
+                        "debit", BCON_INT64(150),
+                        "reserved", BCON_INT64(200),
+                        "released", BCON_INT64(50),
+                        "used", BCON_INT64(150),
+                    "}",
+                "}",
+                "$inc", "{", "mutation_seq", BCON_INT64(1), "}");
+
+        if (!mongoc_collection_update(bal, MONGOC_UPDATE_NONE, query, update,
+                    NULL, &error)) {
+            fprintf(stderr, "harness: receipt fixture failed: %s\n",
+                    error.message);
+            exit(2);
+        }
+        bson_destroy(update);
     }
-    bson_destroy(query);
-    bson_destroy(update);
     mongoc_collection_destroy(bal);
 
     mongoc_collection_t *res = coll("ocs_reservations");
@@ -248,7 +269,7 @@ static void mark_settle_delta_applied(const char *imsi, const char *session_id,
                 "settle_reserved", BCON_INT64(200),
                 "settle_released", BCON_INT64(50),
                 "settle_overuse", BCON_INT64(0),
-                "settle_protocol", BCON_INT32(2),
+                "settle_protocol", BCON_INT32(3), "settle_fence", BCON_INT64(1),
             "}");
     if (!mongoc_collection_update(res, MONGOC_UPDATE_NONE, query, update,
                 NULL, &error)) {
@@ -1282,7 +1303,7 @@ static void scenario_settle_resume_plan(void)
                     "settle_reserved", BCON_INT64(200),
                     "settle_released", BCON_INT64(50),
                     "settle_overuse", BCON_INT64(0),
-                    "settle_protocol", BCON_INT32(2),
+                    "settle_protocol", BCON_INT32(3), "settle_fence", BCON_INT64(1),
                 "}");
         bson_error_t error;
         if (!mongoc_collection_update(c, MONGOC_UPDATE_NONE, query, update,
@@ -1300,7 +1321,9 @@ static void scenario_settle_resume_plan(void)
         mongoc_collection_t *c = coll("ocs_balances");
         bson_t *query = BCON_NEW("imsi", BCON_UTF8(IMSI));
         bson_t *update = BCON_NEW("$push", "{", "settle_tokens",
-                BCON_UTF8("aaaaaaaaaaaaaaaaaaaaaaaa"), "}");
+                BCON_UTF8("aaaaaaaaaaaaaaaaaaaaaaaa"), "}",
+                "$set", "{", "gy_fence.aaaaaaaaaaaaaaaaaaaaaaaa",
+                    BCON_INT64(1), "}");
         bson_error_t error;
         if (!mongoc_collection_update(c, MONGOC_UPDATE_NONE, query, update,
                     NULL, &error)) {

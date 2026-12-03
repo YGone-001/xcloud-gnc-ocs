@@ -1098,6 +1098,45 @@ static void scenario_gy_resurrect_competitor(void)
     gy_resurrect_run(NULL, NULL);
 }
 
+/* Generic interleaving driver: gy-settle <imsi> <session> <used> [p1] [p2] */
+static void scenario_gy_settle(const char *imsi, const char *session,
+        uint64_t used, const char *p1, const char *p2)
+{
+    int64_t avail = 0;
+    int exhausted = 0;
+    int rc;
+
+    if (p1) {
+        blocking_points[0] = p1;
+        blocking_points[1] = p2;
+        blocking_point_count = p2 ? 2 : 1;
+        ocs_db_set_test_hook(blocking_hook_list);
+    }
+
+    rc = ocs_db_settle_active_reservation(imsi, session, "internet", used,
+            &avail, &exhausted);
+    printf("settle rc=%d available=%lld\n", rc, (long long)avail);
+    fflush(stdout);
+}
+
+/* gy-release <imsi> <session> [p1] [p2] */
+static void scenario_gy_release(const char *imsi, const char *session,
+        const char *p1, const char *p2)
+{
+    int rc;
+
+    if (p1) {
+        blocking_points[0] = p1;
+        blocking_points[1] = p2;
+        blocking_point_count = p2 ? 2 : 1;
+        ocs_db_set_test_hook(blocking_hook_list);
+    }
+
+    rc = ocs_db_release_active_reservation(imsi, session, "internet");
+    printf("release rc=%d\n", rc);
+    fflush(stdout);
+}
+
 /* ── main ────────────────────────────────────────────────────────── */
 
 static int usage(void)
@@ -1152,6 +1191,8 @@ int main(int argc, char **argv)
                !strcmp(scenario, "gy-resurrect-delta") ||
                !strcmp(scenario, "gy-resurrect-installer") ||
                !strcmp(scenario, "gy-resurrect-competitor") ||
+               !strcmp(scenario, "gy-settle") ||
+               !strcmp(scenario, "gy-release") ||
                !strcmp(scenario, "release-delta-a") ||
                !strcmp(scenario, "release-delta-b") ||
                !strcmp(scenario, "settle-mutex") ||
@@ -1223,6 +1264,17 @@ int main(int argc, char **argv)
             scenario_gy_resurrect_installer();
         } else if (!strcmp(scenario, "gy-resurrect-competitor")) {
             scenario_gy_resurrect_competitor();
+        } else if (!strcmp(scenario, "gy-settle")) {
+            scenario_gy_settle(argc > 2 ? argv[2] : "999000000000966",
+                    argc > 3 ? argv[3] : "fence-gy;1",
+                    argc > 4 ? strtoull(argv[4], NULL, 10) : 100,
+                    argc > 5 ? argv[5] : NULL,
+                    argc > 6 ? argv[6] : NULL);
+        } else if (!strcmp(scenario, "gy-release")) {
+            scenario_gy_release(argc > 2 ? argv[2] : "999000000000966",
+                    argc > 3 ? argv[3] : "fence-gy;1",
+                    argc > 4 ? argv[4] : NULL,
+                    argc > 5 ? argv[5] : NULL);
         } else if (!strcmp(scenario, "reserve-contract")) {
             scenario_reserve_contract(argc > 2 ? argv[2] : "contract-res-a;1",
                     argc > 3 ? strtoll(argv[3], NULL, 10) : 600);

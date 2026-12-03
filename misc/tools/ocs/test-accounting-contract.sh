@@ -54,15 +54,17 @@ assert_eq() { # desc expected actual
     [ "$2" = "$3" ] && pass "$1" || fail "$1 (expected $2, got $3)"
 }
 
-seed_settle() { # token_on_balance plan_token protocol
+seed_settle() { # token_on_balance plan_extra fence
     m "
         db.ocs_balances.deleteMany({imsi:'999000000000961'});
         db.ocs_reservations.deleteMany({session_id:'contract-gy;1'});
         db.ocs_balances.insertOne({imsi:'999000000000961',
             data_total:NumberLong(10000), data_used:NumberLong(0),
             data_reserved:NumberLong(1000), data_available:NumberLong(9000),
-            settle_tokens: $1 ? ['aabbccddeeff001122334455'] : []});
-        db.ocs_reservations.insertOne({session_id:'contract-gy;1',
+            settle_tokens: $1 ? ['aabbccddeeff001122334455'] : [],
+            gy_fence: {$3}});
+        db.ocs_reservations.insertOne({_id:ObjectId('aabbccddeeff001122334455'),
+            session_id:'contract-gy;1',
             imsi:'999000000000961', apn:'internet', state:'active',
             charging_type:'data_volume', reserved_octets:NumberLong(1000),
             used_octets:NumberLong(0), released_octets:NumberLong(0),
@@ -74,10 +76,13 @@ seed_settle() { # token_on_balance plan_token protocol
     " >/dev/null 2>&1
 }
 
-echo "== R2: legacy and current settlement tokens =="
+FENCE_ROW="'aabbccddeeff001122334455':NumberLong(7)"
+P3="\"settle_protocol\":NumberInt(3), \"settle_fence\":NumberLong(7)"
 
-# A: legacy plan (no protocol) with the token already retired -> ambiguous.
-seed_settle 0 ""
+echo "== R2: legacy, protocol-2 and protocol-3 settlement states =="
+
+# A: unversioned plan, token already retired -> ambiguous.
+seed_settle 0 "" ""
 m "db.ocs_reservations.updateOne({session_id:'contract-gy;1'},
     {\$unset:{settle_token:'', settle_state:''}});" >/dev/null 2>&1
 m "db.ocs_reservations.updateOne({session_id:'contract-gy;1'},
@@ -92,10 +97,10 @@ read -r U R A T <<<"$(bal 999000000000961)"
 assert_eq "legacy ambiguity leaves the balance untouched" "0 1000 9000" "$U $R $A"
 b1 999000000000961
 
-# B: legacy plan with the token still present. At 95c9de0 the token meant
+# B: unversioned plan with the token still present. At 95c9de0 the token meant
 # "delta applied"; at 5196bb8 it meant "claimed, not applied". Identical
 # records, opposite meanings: fail closed.
-seed_settle 1 ""
+seed_settle 1 "" ""
 "$HARNESS" settle-contract >/dev/null 2>&1
 read -r U R A T <<<"$(bal 999000000000961)"
 assert_eq "legacy plan with token is not re-applied" "0 1000 9000" "$U $R $A"
@@ -106,9 +111,8 @@ b1 999000000000961
 read -r U R A T <<<"$(bal 999000000000961)"
 assert_eq "repeated legacy settlement never re-applies" "0 1000 9000" "$U $R $A"
 
-# B2: the applied-token implementation (95c9de0) with the delta already
-# applied and the reservation still active. Applying again would debit twice.
-seed_settle 1 ""
+# B2: the applied-token implementation with the delta already applied.
+seed_settle 1 "" ""
 m "db.ocs_balances.updateOne({imsi:'999000000000961'},{\$set:{
     data_used:NumberLong(100), data_reserved:NumberLong(0),
     data_available:NumberLong(9900)}});" >/dev/null 2>&1
@@ -119,8 +123,7 @@ assert_eq "applied-token legacy record is marked for review" recovery_required \
     "$(resv 'contract-gy;1' settle_state)"
 b1 999000000000961
 
-# B3: a settled reservation that still carries its token is terminal; a new
-# settlement finds nothing active and must not mutate the balance.
+# B3: a settled reservation that still carries its token is terminal.
 m "
     db.ocs_balances.deleteMany({imsi:'999000000000961'});
     db.ocs_reservations.deleteMany({session_id:'contract-gy;1'});
@@ -128,11 +131,13 @@ m "
         data_total:NumberLong(10000), data_used:NumberLong(100),
         data_reserved:NumberLong(0), data_available:NumberLong(9900),
         settle_tokens:['aabbccddeeff001122334455']});
-    db.ocs_reservations.insertOne({session_id:'contract-gy;1',
+    db.ocs_reservations.insertOne({_id:ObjectId('aabbccddeeff001122334455'),
+        session_id:'contract-gy;1',
         imsi:'999000000000961', apn:'internet', state:'settled',
         charging_type:'data_volume', reserved_octets:NumberLong(1000),
         used_octets:NumberLong(100), settle_token:'aabbccddeeff001122334455',
-        settle_state:'settled', settle_protocol:NumberInt(2)});
+        settle_state:'settled', settle_protocol:NumberInt(3),
+        settle_fence:NumberLong(7)});
 " >/dev/null 2>&1
 "$HARNESS" settle-contract >/dev/null 2>&1
 read -r U R A T <<<"$(bal 999000000000961)"
@@ -140,22 +145,60 @@ assert_eq "terminal record with a residual token is untouched" "100 0 9900" "$U 
 assert_eq "terminal record keeps its token as evidence" 1 \
     "$(m "print(db.ocs_balances.findOne({imsi:'999000000000961'}).settle_tokens.length)" | tr -d '\r')"
 
-# C: protocol-2 plan whose token was already retired -> finalise only.
-seed_settle 0 "\"settle_protocol\":NumberInt(2)"
+# C: protocol-2 plan without a token. Protocol 2 predates the fence, so the
+# record cannot be fenced and must fail closed in both token states.
+seed_settle 0 "\"settle_protocol\":NumberInt(2)" ""
 "$HARNESS" settle-contract >/dev/null 2>&1
 read -r U R A T <<<"$(bal 999000000000961)"
 assert_eq "protocol-2 plan without token applies nothing" "0 1000 9000" "$U $R $A"
-assert_eq "protocol-2 plan is finalised" settled "$(resv 'contract-gy;1' state)"
-b1 999000000000961
+assert_eq "protocol-2 plan without token is flagged" recovery_required \
+    "$(resv 'contract-gy;1' settle_state)"
 
-# D: protocol-2 plan with token -> apply once, then idempotent.
-seed_settle 1 "\"settle_protocol\":NumberInt(2)"
+# D: protocol-2 plan with a token.
+seed_settle 1 "\"settle_protocol\":NumberInt(2)" ""
 "$HARNESS" settle-contract >/dev/null 2>&1
 read -r U R A T <<<"$(bal 999000000000961)"
-assert_eq "protocol-2 plan applies exactly once" "100 0 9900" "$U $R $A"
+assert_eq "protocol-2 plan with token is not applied" "0 1000 9000" "$U $R $A"
+assert_eq "protocol-2 plan with token is flagged" recovery_required \
+    "$(resv 'contract-gy;1' settle_state)"
+
+# E: protocol-3 plan with a matching fence -> apply exactly once.
+seed_settle 1 "$P3" "$FENCE_ROW"
 "$HARNESS" settle-contract >/dev/null 2>&1
 read -r U R A T <<<"$(bal 999000000000961)"
-assert_eq "protocol-2 replay is idempotent" "100 0 9900" "$U $R $A"
+assert_eq "protocol-3 plan applies exactly once" "100 0 9900" "$U $R $A"
+assert_eq "protocol-3 reservation settled" settled "$(resv 'contract-gy;1' state)"
+assert_eq "protocol-3 receipt retired" 0 \
+    "$(m "print(Object.keys(db.ocs_balances.findOne({imsi:'999000000000961'}).gy_receipts||{}).length)" | tr -d '\r')"
+assert_eq "protocol-3 fence tombstone retained" 1 \
+    "$(m "print(Object.keys(db.ocs_balances.findOne({imsi:'999000000000961'}).gy_fence||{}).length)" | tr -d '\r')"
+b1 999000000000961
+"$HARNESS" settle-contract >/dev/null 2>&1
+read -r U R A T <<<"$(bal 999000000000961)"
+assert_eq "protocol-3 replay is idempotent" "100 0 9900" "$U $R $A"
+
+# F: protocol-3 plan whose receipt proves the mutation already ran.
+seed_settle 0 "$P3" "$FENCE_ROW"
+m "db.ocs_balances.updateOne({imsi:'999000000000961'},{\$set:{
+    gy_receipts:{'aabbccddeeff001122334455':{token:'aabbccddeeff001122334455',
+        protocol:NumberInt(3), fence:NumberLong(7), debit:NumberLong(100),
+        reserved:NumberLong(1000), released:NumberLong(900),
+        used:NumberLong(100)}}}});" >/dev/null 2>&1
+"$HARNESS" settle-contract >/dev/null 2>&1
+read -r U R A T <<<"$(bal 999000000000961)"
+assert_eq "receipt without a delta finalises only" "0 1000 9000" "$U $R $A"
+assert_eq "receipt recovery settles the reservation" settled \
+    "$(resv 'contract-gy;1' state)"
+assert_eq "receipt retired after recovery" 0 \
+    "$(m "print(Object.keys(db.ocs_balances.findOne({imsi:'999000000000961'}).gy_receipts||{}).length)" | tr -d '\r')"
+
+# G: protocol-3 plan with no token and no receipt is contradictory.
+seed_settle 0 "$P3" "$FENCE_ROW"
+"$HARNESS" settle-contract >/dev/null 2>&1
+read -r U R A T <<<"$(bal 999000000000961)"
+assert_eq "missing token without receipt applies nothing" "0 1000 9000" "$U $R $A"
+assert_eq "missing token without receipt is flagged" recovery_required \
+    "$(resv 'contract-gy;1' settle_state)"
 
 # Overuse settlement whose extra debit exceeds availability must fail closed.
 m "
@@ -164,15 +207,18 @@ m "
     db.ocs_balances.insertOne({imsi:'999000000000961',
         data_total:NumberLong(1100), data_used:NumberLong(0),
         data_reserved:NumberLong(1000), data_available:NumberLong(100),
-        settle_tokens:['aabbccddeeff001122334455']});
-    db.ocs_reservations.insertOne({session_id:'contract-gy;1',
+        settle_tokens:['aabbccddeeff001122334455'],
+        gy_fence:{'aabbccddeeff001122334455':NumberLong(7)}});
+    db.ocs_reservations.insertOne({_id:ObjectId('aabbccddeeff001122334455'),
+        session_id:'contract-gy;1',
         imsi:'999000000000961', apn:'internet', state:'active',
         charging_type:'data_volume', reserved_octets:NumberLong(500),
         used_octets:NumberLong(0),
         settle_token:'aabbccddeeff001122334455', settle_state:'pending',
         settle_used:NumberLong(800), settle_debit:NumberLong(800),
         settle_reserved:NumberLong(500), settle_released:NumberLong(-300),
-        settle_overuse:NumberLong(300), settle_protocol:NumberInt(2)});
+        settle_overuse:NumberLong(300), settle_protocol:NumberInt(3),
+        settle_fence:NumberLong(7)});
 " >/dev/null 2>&1
 OUT="$("$HARNESS" settle-contract 2>&1)"
 echo "$OUT" | grep -q "settle rc=0" \
@@ -187,7 +233,7 @@ b1 999000000000961
 echo ""
 echo "== R3: orphan balance claim =="
 
-seed_settle 1 "\"settle_protocol\":NumberInt(2)"
+seed_settle 1 "$P3" "$FENCE_ROW"
 m "db.ocs_balances.updateOne({imsi:'999000000000961'},
     {\$push:{settle_tokens:'ffffffffffffffffffffffff'}});" >/dev/null 2>&1
 "$HARNESS" settle-contract >/dev/null 2>&1
