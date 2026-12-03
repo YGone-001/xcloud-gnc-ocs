@@ -4044,6 +4044,39 @@ int ocs_db_settle_active_reservation(const char *imsi,
      * them against an already-changed balance.
      */
     if (plan_token[0]) {
+        /*
+         * Plans written before the protocol marker are ambiguous.
+         *
+         * 95c9de0 applied the delta and pushed the token in the same update,
+         * so token presence proves the delta was applied there. 5196bb8 and
+         * later claim the token before the delta, so token presence proves
+         * the opposite. The durable records are identical; only a protocol
+         * marker can distinguish them, and these plans have none.
+         *
+         * Fail closed: never re-apply and never finalise on a guess.
+         */
+        if (plan_protocol != 2) {
+            query = BCON_NEW(
+                    "_id", BCON_OID(&resv_oid),
+                    "state", BCON_UTF8("active"));
+            update = BCON_NEW(
+                    "$set", "{",
+                        "settle_state", BCON_UTF8("recovery_required"),
+                        "updated_at", BCON_UTF8(timestamp),
+                    "}");
+            (void)ocs_db_update_one_count(
+                    (mongoc_collection_t *)db_state.collection.reservation,
+                    query, update, &error);
+            bson_destroy(query);
+            bson_destroy(update);
+            ogs_error("[ocs] settle_reservation: legacy plan without a "
+                      "protocol marker is ambiguous, RECOVERY_REQUIRED "
+                      "imsi=%s session=%s token=%s state=%s",
+                    imsi, session_id, plan_token,
+                    plan_state[0] ? plan_state : "-");
+            ogs_thread_mutex_unlock(&ctx->db_lock);
+            return OGS_ERROR;
+        }
         if (!plan_state[0]) {
             /*
              * A settlement token without a recorded plan cannot be verified:
@@ -4101,6 +4134,9 @@ int ocs_db_settle_active_reservation(const char *imsi,
         }
 
         settle_used = (int64_t)used_octets;
+
+    if (db_test_hook)
+        db_test_hook("before-settle-claim");
 
     /*
      * Step 3b: claim the settlement on the balance before the delta.
@@ -4341,6 +4377,9 @@ int ocs_db_settle_active_reservation(const char *imsi,
         }
     }
 
+    if (db_test_hook)
+        db_test_hook("before-settle-recheck");
+
     /*
      * Re-check the reservation after the claim. A competing worker may have
      * settled it between our read and the claim; in that case drop the claim
@@ -4383,6 +4422,9 @@ int ocs_db_settle_active_reservation(const char *imsi,
 
     if (db_test_hook)
         db_test_hook("after-settle-claim");
+
+    if (db_test_hook)
+        db_test_hook("before-settle-delta");
 
     {
         int64_t delta_reserved;
@@ -4769,6 +4811,27 @@ int ocs_db_release_active_reservation(const char *imsi,
      * recorded plan instead of recomputing it.
      */
     if (plan_token[0]) {
+        if (plan_protocol != 2) {
+            query = BCON_NEW(
+                    "_id", BCON_OID(&resv_oid),
+                    "state", BCON_UTF8("active"));
+            update = BCON_NEW(
+                    "$set", "{",
+                        "release_state", BCON_UTF8("recovery_required"),
+                        "updated_at", BCON_UTF8(timestamp),
+                    "}");
+            (void)ocs_db_update_one_count(
+                    (mongoc_collection_t *)db_state.collection.reservation,
+                    query, update, &error);
+            bson_destroy(query);
+            bson_destroy(update);
+            ogs_error("[ocs] release_reservation: legacy plan without a "
+                      "protocol marker is ambiguous, RECOVERY_REQUIRED "
+                      "imsi=%s session=%s token=%s",
+                    imsi, session_id, plan_token);
+            ogs_thread_mutex_unlock(&ctx->db_lock);
+            return OGS_ERROR;
+        }
         ogs_cpystrn(token, plan_token, sizeof(token));
         return_amount = plan_return;
         if (plan_used > 0)
