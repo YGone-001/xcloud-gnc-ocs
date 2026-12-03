@@ -3752,63 +3752,6 @@ int ocs_db_get_active_reservation(const char *session_id, const char *apn,
     return found ? OGS_OK : OGS_ERROR;
 }
 
-/*
- * Is this settlement token currently recorded on the subscriber balance?
- * The token set holds only settlements that are still in flight, so its
- * presence is the authoritative evidence that a delta was applied.
- *
- * Caller must hold ctx->db_lock.
- */
-static int ocs_db_balance_has_settle_token(const char *imsi,
-        const char *token, int *present)
-{
-    ocs_context_t *ctx = ocs_self();
-    mongoc_collection_t *coll =
-            (mongoc_collection_t *)db_state.collection.balance;
-    mongoc_cursor_t *cursor = NULL;
-    bson_t *query = NULL;
-    const bson_t *doc = NULL;
-    bson_iter_t iter;
-    bson_error_t error;
-    int found = 0;
-
-    *present = 0;
-
-    (void)ctx;
-    query = BCON_NEW("imsi", BCON_UTF8(imsi));
-    cursor = mongoc_collection_find_with_opts(coll, query, NULL, NULL);
-    if (mongoc_cursor_next(cursor, &doc)) {
-        found = 1;
-        if (bson_iter_init_find(&iter, doc, "settle_tokens") &&
-            BSON_ITER_HOLDS_ARRAY(&iter)) {
-            const uint8_t *buf = NULL;
-            uint32_t len = 0;
-            bson_t array;
-            bson_iter_t elem;
-
-            bson_iter_array(&iter, &len, &buf);
-            bson_init_static(&array, buf, len);
-            bson_iter_init(&elem, &array);
-            while (bson_iter_next(&elem)) {
-                if (BSON_ITER_HOLDS_UTF8(&elem) &&
-                    !strcmp(bson_iter_utf8(&elem, NULL), token))
-                    *present = 1;
-            }
-            bson_destroy(&array);
-        }
-    }
-    if (mongoc_cursor_error(cursor, &error)) {
-        ogs_error("[ocs] settle token read failed: imsi=%s error=%s",
-                imsi, error.message);
-        mongoc_cursor_destroy(cursor);
-        bson_destroy(query);
-        return OGS_ERROR;
-    }
-    mongoc_cursor_destroy(cursor);
-    bson_destroy(query);
-
-    return found ? OGS_OK : OGS_ERROR;
-}
 
 /*
  * Settle the active reservation for a session + apn.
@@ -3863,6 +3806,309 @@ static int balance_token_present(const char *imsi, const char *token,
     return OGS_OK;
 }
 
+/*
+ * Gy durable mutation fence.
+ *
+ * The financial mutation identity is the reservation _id. Each reservation
+ * receives a fence number drawn from the balance-local monotonic counter
+ * mutation_seq; the number is installed together with the reservation claim,
+ * recorded in the plan, and required exactly at the atomic delta. Numbers are
+ * issued monotonically per balance and are never reused, so a fence recorded
+ * by a worker that later resumes cannot match after any newer claim --
+ * including after the applied receipt and the fence entry are retired.
+ *
+ * gy_receipts.<resv> is the durable applied evidence. It is written in the
+ * same single-document update as the delta and retired only after the
+ * reservation is terminal. Both maps hold one entry per reservation that is
+ * in flight or whose finalisation crashed, so their size is bounded by
+ * concurrent sessions plus the recovery backlog. The claim path refuses to
+ * add an entry beyond GY_LEDGER_LIMIT and fails closed instead of evicting
+ * evidence.
+ */
+#define GY_FENCE_FIELD        "gy_fence"
+#define GY_RECEIPT_FIELD      "gy_receipts"
+#define GY_RECEIPT_LIMIT      1024
+#define GY_FENCE_LIMIT        65536
+#define GY_MUTATION_PROTOCOL  3
+
+static int gy_count_ledger_keys(const bson_t *doc, const char *field)
+{
+    bson_iter_t iter;
+    bson_iter_t sub;
+    const uint8_t *buf = NULL;
+    uint32_t len = 0;
+    bson_t nested;
+    int count = 0;
+
+    if (!bson_iter_init_find(&iter, doc, field) ||
+        !BSON_ITER_HOLDS_DOCUMENT(&iter))
+        return 0;
+
+    bson_iter_document(&iter, &len, &buf);
+    bson_init_static(&nested, buf, len);
+    if (bson_iter_init(&sub, &nested)) {
+        while (bson_iter_next(&sub))
+            count++;
+    }
+    bson_destroy(&nested);
+    return count;
+}
+
+/* Read gy_fence.<resv> and gy_receipts.<resv>. Lock must be held. */
+static int balance_read_ledger_locked(const char *imsi, const char *resv_hex,
+        int64_t *fence, bool *fence_present,
+        char *receipt_token, size_t receipt_len, bool *receipt_present)
+{
+    bson_t *query = NULL;
+    mongoc_cursor_t *cursor = NULL;
+    const bson_t *doc = NULL;
+    bson_iter_t iter;
+    bson_error_t error;
+    int found = 0;
+
+    if (fence)
+        *fence = 0;
+    if (fence_present)
+        *fence_present = false;
+    if (receipt_token && receipt_len)
+        receipt_token[0] = '\0';
+    if (receipt_present)
+        *receipt_present = false;
+
+    query = BCON_NEW("imsi", BCON_UTF8(imsi));
+    cursor = mongoc_collection_find_with_opts(
+            (mongoc_collection_t *)db_state.collection.balance,
+            query, NULL, NULL);
+    if (mongoc_cursor_next(cursor, &doc)) {
+        found = 1;
+        if (bson_iter_init_find(&iter, doc, GY_FENCE_FIELD) &&
+            BSON_ITER_HOLDS_DOCUMENT(&iter)) {
+            const uint8_t *buf = NULL;
+            uint32_t len = 0;
+            bson_t nested;
+
+            bson_iter_document(&iter, &len, &buf);
+            bson_init_static(&nested, buf, len);
+            if (bson_iter_init_find(&iter, &nested, resv_hex) &&
+                BSON_ITER_HOLDS_NUMBER(&iter)) {
+                if (fence)
+                    *fence = bson_iter_as_int64(&iter);
+                if (fence_present)
+                    *fence_present = true;
+            }
+            bson_destroy(&nested);
+        }
+        if (receipt_present &&
+            bson_iter_init_find(&iter, doc, GY_RECEIPT_FIELD) &&
+            BSON_ITER_HOLDS_DOCUMENT(&iter)) {
+            const uint8_t *buf = NULL;
+            uint32_t len = 0;
+            bson_t nested;
+
+            bson_iter_document(&iter, &len, &buf);
+            bson_init_static(&nested, buf, len);
+            if (bson_iter_init_find(&iter, &nested, resv_hex) &&
+                BSON_ITER_HOLDS_DOCUMENT(&iter)) {
+                const uint8_t *rbuf = NULL;
+                uint32_t rlen = 0;
+                bson_t receipt;
+
+                if (receipt_present)
+                    *receipt_present = true;
+                bson_iter_document(&iter, &rlen, &rbuf);
+                bson_init_static(&receipt, rbuf, rlen);
+                if (receipt_token && receipt_len &&
+                    bson_iter_init_find(&iter, &receipt, "token") &&
+                    BSON_ITER_HOLDS_UTF8(&iter))
+                    ogs_cpystrn(receipt_token,
+                            bson_iter_utf8(&iter, NULL), receipt_len);
+                bson_destroy(&receipt);
+            }
+            bson_destroy(&nested);
+        }
+    }
+    if (mongoc_cursor_error(cursor, &error)) {
+        ogs_error("[ocs] balance ledger read failed imsi=%s error=%s",
+                imsi, error.message);
+        mongoc_cursor_destroy(cursor);
+        bson_destroy(query);
+        return OGS_ERROR;
+    }
+    mongoc_cursor_destroy(cursor);
+    bson_destroy(query);
+    return found ? OGS_OK : OGS_ERROR;
+}
+
+/* Issue the next fence number. Monotonic, never reused. Lock must be held. */
+static int balance_next_fence_locked(const char *imsi, int64_t *fence)
+{
+    bson_t *query = BCON_NEW("imsi", BCON_UTF8(imsi));
+    bson_t *update = BCON_NEW("$inc", "{", "mutation_seq", BCON_INT64(1), "}");
+    mongoc_find_and_modify_opts_t *opts =
+            mongoc_find_and_modify_opts_new();
+    bson_t reply;
+    bson_iter_t iter;
+    bson_error_t error;
+    int rc = OGS_ERROR;
+
+    bson_init(&reply);
+    if (!mongoc_find_and_modify_opts_set_update(opts, update) ||
+        !mongoc_find_and_modify_opts_set_flags(opts,
+            MONGOC_FIND_AND_MODIFY_RETURN_NEW)) {
+        ogs_error("[ocs] fence issue: cannot build update options");
+        goto done;
+    }
+    if (!mongoc_collection_find_and_modify_with_opts(
+                (mongoc_collection_t *)db_state.collection.balance,
+                query, opts, &reply, &error)) {
+        ogs_error("[ocs] fence issue failed imsi=%s error=%s",
+                imsi, error.message);
+        goto done;
+    }
+    if (bson_iter_init_find(&iter, &reply, "value") &&
+        BSON_ITER_HOLDS_DOCUMENT(&iter)) {
+        const uint8_t *buf = NULL;
+        uint32_t len = 0;
+        bson_t value;
+
+        bson_iter_document(&iter, &len, &buf);
+        bson_init_static(&value, buf, len);
+        if (bson_iter_init_find(&iter, &value, "mutation_seq") &&
+            BSON_ITER_HOLDS_NUMBER(&iter)) {
+            *fence = bson_iter_as_int64(&iter);
+            rc = OGS_OK;
+        }
+        bson_destroy(&value);
+    }
+    if (rc != OGS_OK)
+        ogs_error("[ocs] fence issue returned no sequence imsi=%s", imsi);
+
+done:
+    mongoc_find_and_modify_opts_destroy(opts);
+    bson_destroy(&reply);
+    bson_destroy(query);
+    bson_destroy(update);
+    return rc;
+}
+
+/*
+ * Install (or re-use) the reservation claim and return its fence.
+ *
+ * installed=1 means this call pushed the token and assigned the fence;
+ * installed=0 means another claim (possibly our own from a crashed attempt)
+ * already owns the token and its fence was adopted. A claim is never installed
+ * while an applied receipt exists, so a finished mutation cannot be re-armed.
+ */
+static int balance_claim_token_locked(const char *imsi, const char *token,
+        int64_t *fence, int *installed)
+{
+    bson_t *query = NULL;
+    bson_t *update = NULL;
+    char fence_path[160];
+    char receipt_path[160];
+    bson_error_t error;
+    int attempt;
+    int64_t seq = 0;
+    bool fence_present = false;
+    bool receipt_present = false;
+
+    *installed = 0;
+    *fence = 0;
+
+    for (attempt = 0; attempt < 8; attempt++) {
+        if (balance_read_ledger_locked(imsi, token, fence, &fence_present,
+                    NULL, 0, &receipt_present) != OGS_OK)
+            return OGS_ERROR;
+
+        if (receipt_present) {
+            /* Applied already: recovery, not a new claim. */
+            return OCS_DB_SETTLE_ALREADY_SETTLED;
+        }
+        if (fence_present) {
+            /* Someone (possibly a crashed attempt of ours) holds the claim. */
+            *installed = 0;
+            return OGS_OK;
+        }
+
+        /*
+         * Capacity guard. Outstanding entries exist only for in-flight and
+         * crashed reservations; refusing to grow further is a controlled
+         * fail-closed backpressure, never an eviction.
+         */
+        {
+            bson_t *q = BCON_NEW("imsi", BCON_UTF8(imsi));
+            mongoc_cursor_t *cursor = mongoc_collection_find_with_opts(
+                    (mongoc_collection_t *)db_state.collection.balance,
+                    q, NULL, NULL);
+            const bson_t *doc = NULL;
+
+            if (mongoc_cursor_next(cursor, &doc)) {
+                int fences = gy_count_ledger_keys(doc, GY_FENCE_FIELD);
+                int receipts = gy_count_ledger_keys(doc, GY_RECEIPT_FIELD);
+
+                if (receipts >= GY_RECEIPT_LIMIT ||
+                    fences >= GY_FENCE_LIMIT) {
+                    mongoc_cursor_destroy(cursor);
+                    bson_destroy(q);
+                    ogs_error("[ocs] fence ledger full imsi=%s fences=%d "
+                              "receipts=%d fence_limit=%d receipt_limit=%d, "
+                              "refusing claim",
+                            imsi, fences, receipts, GY_FENCE_LIMIT,
+                            GY_RECEIPT_LIMIT);
+                    return OCS_DB_SETTLE_ERROR;
+                }
+            }
+            mongoc_cursor_destroy(cursor);
+            bson_destroy(q);
+        }
+
+        if (balance_next_fence_locked(imsi, &seq) != OGS_OK)
+            return OGS_ERROR;
+
+        snprintf(fence_path, sizeof(fence_path), GY_FENCE_FIELD ".%s", token);
+        snprintf(receipt_path, sizeof(receipt_path), GY_RECEIPT_FIELD ".%s",
+                token);
+
+        query = BCON_NEW(
+                "imsi", BCON_UTF8(imsi),
+                fence_path, "{", "$exists", BCON_BOOL(false), "}",
+                receipt_path, "{", "$exists", BCON_BOOL(false), "}");
+        update = BCON_NEW(
+                "$addToSet", "{", "settle_tokens", BCON_UTF8(token), "}",
+                "$set", "{", fence_path, BCON_INT64(seq), "}");
+
+        if (ocs_db_update_one_count(
+                    (mongoc_collection_t *)db_state.collection.balance,
+                    query, update, &error) < 0) {
+            ogs_error("[ocs] fence claim failed imsi=%s token=%s error=%s",
+                    imsi, token, error.message);
+            bson_destroy(query);
+            bson_destroy(update);
+            return OGS_ERROR;
+        }
+        bson_destroy(query);
+        bson_destroy(update);
+
+        /* Re-read: either we won, or another claimant installed first. */
+        if (balance_read_ledger_locked(imsi, token, fence, &fence_present,
+                    NULL, 0, &receipt_present) != OGS_OK)
+            return OGS_ERROR;
+        if (receipt_present)
+            return OCS_DB_SETTLE_ALREADY_SETTLED;
+        if (fence_present) {
+            *installed = (*fence == seq) ? 1 : 0;
+            return OGS_OK;
+        }
+        /* Claim vanished (retired by a terminal path): not ours any more. */
+        ogs_warn("[ocs] fence claim vanished imsi=%s token=%s", imsi, token);
+        return OCS_DB_SETTLE_ERROR;
+    }
+
+    ogs_error("[ocs] fence claim did not converge imsi=%s token=%s",
+            imsi, token);
+    return OCS_DB_SETTLE_ERROR;
+}
+
 static ocs_db_test_hook_t db_test_hook = NULL;
 
 void ocs_db_set_test_hook(ocs_db_test_hook_t hook)
@@ -3895,6 +4141,8 @@ int ocs_db_settle_active_reservation(const char *imsi,
     int64_t settle_used = 0;
     bson_oid_t resv_oid;
     char token[25];
+    char receipt_path[128];
+    char fence_path[160];
     char plan_token[25] = "";
     char plan_state[24] = "";
     int plan_protocol = 0;
@@ -3905,6 +4153,11 @@ int ocs_db_settle_active_reservation(const char *imsi,
     int resumed = 0;
     int have_token = 0;
     int matched;
+    int64_t fence = 0;
+    int fence_installed = 0;
+    int64_t plan_fence = 0;
+    bool fence_present = false;
+    bool plan_fence_present = false;
 
     if (!db_state.initialized) return OGS_ERROR;
     if (!imsi || !session_id || !apn) return OGS_ERROR;
@@ -3912,6 +4165,7 @@ int ocs_db_settle_active_reservation(const char *imsi,
     if (exhausted) *exhausted = 0;
 
     get_iso8601(timestamp, sizeof(timestamp));
+
 
     /* Step 1: Read active reservation */
     query = BCON_NEW(
@@ -3950,6 +4204,11 @@ int ocs_db_settle_active_reservation(const char *imsi,
         if (bson_iter_init_find(&iter, doc, "settle_protocol") &&
             BSON_ITER_HOLDS_NUMBER(&iter))
             plan_protocol = (int)bson_iter_as_int64(&iter);
+        if (bson_iter_init_find(&iter, doc, "settle_fence") &&
+            BSON_ITER_HOLDS_NUMBER(&iter)) {
+            plan_fence = bson_iter_as_int64(&iter);
+            plan_fence_present = true;
+        }
         if (bson_iter_init_find(&iter, doc, "settle_used") &&
             BSON_ITER_HOLDS_NUMBER(&iter))
             settle_used = bson_iter_as_int64(&iter);
@@ -3999,6 +4258,63 @@ int ocs_db_settle_active_reservation(const char *imsi,
                 imsi, session_id);
         ogs_thread_mutex_unlock(&ctx->db_lock);
         return OCS_DB_SETTLE_ERROR;
+    }
+
+    snprintf(receipt_path, sizeof(receipt_path), GY_RECEIPT_FIELD ".%s", token);
+    snprintf(fence_path, sizeof(fence_path), GY_FENCE_FIELD ".%s", token);
+
+    /*
+     * Applied evidence outranks every other signal: if a receipt exists the
+     * financial delta already ran, whatever the token or plan says. Finalise
+     * only; the terminal step retires the receipt.
+     */
+    {
+        bool receipt_present = false;
+        char receipt_token[64];
+
+        if (balance_read_ledger_locked(imsi, token, &fence, &fence_present,
+                    receipt_token, sizeof(receipt_token),
+                    &receipt_present) != OGS_OK) {
+            ogs_thread_mutex_unlock(&ctx->db_lock);
+            return OCS_DB_SETTLE_ERROR;
+        }
+        if (receipt_present) {
+            /*
+             * A receipt without a versioned plan cannot be finalised: the
+             * deltas it records are only interpretable through the plan, and
+             * guessing them would mutate the balance twice or not at all.
+             */
+            if (!plan_token[0] || plan_protocol != GY_MUTATION_PROTOCOL ||
+                strcmp(receipt_token, token) != 0) {
+                query = BCON_NEW("_id", BCON_OID(&resv_oid),
+                        "state", BCON_UTF8("active"));
+                update = BCON_NEW("$set", "{",
+                        "settle_state", BCON_UTF8("recovery_required"),
+                        "updated_at", BCON_UTF8(timestamp), "}");
+                (void)ocs_db_update_one_count(
+                        (mongoc_collection_t *)db_state.collection.reservation,
+                        query, update, &error);
+                bson_destroy(query);
+                bson_destroy(update);
+                ogs_error("[ocs] settle_reservation: receipt without a "
+                          "matching protocol plan, RECOVERY_REQUIRED "
+                          "imsi=%s session=%s receipt=%s plan=%d",
+                        imsi, session_id, receipt_token, plan_protocol);
+                ogs_thread_mutex_unlock(&ctx->db_lock);
+                return OCS_DB_SETTLE_ERROR;
+            }
+            ogs_cpystrn(token, plan_token, sizeof(token));
+            if (plan_reserved > 0)
+                reserved = plan_reserved;
+            actual_debit = plan_debit;
+            released = plan_released;
+            overuse = plan_overuse;
+            resumed = 1;
+            ogs_warn("[ocs] settle_reservation: applied receipt found, "
+                     "finalising without a delta imsi=%s session=%s",
+                    imsi, session_id);
+            goto finalise;
+        }
     }
 
     /* Step 2: Read current balance */
@@ -4055,7 +4371,7 @@ int ocs_db_settle_active_reservation(const char *imsi,
          *
          * Fail closed: never re-apply and never finalise on a guess.
          */
-        if (plan_protocol != 2) {
+        if (plan_protocol != GY_MUTATION_PROTOCOL || !plan_fence_present) {
             query = BCON_NEW(
                     "_id", BCON_OID(&resv_oid),
                     "state", BCON_UTF8("active"));
@@ -4103,6 +4419,7 @@ int ocs_db_settle_active_reservation(const char *imsi,
             return OCS_DB_SETTLE_ERROR;
         }
         resumed = 1;
+        fence = plan_fence;
         ogs_cpystrn(token, plan_token, sizeof(token));
         if (plan_reserved > 0) reserved = plan_reserved;
         actual_debit = plan_debit;
@@ -4135,72 +4452,70 @@ int ocs_db_settle_active_reservation(const char *imsi,
 
         settle_used = (int64_t)used_octets;
 
-    if (db_test_hook)
-        db_test_hook("before-settle-claim");
-
-    /*
-     * Step 3b: claim the settlement on the balance before the delta.
-     *
-     * The token must be present for the delta update to match, so a worker
-     * that resumes after another owner applied and retired the token cannot
-     * apply the same settlement a second time. A crash between claim and
-     * delta leaves the token in place and the retry re-uses it.
-     */
-    {
-        int claim_matched;
-
-        query = BCON_NEW(
-                "imsi", BCON_UTF8(imsi),
-                "settle_tokens", "{", "$ne", BCON_UTF8(token), "}");
-        update = BCON_NEW(
-                "$push", "{", "settle_tokens", BCON_UTF8(token), "}",
-                "$set", "{", "updated_at", BCON_UTF8(timestamp), "}");
-
-        claim_matched = ocs_db_update_one_count(
-                (mongoc_collection_t *)db_state.collection.balance,
-                query, update, &error);
-        bson_destroy(query);
-        bson_destroy(update);
-
-        if (claim_matched < 0) {
-            ogs_error("[ocs] settle_reservation token claim failed: "
-                      "imsi=%s session=%s token=%s error=%s",
-                    imsi, session_id, token, error.message);
-            ogs_thread_mutex_unlock(&ctx->db_lock);
-            return OCS_DB_SETTLE_ERROR;
-        }
-    }
+        if (db_test_hook)
+            db_test_hook("before-settle-claim");
 
         /*
-         * Claim the settlement: exactly one attempt may own it. A concurrent
-         * CCR-T (another thread or another OCS process) loses this update and
-         * adopts the plan of the winner.
+         * Step 3b: install or adopt the reservation claim and its fence.
+         *
+         * The fence is issued from the balance-local monotonic counter and is
+         * installed in the same single-document update that pushes the claim
+         * token. A later claimant -- for example a stale worker that recreates
+         * the deterministic token -- receives a different, higher fence, which
+         * permanently invalidates the authorization held by the earlier one.
          */
-        query = BCON_NEW(
-                "_id", BCON_OID(&resv_oid),
-                "state", BCON_UTF8("active"),
-                "settle_token", "{", "$exists", BCON_BOOL(false), "}",
-                "release_token", "{", "$exists", BCON_BOOL(false), "}");
-        update = BCON_NEW(
-                "$set",
-                "{",
-                    "settle_token", BCON_UTF8(token),
-                    "settle_state", BCON_UTF8("pending"),
-                    "settle_used", BCON_INT64(settle_used),
-                    "settle_debit", BCON_INT64(actual_debit),
-                    "settle_reserved", BCON_INT64(reserved),
-                    "settle_released", BCON_INT64(released),
-                    "settle_overuse", BCON_INT64(overuse),
-                    "settle_started_at", BCON_UTF8(timestamp),
-                    "settle_protocol", BCON_INT32(2),
-                    "updated_at", BCON_UTF8(timestamp),
-                "}");
+        {
+            int claim_rc = balance_claim_token_locked(imsi, token, &fence,
+                    &fence_installed);
 
-        matched = ocs_db_update_one_count(
-                (mongoc_collection_t *)db_state.collection.reservation,
-                query, update, &error);
-        bson_destroy(query);
-        bson_destroy(update);
+            if (claim_rc != OGS_OK &&
+                claim_rc != OCS_DB_SETTLE_ALREADY_SETTLED) {
+                ogs_thread_mutex_unlock(&ctx->db_lock);
+                return OCS_DB_SETTLE_ERROR;
+            }
+            if (claim_rc == OCS_DB_SETTLE_ALREADY_SETTLED) {
+                /*
+                 * A receipt appeared after the initial check: another worker
+                 * applied the mutation. Skip the plan CAS and go straight to
+                 * the adoption path, which finalises from the receipt.
+                 */
+                ogs_warn("[ocs] settle_reservation: mutation already applied "
+                         "before the claim imsi=%s session=%s",
+                        imsi, session_id);
+                matched = 0;
+            } else {
+                /*
+                 * Write the plan with its fence. Only the claim owner may own
+                 * the plan; a loser adopts the winner's plan and fence below.
+                 */
+                query = BCON_NEW(
+                        "_id", BCON_OID(&resv_oid),
+                        "state", BCON_UTF8("active"),
+                        "settle_token", "{", "$exists", BCON_BOOL(false), "}",
+                        "release_token", "{", "$exists", BCON_BOOL(false), "}");
+                update = BCON_NEW(
+                        "$set",
+                        "{",
+                            "settle_token", BCON_UTF8(token),
+                            "settle_state", BCON_UTF8("pending"),
+                            "settle_used", BCON_INT64(settle_used),
+                            "settle_debit", BCON_INT64(actual_debit),
+                            "settle_reserved", BCON_INT64(reserved),
+                            "settle_released", BCON_INT64(released),
+                            "settle_overuse", BCON_INT64(overuse),
+                            "settle_started_at", BCON_UTF8(timestamp),
+                            "settle_protocol", BCON_INT32(GY_MUTATION_PROTOCOL),
+                            "settle_fence", BCON_INT64(fence),
+                            "updated_at", BCON_UTF8(timestamp),
+                        "}");
+
+                matched = ocs_db_update_one_count(
+                        (mongoc_collection_t *)db_state.collection.reservation,
+                        query, update, &error);
+                bson_destroy(query);
+                bson_destroy(update);
+            }
+        }
 
         if (matched < 0) {
             ogs_error("[ocs] settle_reservation claim failed: "
@@ -4277,6 +4592,11 @@ int ocs_db_settle_active_reservation(const char *imsi,
                     if (bson_iter_init_find(&iter, doc, "settle_protocol") &&
                         BSON_ITER_HOLDS_NUMBER(&iter))
                         plan_protocol = (int)bson_iter_as_int64(&iter);
+                    if (bson_iter_init_find(&iter, doc, "settle_fence") &&
+                        BSON_ITER_HOLDS_NUMBER(&iter)) {
+                        fence = bson_iter_as_int64(&iter);
+                        fence_present = true;
+                    }
                 }
             }
             if (cursor) mongoc_cursor_destroy(cursor);
@@ -4290,67 +4610,12 @@ int ocs_db_settle_active_reservation(const char *imsi,
                 ogs_thread_mutex_unlock(&ctx->db_lock);
                 return OCS_DB_SETTLE_ERROR;
             }
-            ogs_warn("[ocs] settle_reservation: adopted concurrent plan "
-                     "imsi=%s session=%s token=%s", imsi, session_id, token);
-        }
-    }
-
-    /*
-     * A recorded plan that claims the delta is durable must be backed by the
-     * token on the balance document. If it is not, the durable state
-     * contradicts itself (for example a settled reservation moved back to
-     * active by a repair) and re-applying would debit twice. Fail closed and
-     * mark the plan for review instead of guessing.
-     */
-    if (resumed && (!strcmp(plan_state, "applied") ||
-                    !strcmp(plan_state, "settled"))) {
-        int token_present = 0;
-
-        if (ocs_db_balance_has_settle_token(imsi, token,
-                    &token_present) != OGS_OK) {
-            ogs_thread_mutex_unlock(&ctx->db_lock);
-            return OCS_DB_SETTLE_ERROR;
-        }
-        if (!token_present) {
-            query = BCON_NEW("_id", BCON_OID(&resv_oid));
-            update = BCON_NEW(
-                    "$set", "{",
-                        "settle_state", BCON_UTF8("recovery_required"),
-                        "updated_at", BCON_UTF8(timestamp),
-                    "}");
-            (void)ocs_db_update_one_count(
-                    (mongoc_collection_t *)db_state.collection.reservation,
-                    query, update, &error);
-            bson_destroy(query);
-            bson_destroy(update);
-            ogs_error("[ocs] settle_reservation: plan says %s but balance "
-                      "has no token: imsi=%s session=%s token=%s "
-                      "RECOVERY_REQUIRED",
-                    plan_state, imsi, session_id, token);
-            ogs_thread_mutex_unlock(&ctx->db_lock);
-            return OCS_DB_SETTLE_ERROR;
-        }
-    }
-
-    /*
-     * A recorded plan whose token is already gone means the delta was applied
-     * by an earlier attempt (crash before the reservation was finalised). The
-     * delta must not be applied again; only finalisation remains.
-     */
-    if (plan_token[0]) {
-        bool present = false;
-        if (balance_token_present(imsi, token, &present) != OGS_OK) {
-            ogs_thread_mutex_unlock(&ctx->db_lock);
-            return OCS_DB_SETTLE_ERROR;
-        }
-        if (!present) {
             /*
-             * Only a protocol-2 plan (claim written before the plan) proves
-             * that a missing token means the delta was applied. Older plans
-             * pushed the token after the plan, so the same state could mean
-             * the delta was never applied: fail closed instead of finalising.
+             * An adopted plan is only executable when it carries the fence
+             * protocol. Plans without one (unversioned or protocol 2) cannot
+             * be fenced and must never be applied again.
              */
-            if (plan_protocol != 2) {
+            if (plan_protocol != GY_MUTATION_PROTOCOL || !fence_present) {
                 query = BCON_NEW("_id", BCON_OID(&resv_oid),
                         "state", BCON_UTF8("active"));
                 update = BCON_NEW("$set", "{",
@@ -4361,19 +4626,14 @@ int ocs_db_settle_active_reservation(const char *imsi,
                         query, update, &error);
                 bson_destroy(query);
                 bson_destroy(update);
-                ogs_error("[ocs] settle_reservation: legacy plan without "
-                          "token is ambiguous, RECOVERY_REQUIRED "
-                          "imsi=%s session=%s token=%s",
-                        imsi, session_id, token);
+                ogs_error("[ocs] settle_reservation: adopted plan has no "
+                          "fence, RECOVERY_REQUIRED imsi=%s session=%s "
+                          "protocol=%d", imsi, session_id, plan_protocol);
                 ogs_thread_mutex_unlock(&ctx->db_lock);
                 return OCS_DB_SETTLE_ERROR;
             }
-            ogs_warn("[ocs] settle_reservation: plan present but token retired, "
-                     "delta already applied imsi=%s session=%s token=%s",
-                    imsi, session_id, token);
-            new_avail = current_available;
-            if (new_avail < 0) new_avail = 0;
-            goto finalise;
+            ogs_warn("[ocs] settle_reservation: adopted concurrent plan "
+                     "imsi=%s session=%s token=%s", imsi, session_id, token);
         }
     }
 
@@ -4423,6 +4683,10 @@ int ocs_db_settle_active_reservation(const char *imsi,
     if (db_test_hook)
         db_test_hook("after-settle-claim");
 
+    /* The plan token is authoritative once a plan is adopted. */
+    snprintf(receipt_path, sizeof(receipt_path), GY_RECEIPT_FIELD ".%s", token);
+    snprintf(fence_path, sizeof(fence_path), GY_FENCE_FIELD ".%s", token);
+
     if (db_test_hook)
         db_test_hook("before-settle-delta");
 
@@ -4460,11 +4724,15 @@ int ocs_db_settle_active_reservation(const char *imsi,
                     "imsi", BCON_UTF8(imsi),
                     "settle_tokens", BCON_UTF8(token),
                     "data_available", "{", "$gte",
-                        BCON_INT64(-released), "}");
+                        BCON_INT64(-released), "}",
+                    receipt_path, "{", "$exists", BCON_BOOL(false), "}",
+                    fence_path, BCON_INT64(fence));
         } else {
             query = BCON_NEW(
                     "imsi", BCON_UTF8(imsi),
-                    "settle_tokens", BCON_UTF8(token));
+                    "settle_tokens", BCON_UTF8(token),
+                    receipt_path, "{", "$exists", BCON_BOOL(false), "}",
+                    fence_path, BCON_INT64(fence));
         }
         update = BCON_NEW(
                 "$inc",
@@ -4476,6 +4744,16 @@ int ocs_db_settle_active_reservation(const char *imsi,
                 "}",
                 "$set",
                 "{",
+                    receipt_path, "{",
+                        "token", BCON_UTF8(token),
+                        "protocol", BCON_INT32(GY_MUTATION_PROTOCOL),
+                        "fence", BCON_INT64(fence),
+                        "debit", BCON_INT64(actual_debit),
+                        "reserved", BCON_INT64(reserved),
+                        "released", BCON_INT64(released),
+                        "used", BCON_INT64(settle_used),
+                        "applied_at", BCON_UTF8(timestamp),
+                    "}",
                     "updated_at", BCON_UTF8(timestamp),
                 "}",
                 "$pull",
@@ -4536,20 +4814,76 @@ int ocs_db_settle_active_reservation(const char *imsi,
                     return OCS_DB_SETTLE_ERROR;
                 }
                 if (token_left) {
+                    int still_active;
+
                     query = BCON_NEW("_id", BCON_OID(&resv_oid),
                             "state", BCON_UTF8("active"));
                     update = BCON_NEW("$set", "{",
                             "settle_state", BCON_UTF8("recovery_required"),
                             "updated_at", BCON_UTF8(timestamp), "}");
-                    (void)ocs_db_update_one_count(
+                    still_active = ocs_db_update_one_count(
                             (mongoc_collection_t *)db_state.collection.reservation,
                             query, update, &error);
                     bson_destroy(query);
                     bson_destroy(update);
+                    if (still_active == 0) {
+                        /*
+                         * The reservation left "active": a newer owner
+                         * completed it and the fence moved on. This attempt's
+                         * authorization is obsolete, which is exactly the
+                         * outcome the fence is for.
+                         */
+                        ogs_warn("[ocs] settle_reservation: authorization "
+                                 "fenced by a newer owner, already settled "
+                                 "imsi=%s session=%s", imsi, session_id);
+                        ogs_thread_mutex_unlock(&ctx->db_lock);
+                        return OCS_DB_SETTLE_ALREADY_SETTLED;
+                    }
                     ogs_error("[ocs] settle_reservation: delta predicate not "
                               "satisfied, RECOVERY_REQUIRED imsi=%s session=%s "
-                              "token=%s released=%ld",
-                            imsi, session_id, token, (long)released);
+                              "token=%s fence=%ld released=%ld",
+                            imsi, session_id, token, (long)fence,
+                            (long)released);
+                    ogs_thread_mutex_unlock(&ctx->db_lock);
+                    return OCS_DB_SETTLE_ERROR;
+                }
+            }
+
+            /*
+             * The token is gone. That only proves the delta applied when the
+             * durable receipt is present; without it the state is
+             * contradictory and must not be finalised as applied.
+             */
+            {
+                bool receipt_now = false;
+                int still_active;
+
+                if (balance_read_ledger_locked(imsi, token, NULL, NULL,
+                            NULL, 0, &receipt_now) != OGS_OK) {
+                    ogs_thread_mutex_unlock(&ctx->db_lock);
+                    return OCS_DB_SETTLE_ERROR;
+                }
+                if (!receipt_now) {
+                    query = BCON_NEW("_id", BCON_OID(&resv_oid),
+                            "state", BCON_UTF8("active"));
+                    update = BCON_NEW("$set", "{",
+                            "settle_state", BCON_UTF8("recovery_required"),
+                            "updated_at", BCON_UTF8(timestamp), "}");
+                    still_active = ocs_db_update_one_count(
+                            (mongoc_collection_t *)
+                                db_state.collection.reservation,
+                            query, update, &error);
+                    bson_destroy(query);
+                    bson_destroy(update);
+                    if (still_active == 0) {
+                        ogs_warn("[ocs] settle_reservation: already terminal "
+                                 "imsi=%s session=%s", imsi, session_id);
+                        ogs_thread_mutex_unlock(&ctx->db_lock);
+                        return OCS_DB_SETTLE_ALREADY_SETTLED;
+                    }
+                    ogs_error("[ocs] settle_reservation: token absent without "
+                              "an applied receipt, RECOVERY_REQUIRED "
+                              "imsi=%s session=%s", imsi, session_id);
                     ogs_thread_mutex_unlock(&ctx->db_lock);
                     return OCS_DB_SETTLE_ERROR;
                 }
@@ -4560,8 +4894,11 @@ int ocs_db_settle_active_reservation(const char *imsi,
                     token, imsi, session_id);
         }
 
+        if (db_test_hook)
+            db_test_hook("after-settle-delta");
+
         /* Record that the delta is durable. A failure here is harmless: the
-         * token in the balance document is the authoritative evidence.
+         * receipt in the balance document is the authoritative evidence.
          * The state guard keeps a stale worker from downgrading a settled
          * reservation back to "applied". */
         query = BCON_NEW(
@@ -4579,6 +4916,9 @@ int ocs_db_settle_active_reservation(const char *imsi,
         bson_destroy(update);
 
 finalise:
+        if (db_test_hook)
+            db_test_hook("before-settle-finalise");
+
         /*
          * Step 5: Finalise the reservation document. Only reached once the
          * balance delta is durable. A zero match is only acceptable when the
@@ -4660,21 +5000,49 @@ finalise:
         }
 
         /*
-         * Step 6: the settlement is closed, so the in-flight marker is no
-         * longer needed. Leaving it behind (crash between step 5 and here)
-         * only leaves an inert entry: the reservation is already settled and
-         * no code path consults the marker again.
+         * Step 6: retire the applied receipt once the reservation is terminal.
+         *
+         * Retirement is itself a financial-protocol update: it requires the
+         * receipt to still be ours and advances the epoch. Advancing here is
+         * what fences a worker that captured the pre-delta epoch and wakes up
+         * after retirement, when the receipt is already gone. A crash before
+         * this step leaves the receipt; the next attempt finalises and retires
+         * it, so receipts are bounded by reservations whose finalisation
+         * crashed.
          */
-        query = BCON_NEW("imsi", BCON_UTF8(imsi));
-        update = BCON_NEW(
-                "$pull", "{",
-                    "settle_tokens", BCON_UTF8(token),
-                "}");
-        (void)ocs_db_update_one_count(
-                (mongoc_collection_t *)db_state.collection.balance,
-                query, update, &error);
-        bson_destroy(query);
-        bson_destroy(update);
+        {
+            char receipt_token_path[192];
+
+            snprintf(receipt_token_path, sizeof(receipt_token_path),
+                    "%s.token", receipt_path);
+            query = BCON_NEW("imsi", BCON_UTF8(imsi),
+                    receipt_token_path, BCON_UTF8(token));
+
+            update = BCON_NEW(
+                    "$unset", "{",
+                        receipt_path, "",
+                    "}",
+                    "$pull", "{",
+                        "settle_tokens", BCON_UTF8(token),
+                    "}");
+            matched = ocs_db_update_one_count(
+                    (mongoc_collection_t *)db_state.collection.balance,
+                    query, update, &error);
+            bson_destroy(query);
+            bson_destroy(update);
+            if (matched < 0) {
+                ogs_error("[ocs] settle_reservation: receipt retirement "
+                          "failed imsi=%s session=%s token=%s error=%s",
+                        imsi, session_id, token, error.message);
+                ogs_thread_mutex_unlock(&ctx->db_lock);
+                return OCS_DB_SETTLE_ERROR;
+            }
+            if (matched == 0) {
+                ogs_warn("[ocs] settle_reservation: receipt absent at "
+                         "retirement imsi=%s session=%s token=%s",
+                        imsi, session_id, token);
+            }
+        }
 
         ogs_thread_mutex_unlock(&ctx->db_lock);
     }
@@ -4705,7 +5073,11 @@ finalise:
 
 /*
  * Release an active reservation without settlement.
- * Returns reserved - used back to data_available.
+ *
+ * Returns reserved - used to data_available after charging any usage that was
+ * never settled, under the same durable mutation fence as settlement: the
+ * reservation claim, its fence and the applied receipt are the only
+ * authorization for the financial delta.
  */
 int ocs_db_release_active_reservation(const char *imsi,
         const char *session_id, const char *apn)
@@ -4726,10 +5098,17 @@ int ocs_db_release_active_reservation(const char *imsi,
     int64_t plan_return = 0;
     int64_t plan_used = 0;
     int64_t release_charge = 0;
+    int64_t fence = 0;
     int plan_protocol = 0;
+    int plan_return_present = 0;
+    int plan_used_present = 0;
+    int fence_present = 0;
+    int fence_installed = 0;
     bson_oid_t resv_oid;
     char token[25] = "";
     char plan_token[25] = "";
+    char fence_path[160];
+    char receipt_path[128];
     int have_oid = 0;
     int adopted = 0;
     int matched;
@@ -4770,14 +5149,23 @@ int ocs_db_release_active_reservation(const char *imsi,
             ogs_cpystrn(plan_token, bson_iter_utf8(&iter, NULL),
                     sizeof(plan_token));
         if (bson_iter_init_find(&iter, doc, "release_return") &&
-            BSON_ITER_HOLDS_NUMBER(&iter))
+            BSON_ITER_HOLDS_NUMBER(&iter)) {
             plan_return = bson_iter_as_int64(&iter);
+            plan_return_present = 1;
+        }
         if (bson_iter_init_find(&iter, doc, "release_used") &&
-            BSON_ITER_HOLDS_NUMBER(&iter))
+            BSON_ITER_HOLDS_NUMBER(&iter)) {
             plan_used = bson_iter_as_int64(&iter);
+            plan_used_present = 1;
+        }
         if (bson_iter_init_find(&iter, doc, "release_protocol") &&
             BSON_ITER_HOLDS_NUMBER(&iter))
             plan_protocol = (int)bson_iter_as_int64(&iter);
+        if (bson_iter_init_find(&iter, doc, "release_fence") &&
+            BSON_ITER_HOLDS_NUMBER(&iter)) {
+            fence = bson_iter_as_int64(&iter);
+            fence_present = 1;
+        }
     }
     mongoc_cursor_destroy(cursor);
     bson_destroy(query);
@@ -4791,176 +5179,35 @@ int ocs_db_release_active_reservation(const char *imsi,
         return OGS_OK;
     }
 
+    bson_oid_to_string(&resv_oid, token);
+    snprintf(fence_path, sizeof(fence_path), GY_FENCE_FIELD ".%s", token);
+    snprintf(receipt_path, sizeof(receipt_path), GY_RECEIPT_FIELD ".%s", token);
+
     /*
      * Release conservation: usage reported on the reservation but never
-     * settled must be charged before the remaining quota is returned.
+     * settled is charged before the remaining quota is returned.
      *
      *   charge = used_octets
-     *   return = reserved_octets - charge      (negative means a real overuse)
-     *
-     * Without this the dropped usage disappears from the balance and B1
-     * (total = used + reserved + available) no longer holds.
+     *   return = reserved_octets - charge      (negative means real overuse)
      */
     release_charge = used;
     if (release_charge < 0) release_charge = 0;
     return_amount = reserved - release_charge;
 
-    /*
-     * Claim the release. The token lives on the reservation, so exactly one
-     * worker can release this quota; a crash or a competing process adopts the
-     * recorded plan instead of recomputing it.
-     */
-    if (plan_token[0]) {
-        if (plan_protocol != 2) {
-            query = BCON_NEW(
-                    "_id", BCON_OID(&resv_oid),
-                    "state", BCON_UTF8("active"));
-            update = BCON_NEW(
-                    "$set", "{",
-                        "release_state", BCON_UTF8("recovery_required"),
-                        "updated_at", BCON_UTF8(timestamp),
-                    "}");
-            (void)ocs_db_update_one_count(
-                    (mongoc_collection_t *)db_state.collection.reservation,
-                    query, update, &error);
-            bson_destroy(query);
-            bson_destroy(update);
-            ogs_error("[ocs] release_reservation: legacy plan without a "
-                      "protocol marker is ambiguous, RECOVERY_REQUIRED "
-                      "imsi=%s session=%s token=%s",
-                    imsi, session_id, plan_token);
+    /* Applied evidence outranks the token and the plan. */
+    {
+        bool receipt_present = false;
+        char receipt_token[64];
+
+        if (balance_read_ledger_locked(imsi, token, NULL, NULL,
+                    receipt_token, sizeof(receipt_token),
+                    &receipt_present) != OGS_OK) {
             ogs_thread_mutex_unlock(&ctx->db_lock);
             return OGS_ERROR;
         }
-        ogs_cpystrn(token, plan_token, sizeof(token));
-        return_amount = plan_return;
-        if (plan_used > 0)
-            release_charge = plan_used;
-        adopted = 1;
-    } else {
-        /*
-         * Use the reservation _id as the release token, exactly as settlement
-         * does. A deterministic token means every retry reuses the same claim:
-         * a lost plan CAS or a crash before the plan is written cannot leave a
-         * random token orphaned on the balance forever.
-         */
-        bson_oid_to_string(&resv_oid, token);
-
-        /*
-         * Claim on the balance before recording the plan, so "plan present"
-         * always implies "token was pushed" (and token absent implies the
-         * delta was applied, not that the claim was never made).
-         */
-        query = BCON_NEW(
-                "imsi", BCON_UTF8(imsi),
-                "settle_tokens", "{", "$ne", BCON_UTF8(token), "}");
-        update = BCON_NEW(
-                "$push", "{", "settle_tokens", BCON_UTF8(token), "}",
-                "$set", "{", "updated_at", BCON_UTF8(timestamp), "}");
-        matched = ocs_db_update_one_count(
-                (mongoc_collection_t *)db_state.collection.balance,
-                query, update, &error);
-        bson_destroy(query);
-        bson_destroy(update);
-        if (matched < 0) {
-            ogs_error("[ocs] release_reservation token claim failed: %s",
-                    error.message);
-            ogs_thread_mutex_unlock(&ctx->db_lock);
-            return OGS_ERROR;
-        }
-
-        query = BCON_NEW(
-                "_id", BCON_OID(&resv_oid),
-                "state", BCON_UTF8("active"),
-                "release_token", "{", "$exists", BCON_BOOL(false), "}",
-                "settle_token", "{", "$exists", BCON_BOOL(false), "}");
-        update = BCON_NEW(
-                "$set", "{",
-                    "release_token", BCON_UTF8(token),
-                    "release_state", BCON_UTF8("pending"),
-                    "release_return", BCON_INT64(return_amount),
-                    "release_used", BCON_INT64(release_charge),
-                    "release_protocol", BCON_INT32(2),
-                    "updated_at", BCON_UTF8(timestamp),
-                "}");
-
-        matched = ocs_db_update_one_count(
-                (mongoc_collection_t *)db_state.collection.reservation,
-                query, update, &error);
-        bson_destroy(query);
-        bson_destroy(update);
-
-        if (matched < 0) {
-            ogs_error("[ocs] release_reservation claim failed: "
-                      "imsi=%s session=%s error=%s", imsi, session_id,
-                    error.message);
-            ogs_thread_mutex_unlock(&ctx->db_lock);
-            return OGS_ERROR;
-        }
-        if (matched == 0) {
-            query = BCON_NEW("_id", BCON_OID(&resv_oid));
-            opts = BCON_NEW("limit", BCON_INT64(1));
-            cursor = mongoc_collection_find_with_opts(
-                    (mongoc_collection_t *)db_state.collection.reservation,
-                    query, opts, NULL);
-            if (cursor && mongoc_cursor_next(cursor, &doc)) {
-                if (bson_iter_init_find(&iter, doc, "settle_token") &&
-                    BSON_ITER_HOLDS_UTF8(&iter)) {
-                    if (cursor) mongoc_cursor_destroy(cursor);
-                    bson_destroy(query);
-                    bson_destroy(opts);
-                    ogs_thread_mutex_unlock(&ctx->db_lock);
-                    ogs_error("[ocs] release_reservation: settlement in "
-                              "progress imsi=%s session=%s", imsi, session_id);
-                    return OGS_ERROR;
-                }
-                if (bson_iter_init_find(&iter, doc, "release_token") &&
-                    BSON_ITER_HOLDS_UTF8(&iter)) {
-                    ogs_cpystrn(token, bson_iter_utf8(&iter, NULL),
-                            sizeof(token));
-                    adopted = 1;
-                }
-                if (bson_iter_init_find(&iter, doc, "release_return") &&
-                    BSON_ITER_HOLDS_NUMBER(&iter))
-                    return_amount = bson_iter_as_int64(&iter);
-                if (bson_iter_init_find(&iter, doc, "release_used") &&
-                    BSON_ITER_HOLDS_NUMBER(&iter))
-                    release_charge = bson_iter_as_int64(&iter);
-                if (bson_iter_init_find(&iter, doc, "release_protocol") &&
-                    BSON_ITER_HOLDS_NUMBER(&iter))
-                    plan_protocol = (int)bson_iter_as_int64(&iter);
-            }
-            if (cursor) mongoc_cursor_destroy(cursor);
-            bson_destroy(query);
-            bson_destroy(opts);
-
-            if (!adopted) {
-                ogs_thread_mutex_unlock(&ctx->db_lock);
-                ogs_info("[ocs] release_reservation: already released "
-                         "imsi=%s session=%s", imsi, session_id);
-                return OGS_OK;
-            }
-        }
-    }
-
-    /*
-     * A recorded release plan whose token is gone means the delta was already
-     * applied (crash before the terminal update). Do not recreate the claim.
-     */
-    if (plan_token[0]) {
-        bool present = false;
-        if (balance_token_present(imsi, token, &present) != OGS_OK) {
-            ogs_thread_mutex_unlock(&ctx->db_lock);
-            return OGS_ERROR;
-        }
-        if (!present) {
-            /*
-             * Protocol 2 writes the plan only after the balance claim, so a
-             * missing token proves the delta was applied. Older plans pushed
-             * the token after the plan; the same durable state is ambiguous
-             * there and must not be finalised as if it had been applied.
-             */
-            if (plan_protocol != 2) {
+        if (receipt_present) {
+            if (!plan_token[0] || plan_protocol != GY_MUTATION_PROTOCOL ||
+                strcmp(receipt_token, token) != 0) {
                 query = BCON_NEW("_id", BCON_OID(&resv_oid),
                         "state", BCON_UTF8("active"));
                 update = BCON_NEW("$set", "{",
@@ -4971,43 +5218,234 @@ int ocs_db_release_active_reservation(const char *imsi,
                         query, update, &error);
                 bson_destroy(query);
                 bson_destroy(update);
-                ogs_error("[ocs] release_reservation: legacy plan without "
-                          "token is ambiguous, RECOVERY_REQUIRED "
-                          "imsi=%s session=%s token=%s",
-                        imsi, session_id, token);
+                ogs_error("[ocs] release_reservation: receipt without a "
+                          "matching protocol plan, RECOVERY_REQUIRED "
+                          "imsi=%s session=%s receipt=%s plan=%d",
+                        imsi, session_id, receipt_token, plan_protocol);
                 ogs_thread_mutex_unlock(&ctx->db_lock);
                 return OGS_ERROR;
             }
-            ogs_warn("[ocs] release_reservation: plan present but token retired, "
-                     "delta already applied imsi=%s session=%s token=%s",
-                    imsi, session_id, token);
+            ogs_cpystrn(token, plan_token, sizeof(token));
+            if (plan_return_present)
+                return_amount = plan_return;
+            if (plan_used_present)
+                release_charge = plan_used;
+            adopted = 1;
+            ogs_warn("[ocs] release_reservation: applied receipt found, "
+                     "finalising without a delta imsi=%s session=%s",
+                    imsi, session_id);
             goto release_finalise;
         }
     }
 
-    /*
-     * Balance claim + delta, guarded by token presence. After another worker
-     * applies and pulls the token, this update no longer matches.
-     */
+    if (plan_token[0]) {
+        /*
+         * An existing plan is only executable when it carries the fence
+         * protocol; older plans cannot be fenced and must not be applied.
+         */
+        if (plan_protocol != GY_MUTATION_PROTOCOL || !fence_present) {
+            query = BCON_NEW("_id", BCON_OID(&resv_oid),
+                    "state", BCON_UTF8("active"));
+            update = BCON_NEW("$set", "{",
+                    "release_state", BCON_UTF8("recovery_required"),
+                    "updated_at", BCON_UTF8(timestamp), "}");
+            (void)ocs_db_update_one_count(
+                    (mongoc_collection_t *)db_state.collection.reservation,
+                    query, update, &error);
+            bson_destroy(query);
+            bson_destroy(update);
+            ogs_error("[ocs] release_reservation: legacy plan has no fence, "
+                      "RECOVERY_REQUIRED imsi=%s session=%s protocol=%d "
+                      "token=%s", imsi, session_id, plan_protocol, plan_token);
+            ogs_thread_mutex_unlock(&ctx->db_lock);
+            return OGS_ERROR;
+        }
+        ogs_cpystrn(token, plan_token, sizeof(token));
+        if (plan_return_present)
+            return_amount = plan_return;
+        if (plan_used_present)
+            release_charge = plan_used;
+        adopted = 1;
+        snprintf(receipt_path, sizeof(receipt_path), GY_RECEIPT_FIELD ".%s",
+                token);
+        snprintf(fence_path, sizeof(fence_path), GY_FENCE_FIELD ".%s", token);
+    } else {
+        int claim_rc;
+
+        if (db_test_hook)
+            db_test_hook("before-release-claim");
+
+        /*
+         * Install or adopt the claim and its fence. The fence is issued from
+         * the balance-local monotonic counter and installed atomically with
+         * the token, so a later claimant permanently invalidates ours.
+         */
+        claim_rc = balance_claim_token_locked(imsi, token, &fence,
+                &fence_installed);
+
+        if (claim_rc == OCS_DB_SETTLE_ALREADY_SETTLED) {
+            ogs_warn("[ocs] release_reservation: mutation already applied "
+                     "before the claim imsi=%s session=%s",
+                    imsi, session_id);
+            matched = 0;
+        } else if (claim_rc != OGS_OK) {
+            ogs_thread_mutex_unlock(&ctx->db_lock);
+            return OGS_ERROR;
+        } else {
+            query = BCON_NEW(
+                    "_id", BCON_OID(&resv_oid),
+                    "state", BCON_UTF8("active"),
+                    "release_token", "{", "$exists", BCON_BOOL(false), "}",
+                    "settle_token", "{", "$exists", BCON_BOOL(false), "}");
+            update = BCON_NEW(
+                    "$set", "{",
+                        "release_token", BCON_UTF8(token),
+                        "release_state", BCON_UTF8("pending"),
+                        "release_return", BCON_INT64(return_amount),
+                        "release_used", BCON_INT64(release_charge),
+                        "release_protocol", BCON_INT32(GY_MUTATION_PROTOCOL),
+                        "release_fence", BCON_INT64(fence),
+                        "updated_at", BCON_UTF8(timestamp),
+                    "}");
+
+            matched = ocs_db_update_one_count(
+                    (mongoc_collection_t *)db_state.collection.reservation,
+                    query, update, &error);
+            bson_destroy(query);
+            bson_destroy(update);
+
+            if (matched < 0) {
+                ogs_error("[ocs] release_reservation claim failed: "
+                          "imsi=%s session=%s error=%s", imsi, session_id,
+                        error.message);
+                ogs_thread_mutex_unlock(&ctx->db_lock);
+                return OGS_ERROR;
+            }
+        }
+
+        if (matched == 0) {
+            /*
+             * A competing owner holds the reservation. Adopt its plan and
+             * fence, or report the terminal state.
+             */
+            int plan_found = 0;
+
+            query = BCON_NEW("_id", BCON_OID(&resv_oid));
+            opts = BCON_NEW("limit", BCON_INT64(1));
+            cursor = mongoc_collection_find_with_opts(
+                    (mongoc_collection_t *)db_state.collection.reservation,
+                    query, opts, NULL);
+            if (cursor && mongoc_cursor_next(cursor, &doc)) {
+                if (bson_iter_init_find(&iter, doc, "state") &&
+                    BSON_ITER_HOLDS_UTF8(&iter) &&
+                    strcmp(bson_iter_utf8(&iter, NULL), "active") != 0) {
+                    mongoc_cursor_destroy(cursor);
+                    bson_destroy(query);
+                    bson_destroy(opts);
+                    ogs_thread_mutex_unlock(&ctx->db_lock);
+                    ogs_warn("[ocs] release_reservation: already terminal "
+                             "imsi=%s session=%s", imsi, session_id);
+                    return OGS_OK;
+                }
+                if (bson_iter_init_find(&iter, doc, "settle_token") &&
+                    BSON_ITER_HOLDS_UTF8(&iter)) {
+                    mongoc_cursor_destroy(cursor);
+                    bson_destroy(query);
+                    bson_destroy(opts);
+                    ogs_thread_mutex_unlock(&ctx->db_lock);
+                    ogs_error("[ocs] release_reservation: settlement in "
+                              "progress imsi=%s session=%s",
+                            imsi, session_id);
+                    return OGS_ERROR;
+                }
+                if (bson_iter_init_find(&iter, doc, "release_token") &&
+                    BSON_ITER_HOLDS_UTF8(&iter)) {
+                    ogs_cpystrn(token, bson_iter_utf8(&iter, NULL),
+                            sizeof(token));
+                    plan_found = 1;
+                }
+                if (bson_iter_init_find(&iter, doc, "release_return") &&
+                    BSON_ITER_HOLDS_NUMBER(&iter)) {
+                    return_amount = bson_iter_as_int64(&iter);
+                    plan_return_present = 1;
+                }
+                if (bson_iter_init_find(&iter, doc, "release_used") &&
+                    BSON_ITER_HOLDS_NUMBER(&iter)) {
+                    release_charge = bson_iter_as_int64(&iter);
+                    plan_used_present = 1;
+                }
+                if (bson_iter_init_find(&iter, doc, "release_protocol") &&
+                    BSON_ITER_HOLDS_NUMBER(&iter))
+                    plan_protocol = (int)bson_iter_as_int64(&iter);
+                if (bson_iter_init_find(&iter, doc, "release_fence") &&
+                    BSON_ITER_HOLDS_NUMBER(&iter)) {
+                    fence = bson_iter_as_int64(&iter);
+                    fence_present = 1;
+                }
+            }
+            if (cursor) mongoc_cursor_destroy(cursor);
+            bson_destroy(query);
+            bson_destroy(opts);
+
+            if (!plan_found) {
+                ogs_thread_mutex_unlock(&ctx->db_lock);
+                ogs_info("[ocs] release_reservation: already released "
+                         "imsi=%s session=%s", imsi, session_id);
+                return OGS_OK;
+            }
+            if (plan_protocol != GY_MUTATION_PROTOCOL || !fence_present) {
+                query = BCON_NEW("_id", BCON_OID(&resv_oid),
+                        "state", BCON_UTF8("active"));
+                update = BCON_NEW("$set", "{",
+                        "release_state", BCON_UTF8("recovery_required"),
+                        "updated_at", BCON_UTF8(timestamp), "}");
+                (void)ocs_db_update_one_count(
+                        (mongoc_collection_t *)db_state.collection.reservation,
+                        query, update, &error);
+                bson_destroy(query);
+                bson_destroy(update);
+                ogs_error("[ocs] release_reservation: adopted plan has no "
+                          "fence, RECOVERY_REQUIRED imsi=%s session=%s "
+                          "protocol=%d", imsi, session_id, plan_protocol);
+                ogs_thread_mutex_unlock(&ctx->db_lock);
+                return OGS_ERROR;
+            }
+            adopted = 1;
+            snprintf(receipt_path, sizeof(receipt_path),
+                    GY_RECEIPT_FIELD ".%s", token);
+            snprintf(fence_path, sizeof(fence_path), GY_FENCE_FIELD ".%s",
+                    token);
+            ogs_warn("[ocs] release_reservation: adopted concurrent plan "
+                     "imsi=%s session=%s token=%s", imsi, session_id, token);
+        }
+    }
 
     if (db_test_hook)
         db_test_hook("after-release-claim");
 
+    snprintf(receipt_path, sizeof(receipt_path), GY_RECEIPT_FIELD ".%s", token);
+    snprintf(fence_path, sizeof(fence_path), GY_FENCE_FIELD ".%s", token);
+
+    if (db_test_hook)
+        db_test_hook("before-release-delta");
+
+    /*
+     * Atomic financial delta: exact fence, no applied receipt, live claim, and
+     * (for overuse) enough availability. All of it or none of it.
+     */
     if (return_amount < 0) {
-        /*
-         * Overuse beyond the reservation: the return is an additional debit.
-         * Require the live availability to cover it so the balance can never
-         * go negative on a stale snapshot.
-         */
         query = BCON_NEW(
                 "imsi", BCON_UTF8(imsi),
                 "settle_tokens", BCON_UTF8(token),
-                "data_available", "{", "$gte",
-                    BCON_INT64(-return_amount), "}");
+                fence_path, BCON_INT64(fence),
+                receipt_path, "{", "$exists", BCON_BOOL(false), "}",
+                "data_available", "{", "$gte", BCON_INT64(-return_amount), "}");
     } else {
         query = BCON_NEW(
                 "imsi", BCON_UTF8(imsi),
-                "settle_tokens", BCON_UTF8(token));
+                "settle_tokens", BCON_UTF8(token),
+                fence_path, BCON_INT64(fence),
+                receipt_path, "{", "$exists", BCON_BOOL(false), "}");
     }
     update = BCON_NEW(
             "$inc", "{",
@@ -5016,7 +5454,19 @@ int ocs_db_release_active_reservation(const char *imsi,
                 "data_reserved", BCON_INT64(-reserved),
                 "version", BCON_INT64(1),
             "}",
-            "$set", "{", "updated_at", BCON_UTF8(timestamp), "}",
+            "$set", "{",
+                receipt_path, "{",
+                    "token", BCON_UTF8(token),
+                    "protocol", BCON_INT32(GY_MUTATION_PROTOCOL),
+                    "fence", BCON_INT64(fence),
+                    "debit", BCON_INT64(release_charge),
+                    "reserved", BCON_INT64(reserved),
+                    "released", BCON_INT64(return_amount),
+                    "used", BCON_INT64(release_charge),
+                    "applied_at", BCON_UTF8(timestamp),
+                "}",
+                "updated_at", BCON_UTF8(timestamp),
+            "}",
             "$pull", "{", "settle_tokens", BCON_UTF8(token), "}");
 
     matched = ocs_db_update_one_count(
@@ -5032,37 +5482,47 @@ int ocs_db_release_active_reservation(const char *imsi,
         return OGS_ERROR;
     }
     if (matched == 0) {
+        bool receipt_present = false;
         bool token_left = false;
+        int still_active;
 
-        if (balance_token_present(imsi, token, &token_left) != OGS_OK) {
+        if (balance_read_ledger_locked(imsi, token, NULL, NULL,
+                    NULL, 0, &receipt_present) != OGS_OK ||
+            balance_token_present(imsi, token, &token_left) != OGS_OK) {
             ogs_thread_mutex_unlock(&ctx->db_lock);
             return OGS_ERROR;
         }
-        if (token_left) {
-            /*
-             * The token is still present, so the delta did not apply: the
-             * availability guard for an overuse release rejected it. Do not
-             * finalise a reservation whose quota was never returned.
-             */
-            query = BCON_NEW("_id", BCON_OID(&resv_oid),
-                    "state", BCON_UTF8("active"));
-            update = BCON_NEW("$set", "{",
-                    "release_state", BCON_UTF8("recovery_required"),
-                    "updated_at", BCON_UTF8(timestamp), "}");
-            (void)ocs_db_update_one_count(
-                    (mongoc_collection_t *)db_state.collection.reservation,
-                    query, update, &error);
-            bson_destroy(query);
-            bson_destroy(update);
-            ogs_error("[ocs] release_reservation: delta predicate not "
-                      "satisfied, RECOVERY_REQUIRED imsi=%s session=%s "
-                      "token=%s return=%ld", imsi, session_id, token,
-                    (long)return_amount);
-            ogs_thread_mutex_unlock(&ctx->db_lock);
-            return OGS_ERROR;
+        if (receipt_present) {
+            ogs_warn("[ocs] release_reservation: delta applied by another "
+                     "attempt imsi=%s session=%s", imsi, session_id);
+            goto release_finalise;
         }
-        ogs_warn("[ocs] release_reservation: delta already applied "
-                 "imsi=%s session=%s token=%s", imsi, session_id, token);
+
+        query = BCON_NEW("_id", BCON_OID(&resv_oid),
+                "state", BCON_UTF8("active"));
+        update = BCON_NEW("$set", "{",
+                "release_state", BCON_UTF8("recovery_required"),
+                "updated_at", BCON_UTF8(timestamp), "}");
+        still_active = ocs_db_update_one_count(
+                (mongoc_collection_t *)db_state.collection.reservation,
+                query, update, &error);
+        bson_destroy(query);
+        bson_destroy(update);
+
+        if (still_active == 0) {
+            ogs_warn("[ocs] release_reservation: fenced by a newer owner, "
+                     "already terminal imsi=%s session=%s",
+                    imsi, session_id);
+            ogs_thread_mutex_unlock(&ctx->db_lock);
+            return OGS_OK;
+        }
+        ogs_error("[ocs] release_reservation: delta predicate not satisfied, "
+                  "RECOVERY_REQUIRED imsi=%s session=%s token=%s fence=%ld "
+                  "return=%ld token_present=%d",
+                imsi, session_id, token, (long)fence,
+                (long)return_amount, token_left);
+        ogs_thread_mutex_unlock(&ctx->db_lock);
+        return OGS_ERROR;
     }
 
     if (db_test_hook)
@@ -5080,7 +5540,8 @@ release_finalise:
                 "released_octets", BCON_INT64(return_amount > 0 ?
                         return_amount : 0),
                 "settled_used_octets", BCON_INT64(release_charge),
-                "release_protocol", BCON_INT32(2),
+                "release_protocol", BCON_INT32(GY_MUTATION_PROTOCOL),
+                "release_fence", BCON_INT64(fence),
                 "updated_at", BCON_UTF8(timestamp),
                 "closed_at", BCON_UTF8(timestamp),
             "}");
@@ -5090,9 +5551,8 @@ release_finalise:
     bson_destroy(query);
     bson_destroy(update);
 
-    ogs_thread_mutex_unlock(&ctx->db_lock);
-
     if (matched < 0) {
+        ogs_thread_mutex_unlock(&ctx->db_lock);
         ogs_error("[ocs] release_reservation reservation update failed: %s",
                 error.message);
         return OGS_ERROR;
@@ -5102,10 +5562,36 @@ release_finalise:
                  "imsi=%s session=%s", imsi, session_id);
     }
 
+    /*
+     * Retire the applied receipt and the fence together, guarded by the
+     * receipt token. After this point any worker still holding the old fence
+     * fails its atomic predicate: the entry is gone, and a future claim for
+     * this reservation can only exist while the reservation is active, which
+     * it no longer is.
+     */
+    {
+        char receipt_token_path[192];
+
+        snprintf(receipt_token_path, sizeof(receipt_token_path),
+                "%s.token", receipt_path);
+        query = BCON_NEW("imsi", BCON_UTF8(imsi),
+                receipt_token_path, BCON_UTF8(token));
+        update = BCON_NEW(
+                "$unset", "{", receipt_path, "", "}",
+                "$pull", "{", "settle_tokens", BCON_UTF8(token), "}");
+        (void)ocs_db_update_one_count(
+                (mongoc_collection_t *)db_state.collection.balance,
+                query, update, &error);
+        bson_destroy(query);
+        bson_destroy(update);
+    }
+
+    ogs_thread_mutex_unlock(&ctx->db_lock);
+
     ogs_info("[ocs] release_reservation imsi=%s session=%s apn=%s "
-             "reserved=%ld used=%ld returned=%ld adopted=%d",
+             "reserved=%ld used=%ld returned=%ld adopted=%d fence=%ld",
             imsi, session_id, apn, (long)reserved, (long)used,
-            (long)return_amount, adopted);
+            (long)return_amount, adopted, (long)fence);
 
     return OGS_OK;
 }
