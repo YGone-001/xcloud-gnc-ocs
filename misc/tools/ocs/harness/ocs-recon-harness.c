@@ -903,6 +903,164 @@ static void scenario_settle_vs_release(int settle_first)
     fflush(stdout);
 }
 
+
+/* ── three-worker SMS claim-resurrection scenario (R1) ─────────────── */
+
+static void sms_three_init(ocs_sms_op_t *op)
+{
+    memset(op, 0, sizeof(*op));
+    snprintf(op->imsi, sizeof(op->imsi), "999000000000928");
+    snprintf(op->session_id, sizeof(op->session_id),
+            "cross-process-sms-three;1");
+    op->cc_request_type = 4;
+    op->cc_request_number = 0;
+    op->count = 1;
+}
+
+static void sms_three_run(const char *point, int complete)
+{
+    ocs_sms_op_t op;
+    ocs_sms_op_begin_t how = OCS_SMS_OP_BEGIN_ERROR;
+    int rc;
+
+    sms_three_init(&op);
+    if (point) {
+        blocking_point = point;
+        ocs_sms_op_set_test_hook(blocking_hook);
+    }
+
+    rc = ocs_sms_op_begin(&op, &how);
+    printf("begin rc=%d how=%d state=%d gen=%ld\n", rc, (int)how,
+            (int)op.state, (long)op.attempts);
+    if (rc != OGS_OK || how == OCS_SMS_OP_BEGIN_BLOCKED)
+        return;
+
+    rc = ocs_sms_op_apply_debit(&op);
+    printf("apply rc=%d state=%d sms_used=%lld\n", rc, (int)op.state,
+            (long long)sms_used_of(ogs_mongoc()->name, op.imsi));
+    fflush(stdout);
+    if (rc != OGS_OK || !complete)
+        return;
+
+    rc = ocs_sms_op_complete_with_usage(&op, "sms_rg4001_si1", 4001, 1,
+            "tel:18800000001", "tel:18800000002", 0, "calling",
+            "calling-party-address");
+    printf("complete rc=%d state=%d\n", rc, (int)op.state);
+    fflush(stdout);
+}
+
+static void scenario_sms_three_a(void)
+{
+    sms_three_run("after-revalidate", 0);
+}
+
+/* Blocks at both claim boundaries, so one process can pause before its
+ * claim and again before its post-claim revalidation. */
+static const char *blocking_points[4];
+static int blocking_point_count;
+
+static void blocking_hook_list(const char *point)
+{
+    char c;
+    int i;
+
+    for (i = 0; i < blocking_point_count; i++) {
+        if (blocking_points[i] && !strcmp(blocking_points[i], point))
+            break;
+    }
+    if (i == blocking_point_count)
+        return;
+
+    printf("HOOK %s\n", point);
+    fflush(stdout);
+    if (read(0, &c, 1) != 1) {
+        /* stdin closed: continue rather than hang the process */
+    }
+}
+
+static void scenario_sms_three_c(void)
+{
+    blocking_points[0] = "before-claim";
+    blocking_points[1] = "after-claim";
+    blocking_point_count = 2;
+    ocs_sms_op_set_test_hook(blocking_hook_list);
+
+    sms_three_run(NULL, 0);
+}
+
+static void scenario_sms_three_b(void)
+{
+    sms_three_run(NULL, 1);
+}
+
+
+/* ── accounting contract fixtures (R2/R3/R4/R5) ────────────────────── */
+
+static void scenario_settle_contract(void)
+{
+    int64_t avail = 0;
+    int exhausted = 0;
+    int rc = ocs_db_settle_active_reservation("999000000000961",
+            "contract-gy;1", "internet", 0, &avail, &exhausted);
+
+    printf("settle rc=%d available=%lld exhausted=%d\n",
+            rc, (long long)avail, exhausted);
+    fflush(stdout);
+}
+
+static void scenario_release_contract(void)
+{
+    int rc = ocs_db_release_active_reservation("999000000000962",
+            "contract-rel;1", "cmnet");
+
+    printf("release rc=%d\n", rc);
+    fflush(stdout);
+}
+
+static void scenario_reserve_contract(const char *session, int64_t grant)
+{
+    int64_t before = 0;
+    int64_t after = 0;
+    int64_t reserved = 0;
+    int rc = ocs_db_reserve_quota(session, "999000000000964", "cmnet",
+            "INITIAL", 0, grant, 2001, 300, 0, 0,
+            &before, &after, 0, 0, "contract-rule", &reserved);
+
+    printf("reserve rc=%d granted=%lld before=%lld after=%lld\n",
+            rc, (long long)reserved, (long long)before, (long long)after);
+    fflush(stdout);
+}
+
+static void scenario_sms_legacy_compensate(void)
+{
+    ocs_sms_op_t op;
+    int rc1;
+    int rc2;
+    int64_t used;
+
+    memset(&op, 0, sizeof(op));
+    snprintf(op.imsi, sizeof(op.imsi), "999000000000963");
+    snprintf(op.session_id, sizeof(op.session_id), "contract-sms;1");
+    op.cc_request_type = 4;
+    op.cc_request_number = 0;
+    op.count = 1;
+    ocs_sms_op_make_id(op.imsi, op.session_id, op.cc_request_type,
+            op.cc_request_number, op.id);
+
+    if (ocs_sms_op_begin(&op, NULL) != OGS_OK) {
+        printf("begin failed\n");
+        return;
+    }
+    op.state = OCS_SMS_OP_DEBITED;
+    rc1 = ocs_sms_op_compensate(&op, "legacy_pending_marker");
+    used = sms_used_of(ogs_mongoc()->name, op.imsi);
+    rc2 = ocs_sms_op_compensate(&op, "legacy_pending_marker");
+    printf("compensate rc1=%d rc2=%d used_after_first=%lld used_after_second=%lld\n",
+            rc1, rc2, (long long)used,
+            (long long)sms_used_of(ogs_mongoc()->name, op.imsi));
+    fflush(stdout);
+}
+
 /* ── main ────────────────────────────────────────────────────────── */
 
 static int usage(void)
@@ -947,6 +1105,13 @@ int main(int argc, char **argv)
                !strcmp(scenario, "sms-reclaim-b") ||
                !strcmp(scenario, "sms-postreval-a") ||
                !strcmp(scenario, "sms-postreval-b") ||
+               !strcmp(scenario, "sms-three-a") ||
+               !strcmp(scenario, "sms-three-b") ||
+               !strcmp(scenario, "sms-three-c") ||
+               !strcmp(scenario, "settle-contract") ||
+               !strcmp(scenario, "release-contract") ||
+               !strcmp(scenario, "sms-legacy-compensate") ||
+               !strcmp(scenario, "reserve-contract") ||
                !strcmp(scenario, "release-delta-a") ||
                !strcmp(scenario, "release-delta-b") ||
                !strcmp(scenario, "settle-mutex") ||
@@ -1000,6 +1165,21 @@ int main(int argc, char **argv)
             scenario_sms_postreval_a();
         } else if (!strcmp(scenario, "sms-postreval-b")) {
             scenario_sms_postreval_b();
+        } else if (!strcmp(scenario, "sms-three-a")) {
+            scenario_sms_three_a();
+        } else if (!strcmp(scenario, "sms-three-b")) {
+            scenario_sms_three_b();
+        } else if (!strcmp(scenario, "sms-three-c")) {
+            scenario_sms_three_c();
+        } else if (!strcmp(scenario, "settle-contract")) {
+            scenario_settle_contract();
+        } else if (!strcmp(scenario, "release-contract")) {
+            scenario_release_contract();
+        } else if (!strcmp(scenario, "sms-legacy-compensate")) {
+            scenario_sms_legacy_compensate();
+        } else if (!strcmp(scenario, "reserve-contract")) {
+            scenario_reserve_contract(argc > 2 ? argv[2] : "contract-res-a;1",
+                    argc > 3 ? strtoll(argv[3], NULL, 10) : 600);
         } else if (!strcmp(scenario, "release-delta-a")) {
             scenario_release_delta_a();
         } else if (!strcmp(scenario, "release-delta-b")) {

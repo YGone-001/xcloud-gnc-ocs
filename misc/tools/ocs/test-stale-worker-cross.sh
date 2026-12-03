@@ -431,6 +431,141 @@ for holder in release_token settle_token; do
     fi
 done
 
+
+# ── SMS: three workers, claim resurrection (R1) ──────────────────────
+IMSI_3W="999000000000928"
+SID_3W="cross-process-sms-three;1"
+mongosh "$OCS_TEST_MONGODB_URI" --quiet --eval "
+    db.ocs_balances.deleteMany({imsi: '$IMSI_3W'});
+    db.ocs_charging_operations.deleteMany({imsi: '$IMSI_3W'});
+    db.ocs_usage_records.deleteMany({imsi: '$IMSI_3W'});
+    db.ocs_balances.insertOne({imsi: '$IMSI_3W', sms_total: NumberLong(10),
+        sms_used: NumberLong(0), sms_available: NumberLong(10),
+        sms_pending_debits: [], sms_applied_debits: [],
+        sms_claims: {}, sms_receipts: {}});
+" >/dev/null 2>&1
+
+FIFO_A="$WORK/3w-a.fifo"
+FIFO_C="$WORK/3w-c.fifo"
+mkfifo "$FIFO_A" "$FIFO_C"
+"$HARNESS" sms-three-a < "$FIFO_A" > "$WORK/3w-a.log" 2>&1 &
+A3_PID=$!
+exec 7>"$FIFO_A"
+
+if wait_for_hook "$WORK/3w-a.log" "after-revalidate"; then
+    pass "R1: worker A holds the claim after revalidation"
+else
+    fail "R1: worker A never reached after-revalidate"
+    cat "$WORK/3w-a.log"
+fi
+
+# Let C take the lease over; it pauses before creating its claim.
+mongosh "$OCS_TEST_MONGODB_URI" --quiet --eval "
+    db.ocs_charging_operations.updateMany(
+        {imsi: '$IMSI_3W'},
+        {\$set: {debit_started_at:
+            new Date(Date.now() - 600000).toISOString().replace(/\.[0-9]+Z/, 'Z')}});
+" >/dev/null 2>&1
+
+"$HARNESS" sms-three-c < "$FIFO_C" > "$WORK/3w-c.log" 2>&1 &
+C3_PID=$!
+exec 8>"$FIFO_C"
+
+if wait_for_hook "$WORK/3w-c.log" "before-claim"; then
+    pass "R1: worker C took over and paused before its claim"
+else
+    fail "R1: worker C never reached before-claim"
+    cat "$WORK/3w-c.log"
+fi
+
+# Let B take the next lease, charge and complete.
+mongosh "$OCS_TEST_MONGODB_URI" --quiet --eval "
+    db.ocs_charging_operations.updateMany(
+        {imsi: '$IMSI_3W'},
+        {\$set: {debit_started_at:
+            new Date(Date.now() - 600000).toISOString().replace(/\.[0-9]+Z/, 'Z')}});
+" >/dev/null 2>&1
+
+"$HARNESS" sms-three-b > "$WORK/3w-b.log" 2>&1
+B3_RC=$?
+[ "$B3_RC" = "0" ] && pass "R1: worker B completed the charge" \
+                    || fail "R1: worker B failed (rc=$B3_RC)"
+grep -q "apply rc=0" "$WORK/3w-b.log" \
+    && pass "R1: B applied exactly one debit" \
+    || fail "R1: B did not apply the debit"
+
+USED_B="$(mongosh "$OCS_TEST_MONGODB_URI" --quiet --eval \
+    "print(Number(db.ocs_balances.findOne({imsi:'$IMSI_3W'}).sms_used))" \
+    | tr -d '\r')"
+[ "$USED_B" = "1" ] && pass "R1: one charge after B completes" \
+                    || fail "R1: sms_used after B = $USED_B"
+
+# Release C: it creates its same-generation claim, then pauses again.
+if kill -0 "$C3_PID" 2>/dev/null; then printf 'x' >&8; fi
+if wait_for_hook "$WORK/3w-c.log" "after-claim"; then
+    pass "R1: worker C recreated its claim and paused before revalidation"
+else
+    fail "R1: worker C never reached after-claim"
+    cat "$WORK/3w-c.log"
+fi
+
+CLAIMS="$(mongosh "$OCS_TEST_MONGODB_URI" --quiet --eval \
+    "print(Object.keys(db.ocs_balances.findOne({imsi:'$IMSI_3W'}).sms_claims||{}).length)" \
+    | tr -d '\r')"
+[ "$CLAIMS" = "1" ] && pass "R1: exactly one keyed claim exists" \
+                    || fail "R1: keyed claims=$CLAIMS"
+
+# Release A: its old-generation token must no longer match.
+if kill -0 "$A3_PID" 2>/dev/null; then printf 'x' >&7; fi
+exec 7>&-
+wait "$A3_PID" 2>/dev/null
+A3_RC=$?
+[ "$A3_RC" = "0" ] && pass "R1: worker A resumed and exited" \
+                   || fail "R1: worker A failed (rc=$A3_RC)"
+
+USED_A="$(mongosh "$OCS_TEST_MONGODB_URI" --quiet --eval \
+    "print(Number(db.ocs_balances.findOne({imsi:'$IMSI_3W'}).sms_used))" \
+    | tr -d '\r')"
+[ "$USED_A" = "1" ] && pass "R1: A's stale token cannot charge again" \
+                    || fail "R1: double charge after A resumed (sms_used=$USED_A)"
+grep -q "apply rc=5" "$WORK/3w-a.log" \
+    && pass "R1: A observed the completed operation" \
+    || fail "R1: A did not report ALREADY_COMPLETE ($(grep 'apply rc=' "$WORK/3w-a.log"))"
+
+# Release C: revalidation must withdraw its claim without a charge.
+if kill -0 "$C3_PID" 2>/dev/null; then printf 'x' >&8; fi
+exec 8>&-
+wait "$C3_PID" 2>/dev/null
+C3_RC=$?
+[ "$C3_RC" = "0" ] && pass "R1: worker C resumed and exited" \
+                   || fail "R1: worker C failed (rc=$C3_RC)"
+
+read -r USED_3W AVAIL_3W < <(mongosh "$OCS_TEST_MONGODB_URI" --quiet --eval "
+    var b = db.ocs_balances.findOne({imsi: '$IMSI_3W'});
+    print(Number(b.sms_used), Number(b.sms_available));
+" | tr -d '\r')
+USAGE_3W="$(mongosh "$OCS_TEST_MONGODB_URI" --quiet --eval \
+    "print(db.ocs_usage_records.countDocuments({imsi:'$IMSI_3W'}))" | tr -d '\r')"
+STATE_3W="$(mongosh "$OCS_TEST_MONGODB_URI" --quiet --eval \
+    "print(db.ocs_charging_operations.findOne({imsi:'$IMSI_3W'}).state)" | tr -d '\r')"
+LEFTOVER="$(mongosh "$OCS_TEST_MONGODB_URI" --quiet --eval "
+    var b = db.ocs_balances.findOne({imsi: '$IMSI_3W'});
+    print((b.sms_pending_debits||[]).length + (b.sms_applied_debits||[]).length +
+          Object.keys(b.sms_claims||{}).length +
+          Object.keys(b.sms_receipts||{}).length);
+" | tr -d '\r')"
+
+[ "$USED_3W" = "1" ] && pass "R1: exactly one debit survives all three workers" \
+                     || fail "R1: final sms_used=$USED_3W"
+[ "$AVAIL_3W" = "9" ] && pass "R1: balance reflects one charge" \
+                      || fail "R1: sms_available=$AVAIL_3W"
+[ "$USAGE_3W" = "1" ] && pass "R1: exactly one usage record" \
+                      || fail "R1: usage records=$USAGE_3W"
+[ "$STATE_3W" = "COMPLETE" ] && pass "R1: terminal state is COMPLETE" \
+                             || fail "R1: op state=$STATE_3W"
+[ "$LEFTOVER" = "0" ] && pass "R1: no claim, receipt or marker left behind" \
+                      || fail "R1: residual tokens=$LEFTOVER"
+
 echo ""
 echo "stale-worker cross-process: passed=$PASS failed=$FAIL"
 [ "$FAIL" = "0" ] || exit 1

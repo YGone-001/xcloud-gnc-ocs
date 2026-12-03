@@ -248,6 +248,7 @@ static void mark_settle_delta_applied(const char *imsi, const char *session_id,
                 "settle_reserved", BCON_INT64(200),
                 "settle_released", BCON_INT64(50),
                 "settle_overuse", BCON_INT64(0),
+                "settle_protocol", BCON_INT32(2),
             "}");
     if (!mongoc_collection_update(res, MONGOC_UPDATE_NONE, query, update,
                 NULL, &error)) {
@@ -1281,6 +1282,7 @@ static void scenario_settle_resume_plan(void)
                     "settle_reserved", BCON_INT64(200),
                     "settle_released", BCON_INT64(50),
                     "settle_overuse", BCON_INT64(0),
+                    "settle_protocol", BCON_INT32(2),
                 "}");
         bson_error_t error;
         if (!mongoc_collection_update(c, MONGOC_UPDATE_NONE, query, update,

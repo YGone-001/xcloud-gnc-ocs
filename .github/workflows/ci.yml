@@ -131,8 +131,11 @@ jobs:
           ./misc/tools/ocs/run-recon-isolated.sh misc/tools/ocs/test-repair-cas.sh
           ./misc/tools/ocs/run-recon-isolated.sh misc/tools/ocs/test-repair-index.sh
 
-      - name: Stale-worker mutation fencing (two processes)
+      - name: Stale-worker mutation fencing (two and three processes)
         run: ./misc/tools/ocs/run-recon-isolated.sh misc/tools/ocs/test-stale-worker-cross.sh
+
+      - name: Unified accounting mutation contract (R1-R5)
+        run: ./misc/tools/ocs/run-recon-isolated.sh misc/tools/ocs/test-accounting-contract.sh
 
       - name: Diameter Gy integration (transport, lifecycle, 64-bit matrix)
         run: ./misc/tools/ocs/test-diameter-gy.sh
