@@ -254,22 +254,22 @@ m "
         data_reserved:NumberLong(0), data_available:NumberLong(1000)});
 " >/dev/null 2>&1
 
-"$HARNESS" reserve-contract "contract-res-a;1" 600 > /tmp/res-a.log 2>&1 &
+"$HARNESS" reserve-contract "contract-res-a;1" 600 > "$OCS_TEST_WORKDIR/res-a.log" 2>&1 &
 RA=$!
-"$HARNESS" reserve-contract "contract-res-b;1" 600 > /tmp/res-b.log 2>&1 &
+"$HARNESS" reserve-contract "contract-res-b;1" 600 > "$OCS_TEST_WORKDIR/res-b.log" 2>&1 &
 RB=$!
 wait $RA; RCA=$?
 wait $RB; RCB=$?
-GA="$(grep -o 'granted=[0-9]*' /tmp/res-a.log | cut -d= -f2)"
-GB="$(grep -o 'granted=[0-9]*' /tmp/res-b.log | cut -d= -f2)"
+GA="$(grep -o 'granted=[0-9]*' "$OCS_TEST_WORKDIR/res-a.log" | cut -d= -f2)"
+GB="$(grep -o 'granted=[0-9]*' "$OCS_TEST_WORKDIR/res-b.log" | cut -d= -f2)"
 read -r U R A T <<<"$(bal 999000000000964)"
 assert_eq "both concurrent reservations succeed" "0 0" "$RCA $RCB"
 assert_eq "concurrent grants never exceed the balance" 1000 "$((GA + GB))"
 assert_eq "balance after concurrent reservation" "0 1000 0" "$U $R $A"
 b1 999000000000964
 
-"$HARNESS" reserve-contract "contract-res-c;1" 100 > /tmp/res-c.log 2>&1
-grep -q "reserve rc=0" /tmp/res-c.log \
+"$HARNESS" reserve-contract "contract-res-c;1" 100 > "$OCS_TEST_WORKDIR/res-c.log" 2>&1
+grep -q "reserve rc=0" "$OCS_TEST_WORKDIR/res-c.log" \
     && fail "reservation succeeded with no availability" \
     || pass "reservation is refused when nothing is available"
 read -r U R A T <<<"$(bal 999000000000964)"
