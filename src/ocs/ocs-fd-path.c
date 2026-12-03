@@ -884,6 +884,7 @@ static int ocs_gy_ccr_cb(
         /* Reserve quota (moves data_available → data_reserved) */
         {
             int64_t before_avail = 0, after_avail = 0;
+            int64_t reserved_grant = 0;
             int reserve_rc = ocs_db_reserve_quota(
                     sid ? (char *)sid : "", imsi, apn,
                     "INITIAL", (int)cc_request_number,
@@ -893,7 +894,15 @@ static int ocs_gy_ccr_cb(
                     &before_avail, &after_avail,
                     (int)rule.rating_group,
                     (int)rule.service_identifier,
-                    rule.rule_id);
+                    rule.rule_id, &reserved_grant);
+
+            /*
+             * The CCA must not advertise more than the reservation that was
+             * actually allocated under contention.
+             */
+            if (reserve_rc == OGS_OK && reserved_grant > 0 &&
+                reserved_grant < (int64_t)granted_octets)
+                granted_octets = (uint64_t)reserved_grant;
 
             if (reserve_rc == OCS_DB_INSERT_DUPLICATE) {
                 /*
@@ -1239,6 +1248,8 @@ static int ocs_gy_ccr_cb(
         /* Reserve next grant for data_volume APN */
         if (!strcmp(charging_type, "data_volume") && granted_octets > 0) {
             int64_t before_avail = 0, after_avail = 0;
+            int64_t reserved_grant = 0;
+
             if (ocs_db_reserve_quota(
                     sid ? (char *)sid : "",
                     imsi[0] ? imsi : "",
@@ -1250,11 +1261,24 @@ static int ocs_gy_ccr_cb(
                     &before_avail, &after_avail,
                     (int)rule.rating_group,
                     (int)rule.service_identifier,
-                    rule.rule_id) == OGS_OK) {
-                /* Update new_available to reflect post-reserve state */
+                    rule.rule_id, &reserved_grant) == OGS_OK) {
+                /*
+                 * Grant exactly what was reserved. Advertising the planned
+                 * amount after a partial allocation would hand the peer
+                 * quota the subscriber does not have.
+                 */
+                if (reserved_grant > 0)
+                    granted_octets = (uint64_t)reserved_grant;
+                else
+                    granted_octets = 0;
                 new_available = after_avail;
                 ocs_metrics_inst_global_inc(
                         OCS_METR_GLOB_GAUGE_RESERVATIONS_ACTIVE);
+            } else {
+                /* Could not allocate: stop the session at this grant. */
+                granted_octets = 0;
+                final_unit = 1;
+                final_unit_action = OGS_DIAM_GY_FINAL_UNIT_ACTION_TERMINATE;
             }
         }
 

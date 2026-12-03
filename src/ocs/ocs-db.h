@@ -48,6 +48,8 @@ extern "C" {
 #define OCS_DB_DEBIT_ALREADY_COMPLETE 5
 /* Usage outcome undecided or owned by another worker: do NOT compensate. */
 #define OCS_DB_COMPLETE_IN_PROGRESS   6
+/* Another owner (newer generation) holds the balance claim for this operation. */
+#define OCS_DB_DEBIT_OWNERSHIP_LOST   7
 
 /*
  * Single-document update that reports how many documents matched.
@@ -442,7 +444,8 @@ int ocs_db_reserve_quota(const char *session_id, const char *imsi,
         int64_t grant_octets, int result_code, int32_t validity_time,
         int final_unit, int final_unit_action,
         int64_t *before_available, int64_t *after_available,
-        int rating_group, int service_identifier, const char *tariff_rule_id);
+        int rating_group, int service_identifier, const char *tariff_rule_id,
+        int64_t *reserved_out);
 
 /*
  * Get the active reservation for a session + apn.

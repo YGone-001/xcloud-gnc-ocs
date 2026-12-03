@@ -3459,7 +3459,8 @@ int ocs_db_reserve_quota(const char *session_id, const char *imsi,
         int64_t grant_octets, int result_code, int32_t validity_time,
         int final_unit, int final_unit_action,
         int64_t *before_available, int64_t *after_available,
-        int rating_group, int service_identifier, const char *tariff_rule_id)
+        int rating_group, int service_identifier, const char *tariff_rule_id,
+        int64_t *reserved_out)
 {
     ocs_context_t *ctx = ocs_self();
     bson_t *query = NULL;
@@ -3475,79 +3476,117 @@ int ocs_db_reserve_quota(const char *session_id, const char *imsi,
     int64_t current_available = 0;
     int64_t actual_grant = 0;
     int64_t new_available = 0;
+    int attempt = 0;
+    int matched = 0;
 
     if (!db_state.initialized) return OGS_ERROR;
     if (!session_id || !imsi || !apn || !grant_cc_request_type) return OGS_ERROR;
     if (before_available) *before_available = 0;
     if (after_available) *after_available = 0;
+    if (reserved_out) *reserved_out = 0;
 
     /* If grant is 0, nothing to reserve */
     if (grant_octets <= 0) return OGS_OK;
 
     get_iso8601(timestamp, sizeof(timestamp));
 
-    /* Read current balance */
-    query = BCON_NEW("imsi", BCON_UTF8(imsi));
-    opts = BCON_NEW("limit", BCON_INT64(1));
-
+    /*
+     * Allocate the reservation with a conditional update.
+     *
+     * Every attempt reads the live availability, caps the grant by it, and
+     * only writes while the balance still satisfies that amount. A concurrent
+     * reservation therefore loses the update and retries instead of letting
+     * two writers spend the same quota; the previous read-compute-write
+     * sequence could reserve more than the subscriber owned.
+     */
     ogs_thread_mutex_lock(&ctx->db_lock);
-    cursor = mongoc_collection_find_with_opts(
-            (mongoc_collection_t *)db_state.collection.balance,
-            query, opts, NULL);
 
-    if (mongoc_cursor_next(cursor, &rdoc)) {
-        if (bson_iter_init_find(&iter, rdoc, "data_available") &&
-            BSON_ITER_HOLDS_INT64(&iter))
-            current_available = bson_iter_int64(&iter);
-    }
-    mongoc_cursor_destroy(cursor);
-    bson_destroy(query);
-    bson_destroy(opts);
+    for (attempt = 0; attempt < 8; attempt++) {
+        query = BCON_NEW("imsi", BCON_UTF8(imsi));
+        opts = BCON_NEW("limit", BCON_INT64(1));
+        cursor = mongoc_collection_find_with_opts(
+                (mongoc_collection_t *)db_state.collection.balance,
+                query, opts, NULL);
 
-    if (before_available) *before_available = current_available;
+        current_available = 0;
+        if (mongoc_cursor_next(cursor, &rdoc)) {
+            if (bson_iter_init_find(&iter, rdoc, "data_available") &&
+                BSON_ITER_HOLDS_INT64(&iter))
+                current_available = bson_iter_int64(&iter);
+        }
+        if (mongoc_cursor_error(cursor, &error)) {
+            mongoc_cursor_destroy(cursor);
+            bson_destroy(query);
+            bson_destroy(opts);
+            ogs_error("[ocs] reserve_quota balance read failed: %s",
+                    error.message);
+            ogs_thread_mutex_unlock(&ctx->db_lock);
+            return OGS_ERROR;
+        }
+        mongoc_cursor_destroy(cursor);
+        bson_destroy(query);
+        bson_destroy(opts);
 
-    /* Cap grant at available balance */
-    if (grant_octets > current_available)
-        actual_grant = current_available;
-    else
-        actual_grant = grant_octets;
+        if (attempt == 0 && before_available)
+            *before_available = current_available;
 
-    if (actual_grant <= 0) {
-        ogs_warn("[ocs] reserve_quota imsi=%s session=%s "
-                 "no available balance (available=%ld)",
-                imsi, session_id, (long)current_available);
-        ogs_thread_mutex_unlock(&ctx->db_lock);
-        return OGS_ERROR;
-    }
+        if (current_available <= 0) {
+            ogs_warn("[ocs] reserve_quota imsi=%s session=%s "
+                     "no available balance (available=%ld)",
+                    imsi, session_id, (long)current_available);
+            ogs_thread_mutex_unlock(&ctx->db_lock);
+            return OGS_ERROR;
+        }
 
-    new_available = current_available - actual_grant;
+        actual_grant = grant_octets > current_available ?
+                current_available : grant_octets;
+        if (actual_grant <= 0) {
+            ogs_thread_mutex_unlock(&ctx->db_lock);
+            return OGS_ERROR;
+        }
 
-    /* Update balance: data_reserved += actual_grant, data_available -= actual_grant */
-    query = BCON_NEW("imsi", BCON_UTF8(imsi));
-    update = BCON_NEW(
-            "$inc",
-            "{",
-                "data_reserved", BCON_INT64(actual_grant),
-                "data_available", BCON_INT64(-actual_grant),
-                "version", BCON_INT64(1),
-            "}",
-            "$set",
-            "{",
-                "updated_at", BCON_UTF8(timestamp),
-            "}");
+        query = BCON_NEW(
+                "imsi", BCON_UTF8(imsi),
+                "data_available", "{", "$gte", BCON_INT64(actual_grant), "}");
+        update = BCON_NEW(
+                "$inc", "{",
+                    "data_reserved", BCON_INT64(actual_grant),
+                    "data_available", BCON_INT64(-actual_grant),
+                    "version", BCON_INT64(1),
+                "}",
+                "$set", "{",
+                    "updated_at", BCON_UTF8(timestamp),
+                "}");
 
-    if (!mongoc_collection_update(
-            (mongoc_collection_t *)db_state.collection.balance,
-            MONGOC_UPDATE_NONE, query, update, NULL, &error)) {
-        ogs_error("[ocs] reserve_quota balance update failed: %s",
-                error.message);
-        ogs_thread_mutex_unlock(&ctx->db_lock);
+        matched = ocs_db_update_one_count(
+                (mongoc_collection_t *)db_state.collection.balance,
+                query, update, &error);
         bson_destroy(query);
         bson_destroy(update);
+
+        if (matched < 0) {
+            ogs_error("[ocs] reserve_quota balance update failed: %s",
+                    error.message);
+            ogs_thread_mutex_unlock(&ctx->db_lock);
+            return OGS_ERROR;
+        }
+        if (matched == 1)
+            break;
+        ogs_warn("[ocs] reserve_quota contention imsi=%s session=%s "
+                 "attempt=%d requested=%ld", imsi, session_id, attempt + 1,
+                (long)grant_octets);
+    }
+
+    if (matched != 1) {
+        ogs_error("[ocs] reserve_quota could not allocate imsi=%s session=%s "
+                  "requested=%ld after retries", imsi, session_id,
+                (long)grant_octets);
+        ogs_thread_mutex_unlock(&ctx->db_lock);
         return OGS_ERROR;
     }
-    bson_destroy(query);
-    bson_destroy(update);
+
+    /* Availability after our own write (the CAS proved it was >= grant). */
+    new_available = current_available - actual_grant;
 
     /* NOTE: db_lock held across balance update + reservation insert
      * to prevent concurrent CCR-I from double-reserving. */
@@ -3648,6 +3687,7 @@ int ocs_db_reserve_quota(const char *session_id, const char *imsi,
     bson_destroy(doc);
 
     if (after_available) *after_available = new_available;
+    if (reserved_out) *reserved_out = actual_grant;
 
     ogs_info("[ocs] reserve_quota imsi=%s session=%s apn=%s "
              "grant=%ld before_available=%ld after_available=%ld "
@@ -3857,6 +3897,7 @@ int ocs_db_settle_active_reservation(const char *imsi,
     char token[25];
     char plan_token[25] = "";
     char plan_state[24] = "";
+    int plan_protocol = 0;
     int64_t plan_debit = 0;
     int64_t plan_reserved = 0;
     int64_t plan_released = 0;
@@ -3906,6 +3947,9 @@ int ocs_db_settle_active_reservation(const char *imsi,
             ogs_cpystrn(plan_state, bson_iter_utf8(&iter, NULL),
                     sizeof(plan_state));
         }
+        if (bson_iter_init_find(&iter, doc, "settle_protocol") &&
+            BSON_ITER_HOLDS_NUMBER(&iter))
+            plan_protocol = (int)bson_iter_as_int64(&iter);
         if (bson_iter_init_find(&iter, doc, "settle_used") &&
             BSON_ITER_HOLDS_NUMBER(&iter))
             settle_used = bson_iter_as_int64(&iter);
@@ -4112,6 +4156,7 @@ int ocs_db_settle_active_reservation(const char *imsi,
                     "settle_released", BCON_INT64(released),
                     "settle_overuse", BCON_INT64(overuse),
                     "settle_started_at", BCON_UTF8(timestamp),
+                    "settle_protocol", BCON_INT32(2),
                     "updated_at", BCON_UTF8(timestamp),
                 "}");
 
@@ -4193,6 +4238,9 @@ int ocs_db_settle_active_reservation(const char *imsi,
                         ogs_cpystrn(plan_state, bson_iter_utf8(&iter, NULL),
                                 sizeof(plan_state));
                     }
+                    if (bson_iter_init_find(&iter, doc, "settle_protocol") &&
+                        BSON_ITER_HOLDS_NUMBER(&iter))
+                        plan_protocol = (int)bson_iter_as_int64(&iter);
                 }
             }
             if (cursor) mongoc_cursor_destroy(cursor);
@@ -4260,6 +4308,30 @@ int ocs_db_settle_active_reservation(const char *imsi,
             return OCS_DB_SETTLE_ERROR;
         }
         if (!present) {
+            /*
+             * Only a protocol-2 plan (claim written before the plan) proves
+             * that a missing token means the delta was applied. Older plans
+             * pushed the token after the plan, so the same state could mean
+             * the delta was never applied: fail closed instead of finalising.
+             */
+            if (plan_protocol != 2) {
+                query = BCON_NEW("_id", BCON_OID(&resv_oid),
+                        "state", BCON_UTF8("active"));
+                update = BCON_NEW("$set", "{",
+                        "settle_state", BCON_UTF8("recovery_required"),
+                        "updated_at", BCON_UTF8(timestamp), "}");
+                (void)ocs_db_update_one_count(
+                        (mongoc_collection_t *)db_state.collection.reservation,
+                        query, update, &error);
+                bson_destroy(query);
+                bson_destroy(update);
+                ogs_error("[ocs] settle_reservation: legacy plan without "
+                          "token is ambiguous, RECOVERY_REQUIRED "
+                          "imsi=%s session=%s token=%s",
+                        imsi, session_id, token);
+                ogs_thread_mutex_unlock(&ctx->db_lock);
+                return OCS_DB_SETTLE_ERROR;
+            }
             ogs_warn("[ocs] settle_reservation: plan present but token retired, "
                      "delta already applied imsi=%s session=%s token=%s",
                     imsi, session_id, token);
@@ -4336,9 +4408,22 @@ int ocs_db_settle_active_reservation(const char *imsi,
          * therefore no eviction window in which a stuck reservation loses its
          * protection, however many later settlements complete.
          */
-        query = BCON_NEW(
-                "imsi", BCON_UTF8(imsi),
-                "settle_tokens", BCON_UTF8(token));
+        if (released < 0) {
+            /*
+             * Overuse beyond the reservation debits the balance further.
+             * The predicate is evaluated at write time so a stale snapshot
+             * can never drive data_available negative.
+             */
+            query = BCON_NEW(
+                    "imsi", BCON_UTF8(imsi),
+                    "settle_tokens", BCON_UTF8(token),
+                    "data_available", "{", "$gte",
+                        BCON_INT64(-released), "}");
+        } else {
+            query = BCON_NEW(
+                    "imsi", BCON_UTF8(imsi),
+                    "settle_tokens", BCON_UTF8(token));
+        }
         update = BCON_NEW(
                 "$inc",
                 "{",
@@ -4393,6 +4478,39 @@ int ocs_db_settle_active_reservation(const char *imsi,
                           "imsi=%s session=%s", imsi, session_id);
                 ogs_thread_mutex_unlock(&ctx->db_lock);
                 return OCS_DB_SETTLE_ERROR;
+            }
+
+            /*
+             * A token that is still present means the delta did not apply:
+             * the write predicate (for example the availability guard for an
+             * overuse settlement) was not satisfied. Fail closed instead of
+             * pretending the settlement succeeded.
+             */
+            {
+                bool token_left = false;
+
+                if (balance_token_present(imsi, token, &token_left) != OGS_OK) {
+                    ogs_thread_mutex_unlock(&ctx->db_lock);
+                    return OCS_DB_SETTLE_ERROR;
+                }
+                if (token_left) {
+                    query = BCON_NEW("_id", BCON_OID(&resv_oid),
+                            "state", BCON_UTF8("active"));
+                    update = BCON_NEW("$set", "{",
+                            "settle_state", BCON_UTF8("recovery_required"),
+                            "updated_at", BCON_UTF8(timestamp), "}");
+                    (void)ocs_db_update_one_count(
+                            (mongoc_collection_t *)db_state.collection.reservation,
+                            query, update, &error);
+                    bson_destroy(query);
+                    bson_destroy(update);
+                    ogs_error("[ocs] settle_reservation: delta predicate not "
+                              "satisfied, RECOVERY_REQUIRED imsi=%s session=%s "
+                              "token=%s released=%ld",
+                            imsi, session_id, token, (long)released);
+                    ogs_thread_mutex_unlock(&ctx->db_lock);
+                    return OCS_DB_SETTLE_ERROR;
+                }
             }
 
             ogs_warn("[ocs] settle_reservation: token=%s already applied, "
@@ -4564,6 +4682,9 @@ int ocs_db_release_active_reservation(const char *imsi,
     int64_t used = 0;
     int64_t return_amount = 0;
     int64_t plan_return = 0;
+    int64_t plan_used = 0;
+    int64_t release_charge = 0;
+    int plan_protocol = 0;
     bson_oid_t resv_oid;
     char token[25] = "";
     char plan_token[25] = "";
@@ -4609,6 +4730,12 @@ int ocs_db_release_active_reservation(const char *imsi,
         if (bson_iter_init_find(&iter, doc, "release_return") &&
             BSON_ITER_HOLDS_NUMBER(&iter))
             plan_return = bson_iter_as_int64(&iter);
+        if (bson_iter_init_find(&iter, doc, "release_used") &&
+            BSON_ITER_HOLDS_NUMBER(&iter))
+            plan_used = bson_iter_as_int64(&iter);
+        if (bson_iter_init_find(&iter, doc, "release_protocol") &&
+            BSON_ITER_HOLDS_NUMBER(&iter))
+            plan_protocol = (int)bson_iter_as_int64(&iter);
     }
     mongoc_cursor_destroy(cursor);
     bson_destroy(query);
@@ -4622,8 +4749,19 @@ int ocs_db_release_active_reservation(const char *imsi,
         return OGS_OK;
     }
 
-    return_amount = reserved - used;
-    if (return_amount < 0) return_amount = 0;
+    /*
+     * Release conservation: usage reported on the reservation but never
+     * settled must be charged before the remaining quota is returned.
+     *
+     *   charge = used_octets
+     *   return = reserved_octets - charge      (negative means a real overuse)
+     *
+     * Without this the dropped usage disappears from the balance and B1
+     * (total = used + reserved + available) no longer holds.
+     */
+    release_charge = used;
+    if (release_charge < 0) release_charge = 0;
+    return_amount = reserved - release_charge;
 
     /*
      * Claim the release. The token lives on the reservation, so exactly one
@@ -4633,11 +4771,17 @@ int ocs_db_release_active_reservation(const char *imsi,
     if (plan_token[0]) {
         ogs_cpystrn(token, plan_token, sizeof(token));
         return_amount = plan_return;
+        if (plan_used > 0)
+            release_charge = plan_used;
         adopted = 1;
     } else {
-        bson_oid_t tok;
-        bson_oid_init(&tok, NULL);
-        bson_oid_to_string(&tok, token);
+        /*
+         * Use the reservation _id as the release token, exactly as settlement
+         * does. A deterministic token means every retry reuses the same claim:
+         * a lost plan CAS or a crash before the plan is written cannot leave a
+         * random token orphaned on the balance forever.
+         */
+        bson_oid_to_string(&resv_oid, token);
 
         /*
          * Claim on the balance before recording the plan, so "plan present"
@@ -4672,6 +4816,8 @@ int ocs_db_release_active_reservation(const char *imsi,
                     "release_token", BCON_UTF8(token),
                     "release_state", BCON_UTF8("pending"),
                     "release_return", BCON_INT64(return_amount),
+                    "release_used", BCON_INT64(release_charge),
+                    "release_protocol", BCON_INT32(2),
                     "updated_at", BCON_UTF8(timestamp),
                 "}");
 
@@ -4714,6 +4860,12 @@ int ocs_db_release_active_reservation(const char *imsi,
                 if (bson_iter_init_find(&iter, doc, "release_return") &&
                     BSON_ITER_HOLDS_NUMBER(&iter))
                     return_amount = bson_iter_as_int64(&iter);
+                if (bson_iter_init_find(&iter, doc, "release_used") &&
+                    BSON_ITER_HOLDS_NUMBER(&iter))
+                    release_charge = bson_iter_as_int64(&iter);
+                if (bson_iter_init_find(&iter, doc, "release_protocol") &&
+                    BSON_ITER_HOLDS_NUMBER(&iter))
+                    plan_protocol = (int)bson_iter_as_int64(&iter);
             }
             if (cursor) mongoc_cursor_destroy(cursor);
             bson_destroy(query);
@@ -4739,6 +4891,30 @@ int ocs_db_release_active_reservation(const char *imsi,
             return OGS_ERROR;
         }
         if (!present) {
+            /*
+             * Protocol 2 writes the plan only after the balance claim, so a
+             * missing token proves the delta was applied. Older plans pushed
+             * the token after the plan; the same durable state is ambiguous
+             * there and must not be finalised as if it had been applied.
+             */
+            if (plan_protocol != 2) {
+                query = BCON_NEW("_id", BCON_OID(&resv_oid),
+                        "state", BCON_UTF8("active"));
+                update = BCON_NEW("$set", "{",
+                        "release_state", BCON_UTF8("recovery_required"),
+                        "updated_at", BCON_UTF8(timestamp), "}");
+                (void)ocs_db_update_one_count(
+                        (mongoc_collection_t *)db_state.collection.reservation,
+                        query, update, &error);
+                bson_destroy(query);
+                bson_destroy(update);
+                ogs_error("[ocs] release_reservation: legacy plan without "
+                          "token is ambiguous, RECOVERY_REQUIRED "
+                          "imsi=%s session=%s token=%s",
+                        imsi, session_id, token);
+                ogs_thread_mutex_unlock(&ctx->db_lock);
+                return OGS_ERROR;
+            }
             ogs_warn("[ocs] release_reservation: plan present but token retired, "
                      "delta already applied imsi=%s session=%s token=%s",
                     imsi, session_id, token);
@@ -4754,11 +4930,25 @@ int ocs_db_release_active_reservation(const char *imsi,
     if (db_test_hook)
         db_test_hook("after-release-claim");
 
-    query = BCON_NEW(
-            "imsi", BCON_UTF8(imsi),
-            "settle_tokens", BCON_UTF8(token));
+    if (return_amount < 0) {
+        /*
+         * Overuse beyond the reservation: the return is an additional debit.
+         * Require the live availability to cover it so the balance can never
+         * go negative on a stale snapshot.
+         */
+        query = BCON_NEW(
+                "imsi", BCON_UTF8(imsi),
+                "settle_tokens", BCON_UTF8(token),
+                "data_available", "{", "$gte",
+                    BCON_INT64(-return_amount), "}");
+    } else {
+        query = BCON_NEW(
+                "imsi", BCON_UTF8(imsi),
+                "settle_tokens", BCON_UTF8(token));
+    }
     update = BCON_NEW(
             "$inc", "{",
+                "data_used", BCON_INT64(release_charge),
                 "data_available", BCON_INT64(return_amount),
                 "data_reserved", BCON_INT64(-reserved),
                 "version", BCON_INT64(1),
@@ -4779,6 +4969,35 @@ int ocs_db_release_active_reservation(const char *imsi,
         return OGS_ERROR;
     }
     if (matched == 0) {
+        bool token_left = false;
+
+        if (balance_token_present(imsi, token, &token_left) != OGS_OK) {
+            ogs_thread_mutex_unlock(&ctx->db_lock);
+            return OGS_ERROR;
+        }
+        if (token_left) {
+            /*
+             * The token is still present, so the delta did not apply: the
+             * availability guard for an overuse release rejected it. Do not
+             * finalise a reservation whose quota was never returned.
+             */
+            query = BCON_NEW("_id", BCON_OID(&resv_oid),
+                    "state", BCON_UTF8("active"));
+            update = BCON_NEW("$set", "{",
+                    "release_state", BCON_UTF8("recovery_required"),
+                    "updated_at", BCON_UTF8(timestamp), "}");
+            (void)ocs_db_update_one_count(
+                    (mongoc_collection_t *)db_state.collection.reservation,
+                    query, update, &error);
+            bson_destroy(query);
+            bson_destroy(update);
+            ogs_error("[ocs] release_reservation: delta predicate not "
+                      "satisfied, RECOVERY_REQUIRED imsi=%s session=%s "
+                      "token=%s return=%ld", imsi, session_id, token,
+                    (long)return_amount);
+            ogs_thread_mutex_unlock(&ctx->db_lock);
+            return OGS_ERROR;
+        }
         ogs_warn("[ocs] release_reservation: delta already applied "
                  "imsi=%s session=%s token=%s", imsi, session_id, token);
     }
@@ -4795,7 +5014,10 @@ release_finalise:
             "$set", "{",
                 "state", BCON_UTF8("released"),
                 "release_state", BCON_UTF8("released"),
-                "released_octets", BCON_INT64(return_amount),
+                "released_octets", BCON_INT64(return_amount > 0 ?
+                        return_amount : 0),
+                "settled_used_octets", BCON_INT64(release_charge),
+                "release_protocol", BCON_INT32(2),
                 "updated_at", BCON_UTF8(timestamp),
                 "closed_at", BCON_UTF8(timestamp),
             "}");

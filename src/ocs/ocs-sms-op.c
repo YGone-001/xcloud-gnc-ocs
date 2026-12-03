@@ -26,6 +26,8 @@
 #define SMS_OP_COLLECTION       "ocs_charging_operations"
 #define SMS_PENDING_FIELD       "sms_pending_debits"
 #define SMS_APPLIED_FIELD       "sms_applied_debits"
+#define SMS_CLAIMS_FIELD        "sms_claims"
+#define SMS_RECEIPT_FIELD       "sms_receipts"
 
 #define SET_HOW(v) do { if (how) *how = (v); } while (0)
 
@@ -508,13 +510,146 @@ int ocs_sms_op_begin(ocs_sms_op_t *op, ocs_sms_op_begin_t *how)
 }
 
 /*
- * Push the per-attempt claim token onto the balance before the delta.
+ * Claim the balance for exactly one owner.
  *
- * Exactly one claim exists per marker; a retry by the same owner is a no-op.
- * The token survives a crash between claim and debit, and the debit removes it
- * atomically with the charge, so a stale owner cannot re-enter the window.
+ * The claim lives in a single object inside the balance document, keyed by the
+ * operation id:
+ *
+ *     sms_claims.<op_id> = { token, lease_until, claimed_at }
+ *
+ * A $set on that key is an atomic replacement, so a newer generation taking
+ * over after lease expiry overwrites the previous token. An older owner that
+ * resumes later still requires its own token at the financial write and can no
+ * longer match. This is the property the previous array-of-markers model could
+ * not provide: two generations shared one token, so a resumed worker could
+ * consume the claim a newer worker had just recreated.
+ *
+ * Legacy operations may still carry a marker in sms_pending_debits; the debit
+ * selector accepts either form so an operation started by an older build stays
+ * completable.
  */
-static int claim_balance_debit(ocs_sms_op_t *op, const char *marker)
+static void claim_object_path(const char *op_id, char *out, size_t len)
+{
+    snprintf(out, len, SMS_CLAIMS_FIELD ".%s", op_id);
+}
+
+/* Read sms_claims.<op_id>.token without interpreting any other field. */
+static int balance_claim_token(const char *imsi, const char *op_id,
+        char *token, size_t len, bool *present)
+{
+    ocs_context_t *ctx = ocs_self();
+    mongoc_collection_t *coll =
+            (mongoc_collection_t *)ocs_db_get_balance_coll();
+    bson_t *query = NULL;
+    mongoc_cursor_t *cursor = NULL;
+    const bson_t *doc = NULL;
+    bson_iter_t iter;
+    bson_error_t error;
+    bool found = false;
+
+    token[0] = '\0';
+    *present = false;
+
+    query = BCON_NEW("imsi", BCON_UTF8(imsi));
+    ogs_thread_mutex_lock(&ctx->db_lock);
+    cursor = mongoc_collection_find_with_opts(coll, query, NULL, NULL);
+    if (mongoc_cursor_next(cursor, &doc)) {
+        found = true;
+        if (bson_iter_init_find(&iter, doc, SMS_CLAIMS_FIELD) &&
+            BSON_ITER_HOLDS_DOCUMENT(&iter)) {
+            const uint8_t *buf = NULL;
+            uint32_t blen = 0;
+            bson_t claims;
+
+            bson_iter_document(&iter, &blen, &buf);
+            bson_init_static(&claims, buf, blen);
+            if (bson_iter_init_find(&iter, &claims, op_id) &&
+                BSON_ITER_HOLDS_DOCUMENT(&iter)) {
+                const uint8_t *cbuf = NULL;
+                uint32_t clen = 0;
+                bson_t claim;
+
+                bson_iter_document(&iter, &clen, &cbuf);
+                bson_init_static(&claim, cbuf, clen);
+                if (bson_iter_init_find(&iter, &claim, "token") &&
+                    BSON_ITER_HOLDS_UTF8(&iter)) {
+                    ogs_cpystrn(token, bson_iter_utf8(&iter, NULL), len);
+                    *present = true;
+                }
+                bson_destroy(&claim);
+            }
+            bson_destroy(&claims);
+        }
+    }
+    if (mongoc_cursor_error(cursor, &error)) {
+        ogs_error("[sms-op] claim read failed imsi=%s error=%s",
+                imsi, error.message);
+        mongoc_cursor_destroy(cursor);
+        bson_destroy(query);
+        ogs_thread_mutex_unlock(&ctx->db_lock);
+        return OGS_ERROR;
+    }
+    mongoc_cursor_destroy(cursor);
+    bson_destroy(query);
+    ogs_thread_mutex_unlock(&ctx->db_lock);
+
+    return found ? OGS_OK : OGS_ERROR;
+}
+
+/* Read sms_receipts.<op_id>: the token of the applied financial mutation. */
+static int balance_receipt_token(const char *imsi, const char *op_id,
+        char *token, size_t len, bool *present)
+{
+    ocs_context_t *ctx = ocs_self();
+    mongoc_collection_t *coll =
+            (mongoc_collection_t *)ocs_db_get_balance_coll();
+    bson_t *query = NULL;
+    mongoc_cursor_t *cursor = NULL;
+    const bson_t *doc = NULL;
+    bson_iter_t iter;
+    bson_error_t error;
+    bool found = false;
+
+    token[0] = '\0';
+    *present = false;
+
+    query = BCON_NEW("imsi", BCON_UTF8(imsi));
+    ogs_thread_mutex_lock(&ctx->db_lock);
+    cursor = mongoc_collection_find_with_opts(coll, query, NULL, NULL);
+    if (mongoc_cursor_next(cursor, &doc)) {
+        found = true;
+        if (bson_iter_init_find(&iter, doc, SMS_RECEIPT_FIELD) &&
+            BSON_ITER_HOLDS_DOCUMENT(&iter)) {
+            const uint8_t *buf = NULL;
+            uint32_t blen = 0;
+            bson_t receipts;
+
+            bson_iter_document(&iter, &blen, &buf);
+            bson_init_static(&receipts, buf, blen);
+            if (bson_iter_init_find(&iter, &receipts, op_id) &&
+                BSON_ITER_HOLDS_UTF8(&iter)) {
+                ogs_cpystrn(token, bson_iter_utf8(&iter, NULL), len);
+                *present = true;
+            }
+            bson_destroy(&receipts);
+        }
+    }
+    if (mongoc_cursor_error(cursor, &error)) {
+        ogs_error("[sms-op] receipt read failed imsi=%s error=%s",
+                imsi, error.message);
+        mongoc_cursor_destroy(cursor);
+        bson_destroy(query);
+        ogs_thread_mutex_unlock(&ctx->db_lock);
+        return OGS_ERROR;
+    }
+    mongoc_cursor_destroy(cursor);
+    bson_destroy(query);
+    ogs_thread_mutex_unlock(&ctx->db_lock);
+    return found ? OGS_OK : OGS_ERROR;
+}
+
+static int claim_balance_debit(ocs_sms_op_t *op, const char *marker,
+        int takeover)
 {
     ocs_context_t *ctx = ocs_self();
     mongoc_collection_t *coll =
@@ -523,19 +658,60 @@ static int claim_balance_debit(ocs_sms_op_t *op, const char *marker)
     bson_t *update = NULL;
     bson_error_t error;
     char timestamp[32];
+    char lease_until[32];
+    char path[128];
+    char token_path[160];
+    char lease_path[160];
+    char receipt_path[160];
+    time_t deadline;
+    struct tm tm;
     int matched;
+    char held[OCS_SMS_OP_MARKER_LEN];
     bool present = false;
 
     iso8601_now(timestamp, sizeof(timestamp));
+    deadline = time(NULL) + OCS_SMS_DEBIT_LEASE_SEC;
+    gmtime_r(&deadline, &tm);
+    strftime(lease_until, sizeof(lease_until), "%Y-%m-%dT%H:%M:%SZ", &tm);
 
-    query = BCON_NEW(
-            "imsi", BCON_UTF8(op->imsi),
-            SMS_PENDING_FIELD, "{", "$ne", BCON_UTF8(marker), "}");
+    claim_object_path(op->id, path, sizeof(path));
+    snprintf(token_path, sizeof(token_path), "%s.token", path);
+    snprintf(lease_path, sizeof(lease_path), "%s.lease_until", path);
+    snprintf(receipt_path, sizeof(receipt_path), SMS_RECEIPT_FIELD ".%s",
+            op->id);
+
+    /*
+     * Acquire only when no claim exists, the held lease has expired, or the
+     * claim is already ours. The applied check stops a completed operation
+     * from creating a fresh executable claim.
+     */
+    if (takeover) {
+        /*
+         * The caller just won the ledger takeover, so the previous owner's
+         * claim is revoked immediately instead of waiting for its balance
+         * lease. Only the receipt of an already-applied charge still blocks.
+         */
+        query = BCON_NEW(
+                "imsi", BCON_UTF8(op->imsi),
+                receipt_path, "{", "$exists", BCON_BOOL(false), "}");
+    } else {
+        query = BCON_NEW(
+                "imsi", BCON_UTF8(op->imsi),
+                "$or", "[",
+                    "{", path, "{", "$exists", BCON_BOOL(false), "}", "}",
+                    "{", lease_path, "{", "$lt", BCON_UTF8(timestamp), "}", "}",
+                    "{", token_path, BCON_UTF8(marker), "}",
+                "]",
+                SMS_APPLIED_FIELD, "{", "$ne", BCON_UTF8(marker), "}",
+                receipt_path, "{", "$exists", BCON_BOOL(false), "}");
+    }
     update = BCON_NEW(
-            "$push", "{",
-                SMS_PENDING_FIELD, BCON_UTF8(marker),
-            "}",
             "$set", "{",
+                path, "{",
+                    "token", BCON_UTF8(marker),
+                    "lease_until", BCON_UTF8(lease_until),
+                    "claimed_at", BCON_UTF8(timestamp),
+                "}",
                 "updated_at", BCON_UTF8(timestamp),
             "}");
 
@@ -553,13 +729,70 @@ static int claim_balance_debit(ocs_sms_op_t *op, const char *marker)
     if (matched == 1)
         return OGS_OK;
 
-    if (marker_in(op->imsi, SMS_PENDING_FIELD, marker, &present) != OGS_OK)
+    /*
+     * The claim belongs to another owner (newer generation or a legacy
+     * marker). Never replace or delete it: report the loss instead.
+     */
+    if (balance_claim_token(op->imsi, op->id, held, sizeof(held),
+                &present) != OGS_OK)
         return OGS_ERROR;
-    if (present)
-        return OGS_OK;      /* already claimed by this attempt */
+    if (present && !strcmp(held, marker))
+        return OGS_OK;
+    if (present) {
+        ogs_warn("[sms-op] claim held by a newer owner id=%s held=%s ours=%s",
+                op->id, held, marker);
+        return OCS_DB_DEBIT_OWNERSHIP_LOST;
+    }
+    {
+        char receipt[OCS_SMS_OP_MARKER_LEN];
+        bool charged = false;
 
-    ogs_error("[sms-op] claim not applied and marker absent id=%s", op->id);
+        if (balance_receipt_token(op->imsi, op->id, receipt,
+                    sizeof(receipt), &charged) != OGS_OK)
+            return OGS_ERROR;
+        if (charged) {
+            /*
+             * The operation already has an applied charge, possibly from an
+             * older generation. Let the caller finish (usage + terminal
+             * state) instead of failing the request forever.
+             */
+            ogs_info("[sms-op] operation already charged id=%s receipt=%s "
+                     "ours=%s", op->id, receipt, marker);
+            return OGS_OK;
+        }
+    }
+    ogs_error("[sms-op] claim not applied and absent id=%s marker=%s",
+            op->id, marker);
     return OGS_ERROR;
+}
+
+/* Withdraw only our own claim; never touch a newer owner's token. */
+static void withdraw_claim(const char *imsi, const char *op_id,
+        const char *marker)
+{
+    ocs_context_t *ctx = ocs_self();
+    mongoc_collection_t *coll =
+            (mongoc_collection_t *)ocs_db_get_balance_coll();
+    char path[128];
+    char token_path[160];
+    bson_t *query = NULL;
+    bson_t *update = NULL;
+    bson_error_t error;
+
+    claim_object_path(op_id, path, sizeof(path));
+    snprintf(token_path, sizeof(token_path), "%s.token", path);
+
+    query = BCON_NEW("imsi", BCON_UTF8(imsi),
+            token_path, BCON_UTF8(marker));
+    update = BCON_NEW(
+            "$unset", "{", path, "" , "}",
+            "$pull", "{", SMS_PENDING_FIELD, BCON_UTF8(marker), "}");
+
+    ogs_thread_mutex_lock(&ctx->db_lock);
+    (void)ocs_db_update_one_count(coll, query, update, &error);
+    ogs_thread_mutex_unlock(&ctx->db_lock);
+    bson_destroy(query);
+    bson_destroy(update);
 }
 
 /* Apply the balance delta; only ever called by the ownership winner. */
@@ -572,29 +805,46 @@ static int apply_balance_debit(ocs_sms_op_t *op, const char *marker)
     bson_t *update = NULL;
     bson_error_t error;
     char timestamp[32];
+    char path[128];
+    char token_path[160];
+    char receipt_path[160];
     int matched;
     bool pending = false;
     bool applied = false;
+    char held[OCS_SMS_OP_MARKER_LEN];
 
     iso8601_now(timestamp, sizeof(timestamp));
+    claim_object_path(op->id, path, sizeof(path));
+    snprintf(token_path, sizeof(token_path), "%s.token", path);
+    snprintf(receipt_path, sizeof(receipt_path), SMS_RECEIPT_FIELD ".%s",
+            op->id);
 
     /*
-     * Presence-based fence. The claim pushed by ocs_sms_op_claim_debit() must
-     * still be present: after a takeover debits and retires it, a stale owner
-     * no longer matches and cannot charge again.
+     * The financial write requires the exact authorization token. A newer
+     * owner's claim has a different token, so a resumed older worker matches
+     * nothing. The legacy pending array is accepted for operations that were
+     * already in flight before the keyed claim existed.
      */
     query = BCON_NEW(
             "imsi", BCON_UTF8(op->imsi),
             "sms_available", "{", "$gte", BCON_INT64(op->count), "}",
-            SMS_PENDING_FIELD, BCON_UTF8(marker),
-            SMS_APPLIED_FIELD, "{", "$ne", BCON_UTF8(marker), "}");
+            SMS_APPLIED_FIELD, "{", "$ne", BCON_UTF8(marker), "}",
+            receipt_path, "{", "$exists", BCON_BOOL(false), "}",
+            "$or", "[",
+                "{", token_path, BCON_UTF8(marker), "}",
+                "{", SMS_PENDING_FIELD, BCON_UTF8(marker), "}",
+            "]");
     update = BCON_NEW(
-            "$inc", "{\"",
+            "$inc", "{",
                 "sms_used", BCON_INT64(op->count),
                 "sms_available", BCON_INT64(-op->count),
             "}",
-            "$set", "{\"",
+            "$set", "{",
+                receipt_path, BCON_UTF8(marker),
                 "updated_at", BCON_UTF8(timestamp),
+            "}",
+            "$unset", "{",
+                path, "",
             "}",
             "$pull", "{",
                 SMS_PENDING_FIELD, BCON_UTF8(marker),
@@ -616,6 +866,21 @@ static int apply_balance_debit(ocs_sms_op_t *op, const char *marker)
     }
 
     if (matched == 0) {
+        {
+            char receipt[OCS_SMS_OP_MARKER_LEN];
+            bool charged = false;
+
+            if (balance_receipt_token(op->imsi, op->id, receipt,
+                        sizeof(receipt), &charged) != OGS_OK)
+                return OGS_ERROR;
+            if (charged) {
+                ogs_info("[sms-op] operation already charged id=%s "
+                         "receipt=%s ours=%s", op->id, receipt, marker);
+                op->state = OCS_SMS_OP_DEBITED;
+                return OGS_OK;
+            }
+        }
+
         if (marker_in(op->imsi, SMS_APPLIED_FIELD, marker, &applied) != OGS_OK)
             return OGS_ERROR;
         if (applied) {
@@ -624,6 +889,20 @@ static int apply_balance_debit(ocs_sms_op_t *op, const char *marker)
             return OGS_OK;
         }
 
+        /*
+         * Still our claim but the quota precondition failed: a real
+         * insufficient-balance outcome, not an ownership loss.
+         */
+        held[0] = '\0';
+        pending = false;
+        if (balance_claim_token(op->imsi, op->id, held, sizeof(held),
+                    &pending) != OGS_OK)
+            return OGS_ERROR;
+        if (pending && !strcmp(held, marker)) {
+            ogs_warn("[sms-op] insufficient quota id=%s imsi=%s count=%ld",
+                    op->id, op->imsi, (long)op->count);
+            return OCS_DB_DEBIT_INSUFFICIENT;
+        }
         if (marker_in(op->imsi, SMS_PENDING_FIELD, marker, &pending) != OGS_OK)
             return OGS_ERROR;
         if (pending) {
@@ -632,7 +911,7 @@ static int apply_balance_debit(ocs_sms_op_t *op, const char *marker)
             return OCS_DB_DEBIT_INSUFFICIENT;
         }
 
-        /* The claim is gone: another owner completed this operation. */
+        /* The token is gone: another owner completed this operation. */
         ocs_sms_op_state_t state = OCS_SMS_OP_UNKNOWN;
         int64_t attempts = 0;
         if (op_read(op->id, &state, &attempts, NULL, 0) &&
@@ -648,25 +927,6 @@ static int apply_balance_debit(ocs_sms_op_t *op, const char *marker)
     return OGS_OK;
 }
 
-/* Remove a claim token that will never be applied (insufficient quota). */
-static void release_claim(const char *imsi, const char *marker)
-{
-    ocs_context_t *ctx = ocs_self();
-    mongoc_collection_t *coll =
-            (mongoc_collection_t *)ocs_db_get_balance_coll();
-    bson_t *query = BCON_NEW("imsi", BCON_UTF8(imsi),
-            SMS_PENDING_FIELD, BCON_UTF8(marker));
-    bson_t *update = BCON_NEW("$pull", "{", SMS_PENDING_FIELD,
-            BCON_UTF8(marker), "}");
-    bson_error_t error;
-
-    ogs_thread_mutex_lock(&ctx->db_lock);
-    (void)ocs_db_update_one_count(coll, query, update, &error);
-    ogs_thread_mutex_unlock(&ctx->db_lock);
-    bson_destroy(query);
-    bson_destroy(update);
-}
-
 int ocs_sms_op_apply_debit(ocs_sms_op_t *op)
 {
     char marker[OCS_SMS_OP_MARKER_LEN];
@@ -675,6 +935,7 @@ int ocs_sms_op_apply_debit(ocs_sms_op_t *op)
     char started_at[32] = "";
     int matched;
     int rc;
+    int takeover = 0;
 
     if (!op || !op->id[0]) return OGS_ERROR;
 
@@ -727,15 +988,25 @@ int ocs_sms_op_apply_debit(ocs_sms_op_t *op)
                 started = timegm(&tm);
 
             if (started > 0 && (now - started) >= OCS_SMS_DEBIT_LEASE_SEC) {
+                /*
+                 * Advance the generation while taking the lease over. Each
+                 * acquisition therefore owns a distinct token; the keyed
+                 * balance claim is replaced atomically when the new owner
+                 * claims, which revokes the previous owner's authorization.
+                 */
                 matched = op_cas(op->id, "DEBITING", op->attempts,
-                        "DEBITING", op->attempts, 1,
+                        "DEBITING", op->attempts + 1, 1,
                         "debiting", "lease_stolen");
                 if (matched < 0) return OGS_ERROR;
                 if (matched == 0) {
                     ogs_error("[sms-op] lease steal lost id=%s", op->id);
                     return OGS_ERROR;
                 }
-                ogs_warn("[sms-op] stole expired debit lease id=%s", op->id);
+                op->attempts++;
+                takeover = 1;
+                ocs_sms_op_make_marker(op, marker);
+                ogs_warn("[sms-op] stole expired debit lease id=%s gen=%ld",
+                        op->id, (long)op->attempts);
                 goto owner;
             }
             ogs_error("[sms-op] debit already in progress id=%s gen=%ld",
@@ -753,7 +1024,7 @@ owner:
     if (sms_test_hook)
         sms_test_hook("before-claim");
 
-    rc = claim_balance_debit(op, marker);
+    rc = claim_balance_debit(op, marker, takeover);
     if (rc != OGS_OK)
         return rc;
 
@@ -769,18 +1040,18 @@ owner:
         int64_t gen = 0;
 
         if (!op_read(op->id, &st, &gen, NULL, 0)) {
-            release_claim(op->imsi, marker);
+            withdraw_claim(op->imsi, op->id, marker);
             return OGS_ERROR;
         }
         if (st == OCS_SMS_OP_COMPLETE) {
-            release_claim(op->imsi, marker);
+            withdraw_claim(op->imsi, op->id, marker);
             op->state = st;
             ogs_info("[sms-op] claim withdrawn, operation complete id=%s",
                     op->id);
             return OCS_DB_DEBIT_ALREADY_COMPLETE;
         }
         if (st != OCS_SMS_OP_DEBITING || gen != op->attempts) {
-            release_claim(op->imsi, marker);
+            withdraw_claim(op->imsi, op->id, marker);
             ogs_error("[sms-op] claim withdrawn id=%s state=%s gen=%ld/%ld",
                     op->id, ocs_sms_op_state_name(st), (long)gen,
                     (long)op->attempts);
@@ -796,7 +1067,7 @@ owner:
         /* An insufficient-quota claim was never applied: drop it so the
          * operation can be rejected or retried without a stale token. */
         if (rc == OCS_DB_DEBIT_INSUFFICIENT)
-            release_claim(op->imsi, marker);
+            withdraw_claim(op->imsi, op->id, marker);
         /* Release the fence so a later retry can own the debit again. */
         (void)op_cas(op->id, "DEBITING", op->attempts, "REGISTERED",
                 op->attempts, 0, "no_charge",
@@ -891,9 +1162,15 @@ static int finish_complete(ocs_sms_op_t *op)
 
     /* Only now is it safe to retire the marker. */
     ocs_sms_op_make_marker(op, marker);
-    query = BCON_NEW("imsi", BCON_UTF8(op->imsi));
-    update = BCON_NEW("$pull", "{", SMS_PENDING_FIELD, BCON_UTF8(marker),
-            SMS_APPLIED_FIELD, BCON_UTF8(marker), "}");
+    {
+        char path[128];
+
+        claim_object_path(op->id, path, sizeof(path));
+        query = BCON_NEW("imsi", BCON_UTF8(op->imsi));
+        update = BCON_NEW("$pull", "{", SMS_PENDING_FIELD, BCON_UTF8(marker),
+                SMS_APPLIED_FIELD, BCON_UTF8(marker), "}",
+                "$unset", "{", path, "", "}");
+    }
     ogs_thread_mutex_lock(&ctx->db_lock);
     matched = ocs_db_update_one_count(coll, query, update, &error);
     ogs_thread_mutex_unlock(&ctx->db_lock);
@@ -902,6 +1179,30 @@ static int finish_complete(ocs_sms_op_t *op)
     if (matched < 0)
         ogs_warn("[sms-op] marker cleanup failed id=%s error=%s",
                 op->id, error.message);
+
+    /*
+     * Retire the applied receipt only when it is ours. A receipt that belongs
+     * to a different generation is left in place: it still proves that charge
+     * was applied and must not be recycled by this worker.
+     */
+    {
+        char path[128];
+        char receipt_path[160];
+
+        snprintf(path, sizeof(path), SMS_RECEIPT_FIELD ".%s", op->id);
+        snprintf(receipt_path, sizeof(receipt_path), "%s", path);
+        query = BCON_NEW("imsi", BCON_UTF8(op->imsi),
+                receipt_path, BCON_UTF8(marker));
+        update = BCON_NEW("$unset", "{", path, "", "}");
+        ogs_thread_mutex_lock(&ctx->db_lock);
+        matched = ocs_db_update_one_count(coll, query, update, &error);
+        ogs_thread_mutex_unlock(&ctx->db_lock);
+        bson_destroy(query);
+        bson_destroy(update);
+        if (matched < 0)
+            ogs_warn("[sms-op] receipt cleanup failed id=%s error=%s",
+                    op->id, error.message);
+    }
 
     return OGS_OK;
 }
@@ -1081,15 +1382,29 @@ int ocs_sms_op_compensate(ocs_sms_op_t *op, const char *reason)
     op->state = OCS_SMS_OP_COMPENSATING;
 
     /*
+     * Remove our own pending claim before the refund. The cash delta needs an
+     * applied/legacy marker, so this only cleans the authorization token; a
+     * newer owner's token is left untouched.
+     */
+    withdraw_claim(op->imsi, op->id, marker);
+
+    /*
      * Refund bound to this generation's marker: a stale generation cannot
      * match, and $pull consumes the evidence so a repeat cannot refund twice.
      */
-    query = BCON_NEW(
-            "imsi", BCON_UTF8(op->imsi),
-            "$or", "[",
-                "{", SMS_APPLIED_FIELD, BCON_UTF8(marker), "}",
-                "{", SMS_PENDING_FIELD, BCON_UTF8(marker), "}",
-            "]");
+    {
+        char receipt_path[160];
+
+        snprintf(receipt_path, sizeof(receipt_path), SMS_RECEIPT_FIELD ".%s",
+                op->id);
+        query = BCON_NEW(
+                "imsi", BCON_UTF8(op->imsi),
+                "$or", "[",
+                    "{", SMS_APPLIED_FIELD, BCON_UTF8(marker), "}",
+                    "{", SMS_PENDING_FIELD, BCON_UTF8(marker), "}",
+                    "{", receipt_path, BCON_UTF8(marker), "}",
+                "]");
+    }
     update = BCON_NEW(
             "$inc", "{",
                 "sms_used", BCON_INT64(-op->count),
@@ -1127,6 +1442,20 @@ int ocs_sms_op_compensate(ocs_sms_op_t *op, const char *reason)
     } else {
         ogs_info("[sms-op] refunded id=%s marker=%s count=%ld reason=%s",
                 op->id, marker, (long)op->count, reason ? reason : "-");
+    }
+
+    {
+        char path[128];
+
+        snprintf(path, sizeof(path), SMS_RECEIPT_FIELD ".%s", op->id);
+        query = BCON_NEW("imsi", BCON_UTF8(op->imsi),
+                path, BCON_UTF8(marker));
+        update = BCON_NEW("$unset", "{", path, "", "}");
+        ogs_thread_mutex_lock(&ctx->db_lock);
+        (void)ocs_db_update_one_count(coll, query, update, &error);
+        ogs_thread_mutex_unlock(&ctx->db_lock);
+        bson_destroy(query);
+        bson_destroy(update);
     }
 
     matched = op_cas(op->id, "COMPENSATING", op->attempts, "COMPENSATED",
