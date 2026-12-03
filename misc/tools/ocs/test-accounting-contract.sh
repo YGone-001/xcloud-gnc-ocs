@@ -92,16 +92,53 @@ read -r U R A T <<<"$(bal 999000000000961)"
 assert_eq "legacy ambiguity leaves the balance untouched" "0 1000 9000" "$U $R $A"
 b1 999000000000961
 
-# B: legacy plan with the token still present -> apply once.
+# B: legacy plan with the token still present. At 95c9de0 the token meant
+# "delta applied"; at 5196bb8 it meant "claimed, not applied". Identical
+# records, opposite meanings: fail closed.
 seed_settle 1 ""
 "$HARNESS" settle-contract >/dev/null 2>&1
 read -r U R A T <<<"$(bal 999000000000961)"
-assert_eq "legacy plan with token applies its deltas" "100 0 9900" "$U $R $A"
-assert_eq "legacy plan reaches settled" settled "$(resv 'contract-gy;1' state)"
+assert_eq "legacy plan with token is not re-applied" "0 1000 9000" "$U $R $A"
+assert_eq "legacy plan with token is marked for review" recovery_required \
+    "$(resv 'contract-gy;1' settle_state)"
 b1 999000000000961
 "$HARNESS" settle-contract >/dev/null 2>&1
 read -r U R A T <<<"$(bal 999000000000961)"
-assert_eq "second settlement does not reapply" "100 0 9900" "$U $R $A"
+assert_eq "repeated legacy settlement never re-applies" "0 1000 9000" "$U $R $A"
+
+# B2: the applied-token implementation (95c9de0) with the delta already
+# applied and the reservation still active. Applying again would debit twice.
+seed_settle 1 ""
+m "db.ocs_balances.updateOne({imsi:'999000000000961'},{\$set:{
+    data_used:NumberLong(100), data_reserved:NumberLong(0),
+    data_available:NumberLong(9900)}});" >/dev/null 2>&1
+"$HARNESS" settle-contract >/dev/null 2>&1
+read -r U R A T <<<"$(bal 999000000000961)"
+assert_eq "applied-token legacy record is not charged twice" "100 0 9900" "$U $R $A"
+assert_eq "applied-token legacy record is marked for review" recovery_required \
+    "$(resv 'contract-gy;1' settle_state)"
+b1 999000000000961
+
+# B3: a settled reservation that still carries its token is terminal; a new
+# settlement finds nothing active and must not mutate the balance.
+m "
+    db.ocs_balances.deleteMany({imsi:'999000000000961'});
+    db.ocs_reservations.deleteMany({session_id:'contract-gy;1'});
+    db.ocs_balances.insertOne({imsi:'999000000000961',
+        data_total:NumberLong(10000), data_used:NumberLong(100),
+        data_reserved:NumberLong(0), data_available:NumberLong(9900),
+        settle_tokens:['aabbccddeeff001122334455']});
+    db.ocs_reservations.insertOne({session_id:'contract-gy;1',
+        imsi:'999000000000961', apn:'internet', state:'settled',
+        charging_type:'data_volume', reserved_octets:NumberLong(1000),
+        used_octets:NumberLong(100), settle_token:'aabbccddeeff001122334455',
+        settle_state:'settled', settle_protocol:NumberInt(2)});
+" >/dev/null 2>&1
+"$HARNESS" settle-contract >/dev/null 2>&1
+read -r U R A T <<<"$(bal 999000000000961)"
+assert_eq "terminal record with a residual token is untouched" "100 0 9900" "$U $R $A"
+assert_eq "terminal record keeps its token as evidence" 1 \
+    "$(m "print(db.ocs_balances.findOne({imsi:'999000000000961'}).settle_tokens.length)" | tr -d '\r')"
 
 # C: protocol-2 plan whose token was already retired -> finalise only.
 seed_settle 0 "\"settle_protocol\":NumberInt(2)"
@@ -211,6 +248,21 @@ assert_eq "legacy release plan without token needs review" recovery_required \
     "$(resv 'contract-rel;1' release_state)"
 read -r U R A T <<<"$(bal 999000000000962)"
 assert_eq "legacy release ambiguity keeps the balance" "0 1000 9000" "$U $R $A"
+b1 999000000000962
+
+# Legacy release plan whose token is still on the balance: under the claim
+# implementation it was never applied; under any applied-token variant it was.
+seed_release 200 0 10000
+m "db.ocs_reservations.updateOne({session_id:'contract-rel;1'},{\$set:{
+    release_token:'cccccccccccccccccccccccc', release_state:'pending',
+    release_return:NumberLong(800), release_used:NumberLong(200)}});
+   db.ocs_balances.updateOne({imsi:'999000000000962'},
+    {\$push:{settle_tokens:'cccccccccccccccccccccccc'}});" >/dev/null 2>&1
+"$HARNESS" release-contract >/dev/null 2>&1
+assert_eq "legacy release plan with token needs review" recovery_required \
+    "$(resv 'contract-rel;1' release_state)"
+read -r U R A T <<<"$(bal 999000000000962)"
+assert_eq "legacy release with token does not return quota again" "0 1000 9000" "$U $R $A"
 b1 999000000000962
 
 # Overuse greater than the remaining availability must fail closed.

@@ -1061,6 +1061,43 @@ static void scenario_sms_legacy_compensate(void)
     fflush(stdout);
 }
 
+
+/* ── Gy deterministic-token resurrection scenarios ──────────────────── */
+
+static void gy_resurrect_run(const char *p1, const char *p2)
+{
+    int64_t avail = 0;
+    int exhausted = 0;
+    int rc;
+
+    if (p1) {
+        blocking_points[0] = p1;
+        blocking_points[1] = p2;
+        blocking_point_count = p2 ? 2 : 1;
+        ocs_db_set_test_hook(blocking_hook_list);
+    }
+
+    rc = ocs_db_settle_active_reservation("999000000000965",
+            "resurrect-gy;1", "internet", 100, &avail, &exhausted);
+    printf("settle rc=%d available=%lld\n", rc, (long long)avail);
+    fflush(stdout);
+}
+
+static void scenario_gy_resurrect_delta(void)
+{
+    gy_resurrect_run("before-settle-delta", NULL);
+}
+
+static void scenario_gy_resurrect_installer(void)
+{
+    gy_resurrect_run("before-settle-claim", "before-settle-recheck");
+}
+
+static void scenario_gy_resurrect_competitor(void)
+{
+    gy_resurrect_run(NULL, NULL);
+}
+
 /* ── main ────────────────────────────────────────────────────────── */
 
 static int usage(void)
@@ -1112,6 +1149,9 @@ int main(int argc, char **argv)
                !strcmp(scenario, "release-contract") ||
                !strcmp(scenario, "sms-legacy-compensate") ||
                !strcmp(scenario, "reserve-contract") ||
+               !strcmp(scenario, "gy-resurrect-delta") ||
+               !strcmp(scenario, "gy-resurrect-installer") ||
+               !strcmp(scenario, "gy-resurrect-competitor") ||
                !strcmp(scenario, "release-delta-a") ||
                !strcmp(scenario, "release-delta-b") ||
                !strcmp(scenario, "settle-mutex") ||
@@ -1177,6 +1217,12 @@ int main(int argc, char **argv)
             scenario_release_contract();
         } else if (!strcmp(scenario, "sms-legacy-compensate")) {
             scenario_sms_legacy_compensate();
+        } else if (!strcmp(scenario, "gy-resurrect-delta")) {
+            scenario_gy_resurrect_delta();
+        } else if (!strcmp(scenario, "gy-resurrect-installer")) {
+            scenario_gy_resurrect_installer();
+        } else if (!strcmp(scenario, "gy-resurrect-competitor")) {
+            scenario_gy_resurrect_competitor();
         } else if (!strcmp(scenario, "reserve-contract")) {
             scenario_reserve_contract(argc > 2 ? argv[2] : "contract-res-a;1",
                     argc > 3 ? strtoll(argv[3], NULL, 10) : 600);
