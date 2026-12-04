@@ -19,6 +19,7 @@
 #include "ogs-dbi.h"
 #include "ocs-context.h"
 #include "ocs-db.h"
+#include "ocs-gy-service.h"
 
 static struct {
     bool initialized;
@@ -666,6 +667,8 @@ typedef struct {
     int rg_exact;
     int si_exact;
     int level;
+    int quota_present;
+    int validity_present;
 } ocs_tariff_candidate_t;
 
 static int ocs_tariff_rule_int(bson_iter_t *it, int64_t *out)
@@ -721,9 +724,13 @@ static void ocs_tariff_parse_rule(bson_iter_t *rules_iter, int index,
         } else if (!strcmp(key, "quota_per_grant")) {
             if (!ocs_tariff_rule_int(&child, &cand->rule.quota_per_grant))
                 *flags |= OCS_TARIFF_FLAG_INVALID_FIELD_TYPE;
+            else
+                cand->quota_present = 1;
         } else if (!strcmp(key, "validity_time")) {
             if (!ocs_tariff_rule_int(&child, &cand->rule.validity_time))
                 *flags |= OCS_TARIFF_FLAG_INVALID_FIELD_TYPE;
+            else
+                cand->validity_present = 1;
         } else if (!strcmp(key, "volume_threshold")) {
             if (!ocs_tariff_rule_int(&child,
                         &cand->rule.volume_threshold))
@@ -758,14 +765,27 @@ static void ocs_tariff_parse_rule(bson_iter_t *rules_iter, int index,
  * Eligibility and specificity. Returns 0 when the rule cannot charge this
  * request. level = 2 * (rating-group exact) + (service-identifier exact).
  */
-static int ocs_tariff_eligible(const ocs_tariff_candidate_t *cand,
-        int rating_group, int service_identifier)
+/*
+ * Identifiers are Unsigned32 on the wire. A persisted value outside that range
+ * cannot represent a protocol identifier: it is flagged as invalid and never
+ * becomes a generic default.
+ */
+static int ocs_tariff_rule_id_valid(int64_t value)
 {
-    if (rating_group > 0) {
+    return value >= 0 && value <= (int64_t)UINT32_MAX;
+}
+
+static int ocs_tariff_eligible(ocs_tariff_candidate_t *cand,
+        int64_t rating_group, int rg_present,
+        int64_t service_identifier, int si_present)
+{
+    if (rg_present) {
+        if (!ocs_tariff_rule_id_valid(cand->rule.rating_group))
+            return 0;
         if (cand->rule.rating_group == rating_group)
-            ((ocs_tariff_candidate_t *)cand)->rg_exact = 1;
-        else if (cand->rule.rating_group == 0)
-            ((ocs_tariff_candidate_t *)cand)->rg_exact = 0;
+            cand->rg_exact = 1;
+        else if (cand->rule.rating_group == 0 && rating_group != 0)
+            cand->rg_exact = 0;
         else
             return 0;
     } else {
@@ -773,11 +793,14 @@ static int ocs_tariff_eligible(const ocs_tariff_candidate_t *cand,
             return 0;
     }
 
-    if (service_identifier > 0) {
+    if (si_present) {
+        if (!ocs_tariff_rule_id_valid(cand->rule.service_identifier))
+            return 0;
         if (cand->rule.service_identifier == service_identifier)
-            ((ocs_tariff_candidate_t *)cand)->si_exact = 1;
-        else if (cand->rule.service_identifier == 0)
-            ((ocs_tariff_candidate_t *)cand)->si_exact = 0;
+            cand->si_exact = 1;
+        else if (cand->rule.service_identifier == 0 &&
+                 service_identifier != 0)
+            cand->si_exact = 0;
         else
             return 0;
     } else {
@@ -785,8 +808,7 @@ static int ocs_tariff_eligible(const ocs_tariff_candidate_t *cand,
             return 0;
     }
 
-    ((ocs_tariff_candidate_t *)cand)->level =
-            cand->rg_exact * 2 + cand->si_exact;
+    cand->level = cand->rg_exact * 2 + cand->si_exact;
     return 1;
 }
 
@@ -801,9 +823,10 @@ static int ocs_tariff_same_decision(const ocs_db_tariff_rule_t *a,
            a->volume_threshold == b->volume_threshold;
 }
 
-ocs_tariff_select_status_t ocs_db_select_tariff_rule(
+static ocs_tariff_select_status_t ocs_tariff_select(
         const char *plan_id, const char *apn,
-        int rating_group, int service_identifier,
+        int64_t rating_group, int rg_present,
+        int64_t service_identifier, int si_present,
         ocs_db_tariff_rule_t *rule,
         ocs_db_tariff_decision_t *decision)
 {
@@ -840,6 +863,8 @@ ocs_tariff_select_status_t ocs_db_select_tariff_rule(
         ogs_cpystrn(decision->apn, apn, sizeof(decision->apn));
         decision->rating_group = rating_group;
         decision->service_identifier = service_identifier;
+        decision->rg_present = rg_present;
+        decision->si_present = si_present;
     }
 
     query = BCON_NEW("plan_id", BCON_UTF8(plan_id));
@@ -895,7 +920,8 @@ ocs_tariff_select_status_t ocs_db_select_tariff_rule(
             continue;
         if (!cand.rule.apn[0])
             continue;
-        if (!ocs_tariff_eligible(&cand, rating_group, service_identifier))
+        if (!ocs_tariff_eligible(&cand, rating_group, rg_present,
+                    service_identifier, si_present))
             continue;
 
         eligible++;
@@ -977,6 +1003,8 @@ ocs_tariff_select_status_t ocs_db_select_tariff_rule(
         ogs_cpystrn(decision->unit, best.rule.unit,
                 sizeof(decision->unit));
         decision->quota_per_grant = best.rule.quota_per_grant;
+        decision->rule_quota_present = best.quota_present;
+        decision->rule_validity_present = best.validity_present;
         ogs_cpystrn(decision->reason,
                 (flags & (OCS_TARIFF_FLAG_MISSING_RULE_ID |
                           OCS_TARIFF_FLAG_DUPLICATE_RULE_ID |
@@ -996,6 +1024,31 @@ done:
     bson_destroy(opts);
     ogs_thread_mutex_unlock(&ctx->db_lock);
     return status;
+}
+
+ocs_tariff_select_status_t ocs_db_select_tariff_rule(
+        const char *plan_id, const char *apn,
+        int rating_group, int service_identifier,
+        ocs_db_tariff_rule_t *rule,
+        ocs_db_tariff_decision_t *decision)
+{
+    return ocs_tariff_select(plan_id, apn,
+            (int64_t)rating_group, rating_group > 0,
+            (int64_t)service_identifier, service_identifier > 0,
+            rule, decision);
+}
+
+ocs_tariff_select_status_t ocs_db_select_tariff_rule_u32(
+        const char *plan_id, const char *apn,
+        uint32_t rating_group, bool rating_group_present,
+        uint32_t service_identifier, bool service_identifier_present,
+        ocs_db_tariff_rule_t *rule,
+        ocs_db_tariff_decision_t *decision)
+{
+    return ocs_tariff_select(plan_id, apn,
+            (int64_t)rating_group, rating_group_present ? 1 : 0,
+            (int64_t)service_identifier, service_identifier_present ? 1 : 0,
+            rule, decision);
 }
 
 int ocs_db_find_tariff_rule(const char *plan_id, const char *apn,
@@ -1261,8 +1314,8 @@ int ocs_db_insert_session(const char *session_id, const char *imsi,
             "cc_request_number", BCON_INT32(cc_request_number),
             "granted_total", BCON_INT64((int64_t)granted_octets),
             "used_total", BCON_INT64(0),
-            "rating_group", BCON_INT64(rating_group),
-            "service_identifier", BCON_INT64(service_identifier),
+            "rating_group", BCON_INT64((int64_t)rating_group),
+            "service_identifier", BCON_INT64((int64_t)service_identifier),
             "tariff_rule_id", BCON_UTF8(tariff_rule_id ? tariff_rule_id : ""),
             "started_at", BCON_UTF8(timestamp),
             "last_update_at", BCON_UTF8(timestamp));
@@ -3517,15 +3570,19 @@ int ocs_db_find_ro_reservation(const char *session_id,
  * Reserve quota: move grant_octets from data_available to data_reserved.
  * Creates a new reservation document with state=active.
  */
-int ocs_db_reserve_quota(const char *session_id, const char *imsi,
-        const char *apn, const char *grant_cc_request_type,
-        int grant_cc_request_number,
+int ocs_db_reserve_quota_service(const char *session_id, const char *imsi,
+        const char *apn,
+        uint32_t rating_group, int rating_group_present,
+        uint32_t service_identifier, int service_identifier_present,
+        const char *grant_cc_request_type, int grant_cc_request_number,
         int64_t grant_octets, int result_code, int32_t validity_time,
         int final_unit, int final_unit_action,
         int64_t *before_available, int64_t *after_available,
-        int rating_group, int service_identifier, const char *tariff_rule_id,
-        int64_t *reserved_out)
+        const char *tariff_rule_id, int64_t *reserved_out)
 {
+    ocs_gy_service_id_t service;
+    char service_key[OCS_GY_SERVICE_KEY_LEN];
+
     ocs_context_t *ctx = ocs_self();
     bson_t *query = NULL;
     bson_t *update = NULL;
@@ -3655,11 +3712,34 @@ int ocs_db_reserve_quota(const char *session_id, const char *imsi,
     /* NOTE: db_lock held across balance update + reservation insert
      * to prevent concurrent CCR-I from double-reserving. */
 
+    ocs_gy_service_id_set(&service, apn, rating_group,
+            rating_group_present ? true : false, service_identifier,
+            service_identifier_present ? true : false);
+    if (ocs_gy_service_id_key(&service, service_key,
+                sizeof(service_key)) != 0) {
+        ogs_error("[ocs] reserve_quota: service identity too long "
+                  "session=%s", session_id);
+        /* Roll the balance reservation back before failing. */
+        query = BCON_NEW("imsi", BCON_UTF8(imsi));
+        update = BCON_NEW("$inc", "{",
+                "data_reserved", BCON_INT64(-actual_grant),
+                "data_available", BCON_INT64(actual_grant),
+                "version", BCON_INT64(1), "}");
+        (void)ocs_db_update_one_count(
+                (mongoc_collection_t *)db_state.collection.balance,
+                query, update, &error);
+        bson_destroy(query);
+        bson_destroy(update);
+        ogs_thread_mutex_unlock(&ctx->db_lock);
+        return OGS_ERROR;
+    }
+
     /* Insert reservation document */
     doc = BCON_NEW(
             "session_id", BCON_UTF8(session_id),
             "imsi", BCON_UTF8(imsi),
             "apn", BCON_UTF8(apn),
+            "service_key", BCON_UTF8(service_key),
             "charging_type", BCON_UTF8("data_volume"),
             "grant_cc_request_type", BCON_UTF8(grant_cc_request_type),
             "grant_cc_request_number", BCON_INT32(grant_cc_request_number),
@@ -3762,6 +3842,98 @@ int ocs_db_reserve_quota(const char *session_id, const char *imsi,
             final_unit ? "true" : "false");
 
     return OCS_DB_INSERT_OK;
+}
+
+/*
+ * Compatibility wrapper: the legacy signature has no presence flags, so a
+ * non-zero identifier is treated as present.
+ */
+int ocs_db_reserve_quota(const char *session_id, const char *imsi,
+        const char *apn, const char *grant_cc_request_type,
+        int grant_cc_request_number,
+        int64_t grant_octets, int result_code, int32_t validity_time,
+        int final_unit, int final_unit_action,
+        int64_t *before_available, int64_t *after_available,
+        int rating_group, int service_identifier, const char *tariff_rule_id,
+        int64_t *reserved_out)
+{
+    return ocs_db_reserve_quota_service(session_id, imsi, apn,
+            rating_group > 0 ? (uint32_t)rating_group : 0,
+            rating_group > 0,
+            service_identifier > 0 ? (uint32_t)service_identifier : 0,
+            service_identifier > 0,
+            grant_cc_request_type, grant_cc_request_number,
+            grant_octets, result_code, validity_time,
+            final_unit, final_unit_action,
+            before_available, after_available, tariff_rule_id, reserved_out);
+}
+
+int ocs_db_find_active_reservation_by_service(const char *session_id,
+        const char *apn,
+        uint32_t rating_group, int rating_group_present,
+        uint32_t service_identifier, int service_identifier_present,
+        int64_t *reserved_octets, int64_t *used_octets)
+{
+    ocs_context_t *ctx = ocs_self();
+    ocs_gy_service_id_t service;
+    char service_key[OCS_GY_SERVICE_KEY_LEN];
+    bson_t *query = NULL;
+    bson_t *opts = NULL;
+    mongoc_cursor_t *cursor = NULL;
+    const bson_t *doc = NULL;
+    bson_iter_t iter;
+    bson_error_t error;
+    int found = 0;
+
+    if (!db_state.initialized) return OGS_ERROR;
+    if (!session_id || !apn) return OGS_ERROR;
+
+    ocs_gy_service_id_set(&service, apn, rating_group,
+            rating_group_present ? true : false, service_identifier,
+            service_identifier_present ? true : false);
+    if (ocs_gy_service_id_key(&service, service_key,
+                sizeof(service_key)) != 0)
+        return OGS_ERROR;
+
+    if (reserved_octets) *reserved_octets = 0;
+    if (used_octets) *used_octets = 0;
+
+    query = BCON_NEW(
+            "session_id", BCON_UTF8(session_id),
+            "service_key", BCON_UTF8(service_key),
+            "state", BCON_UTF8("active"));
+    opts = BCON_NEW(
+            "limit", BCON_INT64(1),
+            "sort", "{", "created_at", BCON_INT32(-1), "}");
+
+    ogs_thread_mutex_lock(&ctx->db_lock);
+    cursor = mongoc_collection_find_with_opts(
+            (mongoc_collection_t *)db_state.collection.reservation,
+            query, opts, NULL);
+
+    if (mongoc_cursor_next(cursor, &doc)) {
+        found = 1;
+        if (bson_iter_init_find(&iter, doc, "reserved_octets") &&
+            BSON_ITER_HOLDS_NUMBER(&iter) && reserved_octets)
+            *reserved_octets = bson_iter_as_int64(&iter);
+        if (bson_iter_init_find(&iter, doc, "used_octets") &&
+            BSON_ITER_HOLDS_NUMBER(&iter) && used_octets)
+            *used_octets = bson_iter_as_int64(&iter);
+    }
+    if (mongoc_cursor_error(cursor, &error)) {
+        ogs_error("[ocs] service reservation read failed: %s",
+                error.message);
+        mongoc_cursor_destroy(cursor);
+        bson_destroy(query);
+        bson_destroy(opts);
+        ogs_thread_mutex_unlock(&ctx->db_lock);
+        return OGS_ERROR;
+    }
+    mongoc_cursor_destroy(cursor);
+    bson_destroy(query);
+    bson_destroy(opts);
+    ogs_thread_mutex_unlock(&ctx->db_lock);
+    return found ? OGS_OK : OGS_ERROR;
 }
 
 /*

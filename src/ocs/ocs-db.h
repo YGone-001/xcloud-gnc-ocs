@@ -310,8 +310,10 @@ typedef struct ocs_db_tariff_decision_s {
     char reason[OCS_TARIFF_REASON_LEN];
     char plan_id[64];
     char apn[100];
-    int rating_group;          /* 0 = not present in the request */
-    int service_identifier;    /* 0 = not present in the request */
+    int64_t rating_group;      /* meaningful only when rg_present */
+    int64_t service_identifier;
+    int rg_present;
+    int si_present;
     char rule_id[64];
     int specificity;           /* 0..3: (rg exact)*2 + (si exact) */
     int priority;
@@ -321,6 +323,8 @@ typedef struct ocs_db_tariff_decision_s {
     int candidates_total;
     int candidates_eligible;
     int flags;
+    int rule_quota_present;      /* the rule configured quota_per_grant */
+    int rule_validity_present;   /* the rule configured validity_time */
     char conflict_rule_id[64];
 } ocs_db_tariff_decision_t;
 
@@ -347,6 +351,21 @@ typedef struct ocs_db_tariff_decision_s {
 ocs_tariff_select_status_t ocs_db_select_tariff_rule(
         const char *plan_id, const char *apn,
         int rating_group, int service_identifier,
+        ocs_db_tariff_rule_t *rule,
+        ocs_db_tariff_decision_t *decision);
+
+/*
+ * Presence-aware variant for Diameter identifiers (Unsigned32).
+ *
+ * An absent identifier and an explicitly encoded zero are distinct: a present
+ * zero matches only a rule whose identifier is exactly zero and is ranked as an
+ * exact match, while an absent identifier only accepts a generic rule at the
+ * lowest specificity. Neither is silently mapped to the other.
+ */
+ocs_tariff_select_status_t ocs_db_select_tariff_rule_u32(
+        const char *plan_id, const char *apn,
+        uint32_t rating_group, bool rating_group_present,
+        uint32_t service_identifier, bool service_identifier_present,
         ocs_db_tariff_rule_t *rule,
         ocs_db_tariff_decision_t *decision);
 
@@ -506,6 +525,35 @@ int ocs_db_reserve_quota(const char *session_id, const char *imsi,
         int64_t *before_available, int64_t *after_available,
         int rating_group, int service_identifier, const char *tariff_rule_id,
         int64_t *reserved_out);
+
+/*
+ * Service-aware reservation creation.
+ *
+ * The reservation stores a canonical service key derived from the APN and the
+ * presence/value of Rating-Group and Service-Identifier, so several active
+ * reservations can coexist in one Diameter session. Grant and balance handling
+ * is shared with ocs_db_reserve_quota(): this is the same accounting engine,
+ * addressed by service instead of session+APN.
+ */
+int ocs_db_reserve_quota_service(const char *session_id, const char *imsi,
+        const char *apn,
+        uint32_t rating_group, int rating_group_present,
+        uint32_t service_identifier, int service_identifier_present,
+        const char *grant_cc_request_type, int grant_cc_request_number,
+        int64_t grant_octets, int result_code, int32_t validity_time,
+        int final_unit, int final_unit_action,
+        int64_t *before_available, int64_t *after_available,
+        const char *tariff_rule_id, int64_t *reserved_out);
+
+/*
+ * Read the service-scoped active reservation (session + APN + service
+ * identity). Returns OGS_OK when found, OGS_ERROR otherwise.
+ */
+int ocs_db_find_active_reservation_by_service(const char *session_id,
+        const char *apn,
+        uint32_t rating_group, int rating_group_present,
+        uint32_t service_identifier, int service_identifier_present,
+        int64_t *reserved_octets, int64_t *used_octets);
 
 /*
  * Get the active reservation for a session + apn.
