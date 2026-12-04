@@ -4170,15 +4170,64 @@ int ocs_db_gy_outcome_finish(const char *request_id, uint32_t cca_result,
 
 static int ocs_settle_active_reservation(const char *imsi,
         const char *session_id, const char *apn, const char *service_key,
-        uint64_t used_octets, int64_t *new_available, int *exhausted);
+        const bson_oid_t *resv_id, uint64_t used_octets,
+        int64_t *new_available, int *exhausted);
 
 int ocs_db_settle_active_reservation(const char *imsi,
         const char *session_id, const char *apn,
         uint64_t used_octets,
         int64_t *new_available, int *exhausted)
 {
-    return ocs_settle_active_reservation(imsi, session_id, apn, NULL,
+    return ocs_settle_active_reservation(imsi, session_id, apn, NULL, NULL,
             used_octets, new_available, exhausted);
+}
+
+/*
+ * Locate an active reservation written before service_key existed, matching
+ * the service identity recorded on the document. Returns the number of
+ * matches; *oid receives the single match when count == 1.
+ */
+static int ocs_find_legacy_reservation(const char *session_id,
+        const char *apn, int64_t rating_group, int rg_present,
+        int64_t service_identifier, int si_present, bson_oid_t *oid)
+{
+    ocs_context_t *ctx = ocs_self();
+    bson_t *query = NULL;
+    mongoc_cursor_t *cursor = NULL;
+    const bson_t *doc = NULL;
+    bson_iter_t iter;
+    bson_error_t error;
+    int count = 0;
+
+    query = BCON_NEW(
+            "session_id", BCON_UTF8(session_id),
+            "apn", BCON_UTF8(apn),
+            "state", BCON_UTF8("active"),
+            "service_key", "{", "$exists", BCON_BOOL(false), "}",
+            "rating_group", BCON_INT64(rg_present ? rating_group : 0),
+            "service_identifier",
+                BCON_INT64(si_present ? service_identifier : 0));
+
+    ogs_thread_mutex_lock(&ctx->db_lock);
+    cursor = mongoc_collection_find_with_opts(
+            (mongoc_collection_t *)db_state.collection.reservation,
+            query, NULL, NULL);
+    while (mongoc_cursor_next(cursor, &doc)) {
+        count++;
+        if (count == 1 && oid &&
+            bson_iter_init_find(&iter, doc, "_id") &&
+            BSON_ITER_HOLDS_OID(&iter))
+            bson_oid_copy(bson_iter_oid(&iter), oid);
+    }
+    if (mongoc_cursor_error(cursor, &error)) {
+        ogs_error("[ocs] legacy reservation lookup failed: %s",
+                error.message);
+        count = -1;
+    }
+    mongoc_cursor_destroy(cursor);
+    bson_destroy(query);
+    ogs_thread_mutex_unlock(&ctx->db_lock);
+    return count;
 }
 
 int ocs_db_settle_active_reservation_by_service(const char *imsi,
@@ -4199,8 +4248,45 @@ int ocs_db_settle_active_reservation_by_service(const char *imsi,
                 sizeof(service_key)) != 0)
         return OCS_DB_SETTLE_ERROR;
 
-    return ocs_settle_active_reservation(imsi, session_id, apn, service_key,
-            used_octets, new_available, exhausted);
+    {
+        int rc = ocs_settle_active_reservation(imsi, session_id, apn,
+                service_key, NULL, used_octets, new_available, exhausted);
+
+        if (rc != OCS_DB_SETTLE_ALREADY_SETTLED)
+            return rc;
+
+        /*
+         * Legacy compatibility: reservations created before service_key
+         * existed have no identity key. Settle one only when exactly one
+         * active reservation remains for the session and APN; with several
+         * candidates the match is ambiguous and must not be guessed.
+         */
+        {
+            bson_oid_t legacy_oid;
+            int matches = ocs_find_legacy_reservation(session_id, apn,
+                    (int64_t)rating_group, rating_group_present,
+                    (int64_t)service_identifier,
+                    service_identifier_present, &legacy_oid);
+
+            if (matches < 0)
+                return OCS_DB_SETTLE_ERROR;
+            if (matches == 0)
+                return OCS_DB_SETTLE_ALREADY_SETTLED;
+            if (matches > 1) {
+                ogs_error("[ocs] ambiguous legacy reservations: "
+                          "imsi=%s session=%s apn=%s rg=%u si=%u matches=%d",
+                        imsi, session_id, apn, rating_group,
+                        service_identifier, matches);
+                return OCS_DB_SETTLE_ERROR;
+            }
+            ogs_warn("[ocs] settling legacy reservation without "
+                     "service_key: imsi=%s session=%s apn=%s",
+                    imsi, session_id, apn);
+            return ocs_settle_active_reservation(imsi, session_id, apn,
+                    NULL, &legacy_oid, used_octets, new_available,
+                    exhausted);
+        }
+    }
 }
 
 int ocs_db_find_active_reservation_by_service(const char *session_id,
@@ -4689,7 +4775,7 @@ void ocs_db_set_test_hook(ocs_db_test_hook_t hook)
 
 static int ocs_settle_active_reservation(const char *imsi,
         const char *session_id, const char *apn, const char *service_key,
-        uint64_t used_octets,
+        const bson_oid_t *resv_id, uint64_t used_octets,
         int64_t *new_available, int *exhausted)
 {
     ocs_context_t *ctx = ocs_self();
@@ -4739,7 +4825,11 @@ static int ocs_settle_active_reservation(const char *imsi,
 
 
     /* Step 1: Read active reservation, scoped to one service when given. */
-    if (service_key && service_key[0]) {
+    if (resv_id) {
+        query = BCON_NEW(
+                "_id", BCON_OID(resv_id),
+                "state", BCON_UTF8("active"));
+    } else if (service_key && service_key[0]) {
         query = BCON_NEW(
                 "session_id", BCON_UTF8(session_id),
                 "apn", BCON_UTF8(apn),

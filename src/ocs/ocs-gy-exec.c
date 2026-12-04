@@ -154,6 +154,7 @@ ocs_gy_exec_rc_t ocs_gy_execute_multi(const ocs_gy_request_t *req,
     int i;
     int all_done = 1;
     int resuming = 0;
+    int plan_ok = 1;
 
     if (!req || !imsi || !session_id || !apn || !outcome)
         return OCS_GY_EXEC_ERROR;
@@ -193,9 +194,15 @@ ocs_gy_exec_rc_t ocs_gy_execute_multi(const ocs_gy_request_t *req,
         return OCS_GY_EXEC_UNAVAILABLE;
     }
     if (ocs_db_find_tariff_plan(subscriber.plan_id, &plan) != OGS_OK) {
-        ogs_warn("[ocs] multi-service plan not found: imsi=%s plan=%s",
+        /*
+         * A missing plan must not block settlement of an existing grant:
+         * historical usage is settled from the reservation snapshot. Only
+         * new authorization is refused.
+         */
+        ogs_warn("[ocs] plan not found, settlement only: imsi=%s plan=%s",
                 imsi, subscriber.plan_id);
-        return OCS_GY_EXEC_UNAVAILABLE;
+        memset(&plan, 0, sizeof(plan));
+        plan_ok = 0;
     }
 
     memset(&pending, 0, sizeof(pending));
@@ -341,16 +348,33 @@ ocs_gy_exec_rc_t ocs_gy_execute_multi(const ocs_gy_request_t *req,
             continue;
         }
 
-        sel = ocs_db_select_tariff_rule_u32(subscriber.plan_id,
+        sel = plan_ok ? ocs_db_select_tariff_rule_u32(subscriber.plan_id,
                 g->service.apn, g->service.rating_group,
                 g->service.rating_group_present,
                 g->service.service_identifier,
-                g->service.service_identifier_present, &rule, &decision);
+                g->service.service_identifier_present, &rule, &decision) :
+                OCS_TARIFF_SELECT_NO_MATCH;
+        if (!plan_ok)
+            ogs_cpystrn(decision.reason, "plan_unavailable",
+                    sizeof(decision.reason));
         if (sel != OCS_TARIFF_SELECT_OK) {
-            row->result_code = 5012;
-            row->service_state = 3;
+            /*
+             * No rule for a new grant. On CCR-U/T the historical usage was
+             * already settled against the reservation above, so the request
+             * still succeeds: the service simply receives no further quota.
+             * A CCR-I has nothing to settle and is refused.
+             */
+            if (cc_request_type == 1) {
+                row->result_code = 5012;
+                row->service_state = 3;
+                all_done = 0;
+            } else {
+                row->result_code = 2001;
+                row->service_state = 2;
+                row->final_unit = 1;
+                row->final_unit_action = 0;
+            }
             row->granted_octets = 0;
-            all_done = 0;
             (void)ocs_db_gy_outcome_store_group(request_id, order[i], row);
             continue;
         }
@@ -359,6 +383,19 @@ ocs_gy_exec_rc_t ocs_gy_execute_multi(const ocs_gy_request_t *req,
         ogs_cpystrn(row->charging_type, rule.charging_type,
                 sizeof(row->charging_type));
         ogs_cpystrn(row->unit, rule.unit, sizeof(row->unit));
+
+        if (strcmp(rule.charging_type, "data_volume") != 0 &&
+            strcmp(rule.charging_type, "free") != 0) {
+            ogs_warn("[ocs] unsupported charging dimension: imsi=%s "
+                     "rule=%s charging_type=%s",
+                    imsi, rule.rule_id, rule.charging_type);
+            row->result_code = 5012;
+            row->service_state = 3;
+            row->granted_octets = 0;
+            all_done = 0;
+            (void)ocs_db_gy_outcome_store_group(request_id, order[i], row);
+            continue;
+        }
 
         policy = ocs_gy_resolve_grant(&plan, &rule,
                 decision.rule_quota_present ? true : false,
@@ -373,6 +410,28 @@ ocs_gy_exec_rc_t ocs_gy_execute_multi(const ocs_gy_request_t *req,
         }
 
         row->validity_time = policy.validity_time;
+
+        if (!strcmp(rule.charging_type, "free")) {
+            /* Free service: advertise the grant without reservation. */
+            row->granted_octets = policy.grant;
+            row->final_unit = 0;
+            row->final_unit_action = 0;
+            row->service_state = 2;
+            if (ocs_db_insert_usage_with_cca(session_id, imsi, apn,
+                        (int)cc_request_type, (int)cc_request_number,
+                        0, 0, 0, "free", 2001,
+                        (uint64_t)row->granted_octets,
+                        row->validity_time, 0, 0,
+                        (int)row->rating_group,
+                        (int)row->service_identifier,
+                        row->rule_id) != OGS_OK)
+                all_done = 0;
+            if (ocs_db_gy_outcome_store_group(request_id, order[i],
+                        row) != OGS_OK)
+                all_done = 0;
+            gy_exec_point("after-service-grant");
+            continue;
+        }
 
         if (policy.grant <= 0) {
             /* Explicit zero grant: no reservation, tell the peer to stop. */
@@ -427,7 +486,8 @@ ocs_gy_exec_rc_t ocs_gy_execute_multi(const ocs_gy_request_t *req,
             }
         }
 
-        if (ocs_db_insert_usage_with_cca(session_id, imsi, apn,
+        if (cc_request_type != 1 &&
+            ocs_db_insert_usage_with_cca(session_id, imsi, apn,
                     (int)cc_request_type, (int)cc_request_number,
                     0, 0, (uint64_t)row->used_octets,
                     row->charging_type[0] ? row->charging_type : "unknown",
@@ -441,6 +501,19 @@ ocs_gy_exec_rc_t ocs_gy_execute_multi(const ocs_gy_request_t *req,
                 OGS_OK)
             all_done = 0;
         gy_exec_point("after-service-grant");
+    }
+
+    if (cc_request_type == 1) {
+        int64_t total_granted = 0;
+
+        for (i = 0; i < req->count; i++)
+            total_granted += pending.groups[i].granted_octets;
+        (void)ocs_db_insert_session(session_id, imsi, apn,
+                (int)cc_request_number,
+                (uint64_t)(total_granted > 0 ? total_granted : 0),
+                (int)pending.groups[0].rating_group,
+                (int)pending.groups[0].service_identifier,
+                pending.groups[0].rule_id);
     }
 
     gy_exec_point("before-outcome-finish");

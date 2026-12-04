@@ -963,6 +963,18 @@ static int ocs_gy_ccr_cb(
             }
         }
 
+        for (i = 0; i < mreq.count; i++) {
+            if (mreq.groups[i].used_total > (uint64_t)INT64_MAX) {
+                ogs_error("[ocs] multi-service used units out of range: "
+                          "imsi=%s order=%d used=%llu",
+                        imsi[0] ? imsi : "unknown", i,
+                        (unsigned long long)mreq.groups[i].used_total);
+                return ocs_gy_send_error_cca(msg,
+                        "DIAMETER_INVALID_AVP_VALUE",
+                        cc_request_type, cc_request_number);
+            }
+        }
+
         if (refuse) {
             ogs_warn("[ocs] CCR service groups refused: imsi=%s apn=%s "
                      "session=%s cc_request_type=%u groups=%d reason=%s",
@@ -975,9 +987,28 @@ static int ocs_gy_ccr_cb(
                     cc_request_type, cc_request_number, &mreq, reason);
         }
 
-        if (mreq.total > 1) {
+        if (mreq.total >= 1) {
             ocs_db_gy_outcome_t outcome;
             ocs_gy_exec_rc_t erc;
+
+            /*
+             * Unified execution: one group is the one-element case of the
+             * canonical model, so every present MSCC set goes through the
+             * same settlement, grant, outcome and replay contract.
+             */
+            if (cc_request_type ==
+                    OGS_DIAM_GY_CC_REQUEST_TYPE_UPDATE_REQUEST && sid) {
+                char st[16] = "";
+
+                if (ocs_db_get_session_state((char *)sid, st, sizeof(st)) !=
+                        OGS_OK || strcmp(st, "active") != 0) {
+                    ogs_warn("[ocs] CCR-U session not active: "
+                             "session=%s state=%s", (char *)sid, st);
+                    return ocs_gy_send_error_cca(msg,
+                            "DIAMETER_UNABLE_TO_COMPLY",
+                            cc_request_type, cc_request_number);
+                }
+            }
 
             memset(&outcome, 0, sizeof(outcome));
             erc = ocs_gy_execute_multi(&mreq, imsi,
@@ -985,6 +1016,20 @@ static int ocs_gy_ccr_cb(
                     cc_request_number, &outcome);
 
             if (erc == OCS_GY_EXEC_OK || erc == OCS_GY_EXEC_REPLAY) {
+                if (cc_request_type ==
+                        OGS_DIAM_GY_CC_REQUEST_TYPE_TERMINATION_REQUEST &&
+                    sid) {
+                    (void)ocs_db_close_reservations_by_session(
+                            (char *)sid);
+                    if (ocs_db_close_session((char *)sid, 0) ==
+                            OCS_DB_CLOSE_ERROR) {
+                        ogs_error("[ocs] unified CCR-T close_session failed: "
+                                  "session=%s", (char *)sid);
+                        return ocs_gy_send_error_cca(msg,
+                                "DIAMETER_UNABLE_TO_COMPLY",
+                                cc_request_type, cc_request_number);
+                    }
+                }
                 return ocs_gy_send_cca_outcome(msg, sid, imsi, apn,
                         cc_request_type, cc_request_number, &outcome, NULL);
             }

@@ -492,7 +492,7 @@ expect_result rate-t-open I 2001
 mongosh_q "db.ocs_tariff_plans.deleteMany({plan_id:'plan_rate_t'});" \
     >/dev/null 2>&1
 peer_run rate-t-close 999000000000986 "rate-t;1" --skip-initial \
-    --terminate-used 300
+    --mscc "1001:1:1000:300"
 expect_result rate-t-close T 2001
 read -r USED RES AVAIL TOTAL <<<"$(balance 999000000000986)"
 assert_eq "D6: CCR-T settles without a selectable rule" 300 "$USED"
@@ -530,6 +530,9 @@ seed_exec() { # imsi sid plan rules total
 }
 
 resv_count() { mongosh_q "print(db.ocs_reservations.countDocuments({session_id:'$1'}))" | tr -d '\r'; }
+active_resv_count() { mongosh_q "
+    print(db.ocs_reservations.countDocuments({session_id:'$1',
+        state:'active'}));" | tr -d '\r'; }
 resv_sum() { mongosh_q "
     var r=db.ocs_reservations.aggregate([{\$match:{session_id:'$1',state:'active'}},
         {\$group:{_id:null,t:{\$sum:'\$reserved_octets'}}}]).toArray();
@@ -578,7 +581,8 @@ assert_eq "E1: CCR-T succeeded" 1 \
 read -r USED RES AVAIL TOTAL <<<"$(balance "$IMSI_E")"
 assert_eq "E1: final usage settled once" 400 "$USED"
 assert_eq "E1: no reservation remains active" 0 "$RES"
-assert_eq "E1: usage record per service and request" 6 \
+# CCR-I writes no usage record (legacy parity); U and T write one per service.
+assert_eq "E1: usage record per service for U and T" 4 \
     "$(usage_count 'exec2;1')"
 check_b1 "$IMSI_E"
 
@@ -690,6 +694,50 @@ peer_run bad-uint "$IMSI_X" "exec-bad;1" --requested 1000 \
     --mscc "4294967295:1:1000:0" --mscc "1002:1:700:0" \
     --expect-initial 5012 --expect-groups 2 --skip-terminate
 assert_eq "E9: UINT32_MAX refused without truncation" 0 "$(resv_count 'exec-bad;1')"
+
+# ── 7. unified execution: changing service sets ─────────────────────
+echo ""
+echo "== service-set continuity =="
+
+IMSI_C=999000000001003
+seed_exec "$IMSI_C" "set-growth;1" plan_set_growth "$TWO_RULES" 100000
+peer_run set-i1 "$IMSI_C" "set-growth;1" --requested 1000 \
+    --mscc "1001:1:1000:0" --skip-terminate --expect-groups 1
+assert_eq "C1: one-service CCR-I grants through the unified engine" 1 \
+    "$(echo "$PEER_OUT" | grep -cE '^RESULT I result=2001 granted=1000 .*groups=1')"
+assert_eq "C1: reservation uses the service key" 1 "$(resv_count 'set-growth;1')"
+peer_run set-u2 "$IMSI_C" "set-growth;1" --skip-initial \
+    --mscc "1001:1:1000:100" --mscc "1002:1:700:0" \
+    --skip-terminate --expect-groups 2
+assert_eq "C1: service addition authorizes both groups" 2 \
+    "$(echo "$PEER_OUT" | grep -cE '^GROUP idx=[01] rg=(1001|1002) .*result=2001 granted=(1000|700) gsu=1')"
+assert_eq "C1: added service has its own reservation" 2 \
+    "$(active_resv_count 'set-growth;1')"
+read -r USED RES AVAIL TOTAL <<<"$(balance "$IMSI_C")"
+assert_eq "C1: only the reported service is charged" 100 "$USED"
+assert_eq "C1: both services hold quota" 1700 "$RES"
+peer_run set-t2 "$IMSI_C" "set-growth;1" --skip-initial \
+    --mscc "1001:1:1000:0" --mscc "1002:1:700:0" --expect-groups 1
+read -r USED RES AVAIL TOTAL <<<"$(balance "$IMSI_C")"
+assert_eq "C1: termination settles both services" 0 "$RES"
+assert_eq "C1: no usage is synthesized for the silent group" 100 "$USED"
+check_b1 "$IMSI_C"
+
+IMSI_C2=999000000001004
+seed_exec "$IMSI_C2" "set-shrink;1" plan_set_shrink "$TWO_RULES" 100000
+peer_run shrink-i2 "$IMSI_C2" "set-shrink;1" --requested 1000 \
+    --mscc "1001:1:1000:0" --mscc "1002:1:700:0" \
+    --skip-terminate --expect-groups 2
+peer_run shrink-u1 "$IMSI_C2" "set-shrink;1" --skip-initial \
+    --mscc "1001:1:1000:50" --skip-terminate --expect-groups 1
+read -r USED RES AVAIL TOTAL <<<"$(balance "$IMSI_C2")"
+assert_eq "C2: omitted service keeps its reservation" 1700 "$RES"
+assert_eq "C2: reported service is settled" 50 "$USED"
+peer_run shrink-t2 "$IMSI_C2" "set-shrink;1" --skip-initial \
+    --mscc "1001:1:1000:0" --mscc "1002:1:700:0" --expect-groups 1
+read -r USED RES AVAIL TOTAL <<<"$(balance "$IMSI_C2")"
+assert_eq "C2: explicit termination closes every reservation" 0 "$RES"
+check_b1 "$IMSI_C2"
 
 echo ""
 echo "diameter gy: passed=$PASS failed=$FAIL"
