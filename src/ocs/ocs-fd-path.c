@@ -794,6 +794,48 @@ static int ocs_gy_ccr_cb(
             }
         }
 
+        if (refuse && reason && !strcmp(reason, "multi_service_unsupported") &&
+            imsi[0]) {
+            /*
+             * Each decoded group still receives its own rating decision, so
+             * the refusal is explainable per service. Nothing is persisted:
+             * this is decision evidence for the unsupported multi-service
+             * request, not an authorization.
+             */
+            ocs_db_subscriber_t svc_subscriber;
+            ocs_db_tariff_plan_t svc_plan;
+
+            if (ocs_db_find_subscriber_by_imsi(imsi, &svc_subscriber) ==
+                    OGS_OK &&
+                ocs_db_find_tariff_plan(svc_subscriber.plan_id,
+                    &svc_plan) == OGS_OK) {
+                for (i = 0; i < mreq.count; i++) {
+                    ocs_db_tariff_rule_t srule;
+                    ocs_db_tariff_decision_t sdec;
+                    ocs_tariff_select_status_t st =
+                            ocs_db_select_tariff_rule_u32(
+                                svc_subscriber.plan_id,
+                                mreq.groups[i].service.apn,
+                                mreq.groups[i].service.rating_group,
+                                mreq.groups[i].service.rating_group_present,
+                                mreq.groups[i].service.service_identifier,
+                                mreq.groups[i].service.
+                                    service_identifier_present,
+                                &srule, &sdec);
+
+                    ogs_info("[ocs] service group rating: imsi=%s order=%d "
+                             "rg=%u si=%u status=%d rule=%s level=%d "
+                             "priority=%d reason=%s",
+                            imsi, i,
+                            mreq.groups[i].service.rating_group,
+                            mreq.groups[i].service.service_identifier,
+                            (int)st,
+                            sdec.rule_id[0] ? sdec.rule_id : "-",
+                            sdec.specificity, sdec.priority, sdec.reason);
+                }
+            }
+        }
+
         if (refuse) {
             ogs_warn("[ocs] CCR service groups refused: imsi=%s apn=%s "
                      "session=%s cc_request_type=%u groups=%d reason=%s",

@@ -529,6 +529,9 @@ peer_run multi-2 "$IMSI_M" "multi-2;1" --requested 1000 \
 assert_refused multi-2 2
 assert_eq "M1: group order and identity echoed" 2 \
     "$(echo "$PEER_OUT" | grep -cE '^GROUP idx=[01] rg=(1001|1002) si=1 result=5012')"
+assert_eq "M1: each group has its own rating decision" 2 \
+    "$(grep -c "service group rating: imsi=$IMSI_M order=[01]" \
+        "$OCS_TEST_WORKDIR/ocs.log" 2>/dev/null || true)"
 assert_eq "M1: no reservation created" 0 "$(reservations_of 'multi-2;1')"
 assert_eq "M1: no usage recorded" 0 "$(usage_count 'multi-2;1')"
 read -r USED RES AVAIL TOTAL <<<"$(balance "$IMSI_M")"
