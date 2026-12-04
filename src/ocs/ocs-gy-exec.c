@@ -1,0 +1,459 @@
+/*
+ * Multi-service Gy financial execution.
+ *
+ * One CCR may carry several services. Each service settles its own reservation
+ * and authorizes its own grant, in canonical identity order, with a durable
+ * whole-request outcome recording every step.
+ */
+#include <stdio.h>
+#include <string.h>
+
+#include "ogs-core.h"
+
+#include "ocs-gy-exec.h"
+#include "ocs-gy-service.h"
+
+static void (*gy_exec_hook)(const char *point);
+
+void ocs_gy_exec_set_test_hook(void (*hook)(const char *point))
+{
+    gy_exec_hook = hook;
+}
+
+static void gy_exec_point(const char *point)
+{
+    if (gy_exec_hook)
+        gy_exec_hook(point);
+}
+
+static int hash_canonical(const char *canonical,
+        char out[OCS_GY_OUTCOME_ID_LEN])
+{
+    ogs_sha256_ctx ctx;
+    uint8_t digest[OGS_SHA256_DIGEST_SIZE];
+    int i;
+
+    ogs_sha256_init(&ctx);
+    ogs_sha256_update(&ctx, (const uint8_t *)canonical,
+            (uint32_t)strlen(canonical));
+    ogs_sha256_final(&ctx, digest);
+    for (i = 0; i < OGS_SHA256_DIGEST_SIZE; i++)
+        snprintf(out + i * 2, 3, "%02x", digest[i]);
+    out[64] = '\0';
+    return 0;
+}
+
+int ocs_gy_request_fingerprint(const ocs_gy_request_t *req,
+        char out[OCS_GY_OUTCOME_ID_LEN])
+{
+    char keys[OCS_GY_MAX_SERVICE_GROUPS][OCS_GY_SERVICE_KEY_LEN];
+    int order[OCS_GY_MAX_SERVICE_GROUPS];
+    char canonical[4096];
+    size_t used_len = 0;
+    int i, j;
+
+    if (!req || !out)
+        return -1;
+
+    for (i = 0; i < req->count; i++) {
+        if (ocs_gy_service_id_key(&req->groups[i].service, keys[i],
+                    sizeof(keys[i])) != 0)
+            return -1;
+        order[i] = i;
+    }
+    /* Insertion sort by canonical key: order independent, bounded, no qsort
+     * callback needed for a maximum of eight entries. */
+    for (i = 1; i < req->count; i++) {
+        int cur = order[i];
+        for (j = i - 1; j >= 0 &&
+                strcmp(keys[order[j]], keys[cur]) > 0; j--)
+            order[j + 1] = order[j];
+        order[j + 1] = cur;
+    }
+
+    canonical[0] = '\0';
+    for (i = 0; i < req->count; i++) {
+        const ocs_gy_service_group_t *g = &req->groups[order[i]];
+        int n = snprintf(canonical + used_len,
+                sizeof(canonical) - used_len,
+                "%s|rq:%d:%llu|us:%d:%llu;",
+                keys[order[i]], g->requested_present ? 1 : 0,
+                (unsigned long long)g->requested_octets,
+                g->used_total_present ? 1 : 0,
+                (unsigned long long)g->used_total);
+        if (n < 0 || (size_t)n >= sizeof(canonical) - used_len)
+            return -1;
+        used_len += (size_t)n;
+    }
+    return hash_canonical(canonical, out);
+}
+
+static int canonical_order(const ocs_gy_request_t *req, int *order)
+{
+    char keys[OCS_GY_MAX_SERVICE_GROUPS][OCS_GY_SERVICE_KEY_LEN];
+    int i, j;
+
+    for (i = 0; i < req->count; i++) {
+        if (ocs_gy_service_id_key(&req->groups[i].service, keys[i],
+                    sizeof(keys[i])) != 0)
+            return -1;
+        order[i] = i;
+    }
+    for (i = 1; i < req->count; i++) {
+        int cur = order[i];
+        for (j = i - 1; j >= 0 &&
+                strcmp(keys[order[j]], keys[cur]) > 0; j--)
+            order[j + 1] = order[j];
+        order[j + 1] = cur;
+    }
+    return 0;
+}
+
+static void fill_pending_group(ocs_db_gy_group_t *dst,
+        const ocs_gy_service_group_t *src, const char *imsi,
+        const char *session_id, uint32_t cc_request_type,
+        uint32_t cc_request_number)
+{
+    memset(dst, 0, sizeof(*dst));
+    if (ocs_gy_service_id_key(&src->service, dst->service_key,
+                sizeof(dst->service_key)) != 0)
+        dst->service_key[0] = '\0';
+    dst->rating_group = src->service.rating_group;
+    dst->service_identifier = src->service.service_identifier;
+    dst->rating_group_present = src->service.rating_group_present ? 1 : 0;
+    dst->service_identifier_present =
+            src->service.service_identifier_present ? 1 : 0;
+    dst->requested_octets = (int64_t)src->requested_octets;
+    dst->requested_present = src->requested_present ? 1 : 0;
+    dst->used_octets = (int64_t)src->used_total;
+    dst->used_present = src->used_total_present ? 1 : 0;
+    dst->service_state = 0;
+    dst->result_code = 0;
+
+    ocs_gy_mutation_id(imsi, session_id, &src->service,
+            cc_request_type == 3 ? "release" : "settle",
+            cc_request_type, cc_request_number, dst->mutation_id);
+    ocs_gy_usage_id(imsi, session_id, &src->service,
+            cc_request_type, cc_request_number, dst->usage_id);
+}
+
+ocs_gy_exec_rc_t ocs_gy_execute_multi(const ocs_gy_request_t *req,
+        const char *imsi, const char *session_id, const char *apn,
+        uint32_t cc_request_type, uint32_t cc_request_number,
+        ocs_db_gy_outcome_t *outcome)
+{
+    ocs_db_gy_outcome_t pending;
+    ocs_db_gy_outcome_t existing;
+    ocs_db_outcome_rc_t orc;
+    ocs_db_subscriber_t subscriber;
+    ocs_db_tariff_plan_t plan;
+    ocs_db_balance_t balance;
+    char request_id[OCS_GY_OUTCOME_ID_LEN];
+    char fingerprint[OCS_GY_OUTCOME_ID_LEN];
+    int order[OCS_GY_MAX_SERVICE_GROUPS];
+    int i;
+    int all_done = 1;
+    int resuming = 0;
+
+    if (!req || !imsi || !session_id || !apn || !outcome)
+        return OCS_GY_EXEC_ERROR;
+    if (req->count <= 0 || req->count > OCS_GY_OUTCOME_MAX_GROUPS)
+        return OCS_GY_EXEC_ERROR;
+
+    ocs_gy_request_id(imsi, session_id, cc_request_type,
+            cc_request_number, request_id);
+    if (ocs_gy_request_fingerprint(req, fingerprint) != 0)
+        return OCS_GY_EXEC_ERROR;
+
+    /* Durable replay or conflicting reuse of the same request identity. */
+    orc = ocs_db_gy_outcome_load(request_id, &existing);
+    if (orc == OCS_DB_OUTCOME_ERROR)
+        return OCS_GY_EXEC_ERROR;
+    if (orc == OCS_DB_OUTCOME_EXISTS) {
+        if (!strcmp(existing.fingerprint, fingerprint)) {
+            if (existing.state == 1) {
+                *outcome = existing;
+                ogs_info("[ocs] multi-service replay: request=%s",
+                        request_id);
+                return OCS_GY_EXEC_REPLAY;
+            }
+            /* Interrupted execution: resume the pending services below. */
+            resuming = 1;
+            ogs_warn("[ocs] multi-service resume: request=%s state=%d",
+                    request_id, existing.state);
+        } else {
+            ogs_error("[ocs] multi-service request id reused with a "
+                      "different payload: request=%s", request_id);
+            return OCS_GY_EXEC_CONFLICT;
+        }
+    }
+
+    if (ocs_db_find_subscriber_by_imsi(imsi, &subscriber) != OGS_OK) {
+        ogs_warn("[ocs] multi-service subscriber not found: imsi=%s", imsi);
+        return OCS_GY_EXEC_UNAVAILABLE;
+    }
+    if (ocs_db_find_tariff_plan(subscriber.plan_id, &plan) != OGS_OK) {
+        ogs_warn("[ocs] multi-service plan not found: imsi=%s plan=%s",
+                imsi, subscriber.plan_id);
+        return OCS_GY_EXEC_UNAVAILABLE;
+    }
+
+    memset(&pending, 0, sizeof(pending));
+    if (resuming) {
+        pending = existing;
+    } else {
+    ogs_cpystrn(pending.request_id, request_id, sizeof(pending.request_id));
+    ogs_cpystrn(pending.fingerprint, fingerprint, sizeof(pending.fingerprint));
+    ogs_cpystrn(pending.session_id, session_id, sizeof(pending.session_id));
+    ogs_cpystrn(pending.imsi, imsi, sizeof(pending.imsi));
+    ogs_cpystrn(pending.apn, apn, sizeof(pending.apn));
+    pending.cc_request_type = cc_request_type;
+    pending.cc_request_number = cc_request_number;
+    pending.group_count = req->count;
+    pending.state = 0;
+
+    for (i = 0; i < req->count; i++)
+        fill_pending_group(&pending.groups[i], &req->groups[i], imsi,
+                session_id, cc_request_type, cc_request_number);
+    }
+
+    if (canonical_order(req, order) != 0)
+        return OCS_GY_EXEC_ERROR;
+
+    if (!resuming) {
+    orc = ocs_db_gy_outcome_begin(&pending);
+    if (orc == OCS_DB_OUTCOME_EXISTS) {
+        if (ocs_db_gy_outcome_load(request_id, &existing) !=
+                OCS_DB_OUTCOME_EXISTS)
+            return OCS_GY_EXEC_ERROR;
+        if (strcmp(existing.fingerprint, fingerprint) != 0)
+            return OCS_GY_EXEC_CONFLICT;
+        *outcome = existing;
+        return existing.state == 1 ? OCS_GY_EXEC_REPLAY : OCS_GY_EXEC_ERROR;
+    }
+    if (orc != OCS_DB_OUTCOME_OK)
+        return OCS_GY_EXEC_ERROR;
+
+    gy_exec_point("after-outcome-begin");
+    }
+
+    if (cc_request_type == 1 || cc_request_type == 2) {
+        if (ocs_db_find_balance_by_imsi(imsi, &balance) != OGS_OK) {
+            (void)ocs_db_gy_outcome_finish(request_id, 5012, 2);
+            return OCS_GY_EXEC_UNAVAILABLE;
+        }
+    } else {
+        memset(&balance, 0, sizeof(balance));
+    }
+
+    for (i = 0; i < req->count; i++) {
+        const ocs_gy_service_group_t *g = &req->groups[order[i]];
+        ocs_db_gy_group_t *row = &pending.groups[order[i]];
+        ocs_db_tariff_rule_t rule;
+        ocs_db_tariff_decision_t decision;
+        ocs_tariff_select_status_t sel;
+        ocs_gy_grant_policy_t policy;
+        int64_t new_available = 0;
+        int exhausted = 0;
+        int settle_rc;
+
+        row->result_code = 2001;
+
+        if (resuming && row->service_state >= 1) {
+            continue;
+        }
+
+        if (resuming) {
+            int64_t existing_reserved = 0, existing_used = 0;
+
+            if (ocs_db_find_active_reservation_by_service(session_id, apn,
+                        g->service.rating_group,
+                        g->service.rating_group_present,
+                        g->service.service_identifier,
+                        g->service.service_identifier_present,
+                        &existing_reserved, &existing_used) == OGS_OK &&
+                existing_reserved > 0) {
+                /* The grant was committed before the interruption. */
+                row->granted_octets = existing_reserved;
+                row->service_state = 2;
+                if (ocs_db_gy_outcome_store_group(request_id, order[i],
+                            row) != OGS_OK)
+                    all_done = 0;
+                continue;
+            }
+        }
+
+        /* 1. Settle the previous reservation of this service, if any. */
+        if (cc_request_type == 2 || cc_request_type == 3) {
+            settle_rc = ocs_db_settle_active_reservation_by_service(
+                    imsi, session_id, apn,
+                    g->service.rating_group,
+                    g->service.rating_group_present,
+                    g->service.service_identifier,
+                    g->service.service_identifier_present,
+                    g->used_total, &new_available, &exhausted);
+            if (settle_rc == OCS_DB_SETTLE_ERROR) {
+                row->service_state = 3;
+                row->result_code = 5012;
+                all_done = 0;
+                (void)ocs_db_gy_outcome_store_group(request_id,
+                        order[i], row);
+                continue;
+            }
+            row->settled_used = (int64_t)g->used_total;
+            row->service_state = 1;
+            gy_exec_point("after-service-settle");
+
+            /* Settlement may have released quota: refresh before granting. */
+            if (cc_request_type == 2 &&
+                ocs_db_find_balance_by_imsi(imsi, &balance) != OGS_OK) {
+                row->service_state = 3;
+                row->result_code = 5012;
+                all_done = 0;
+                (void)ocs_db_gy_outcome_store_group(request_id,
+                        order[i], row);
+                continue;
+            }
+        }
+
+        /* 2. Authorize new quota (CCR-I and CCR-U only). */
+        if (cc_request_type == 3) {
+            row->granted_octets = 0;
+            row->final_unit = 1;
+            row->final_unit_action = 0;
+            if (row->service_state == 0)
+                row->service_state = 1;
+            if (ocs_db_insert_usage_with_cca(session_id, imsi, apn,
+                        (int)cc_request_type, (int)cc_request_number,
+                        0, 0, (uint64_t)row->used_octets,
+                        row->charging_type[0] ? row->charging_type : "unknown",
+                        (int)row->result_code,
+                        (uint64_t)row->granted_octets,
+                        row->validity_time, row->final_unit,
+                        row->final_unit_action,
+                        (int)row->rating_group,
+                        (int)row->service_identifier,
+                        row->rule_id) != OGS_OK)
+                all_done = 0;
+            if (ocs_db_gy_outcome_store_group(request_id, order[i],
+                        row) != OGS_OK)
+                all_done = 0;
+            continue;
+        }
+
+        sel = ocs_db_select_tariff_rule_u32(subscriber.plan_id,
+                g->service.apn, g->service.rating_group,
+                g->service.rating_group_present,
+                g->service.service_identifier,
+                g->service.service_identifier_present, &rule, &decision);
+        if (sel != OCS_TARIFF_SELECT_OK) {
+            row->result_code = 5012;
+            row->service_state = 3;
+            row->granted_octets = 0;
+            all_done = 0;
+            (void)ocs_db_gy_outcome_store_group(request_id, order[i], row);
+            continue;
+        }
+
+        ogs_cpystrn(row->rule_id, rule.rule_id, sizeof(row->rule_id));
+        ogs_cpystrn(row->charging_type, rule.charging_type,
+                sizeof(row->charging_type));
+        ogs_cpystrn(row->unit, rule.unit, sizeof(row->unit));
+
+        policy = ocs_gy_resolve_grant(&plan, &rule,
+                decision.rule_quota_present ? true : false,
+                decision.rule_validity_present ? true : false);
+        if (!policy.valid) {
+            row->result_code = 5012;
+            row->service_state = 3;
+            row->granted_octets = 0;
+            all_done = 0;
+            (void)ocs_db_gy_outcome_store_group(request_id, order[i], row);
+            continue;
+        }
+
+        row->validity_time = policy.validity_time;
+
+        if (policy.grant <= 0) {
+            /* Explicit zero grant: no reservation, tell the peer to stop. */
+            row->granted_octets = 0;
+            row->final_unit = 1;
+            row->final_unit_action = 0;
+            row->service_state = 2;
+            if (ocs_db_gy_outcome_store_group(request_id, order[i],
+                        row) != OGS_OK)
+                all_done = 0;
+            continue;
+        }
+
+        if (balance.data_available <= 0) {
+            row->granted_octets = 0;
+            row->final_unit = 1;
+            row->final_unit_action = 0;
+            row->service_state = 2;
+            if (ocs_db_gy_outcome_store_group(request_id, order[i],
+                        row) != OGS_OK)
+                all_done = 0;
+            continue;
+        }
+
+        {
+            int64_t reserved = 0;
+            int reserve_rc = ocs_db_reserve_quota_service(session_id, imsi,
+                    apn, g->service.rating_group,
+                    g->service.rating_group_present,
+                    g->service.service_identifier,
+                    g->service.service_identifier_present,
+                    cc_request_type == 1 ? "INITIAL" : "UPDATE",
+                    (int)cc_request_number, policy.grant, 2001,
+                    (int32_t)policy.validity_time, 0, 0,
+                    NULL, NULL, rule.rule_id, &reserved);
+
+            if (reserve_rc != OCS_DB_INSERT_OK) {
+                row->granted_octets = 0;
+                row->final_unit = 1;
+                row->final_unit_action = 0;
+                row->service_state = 2;
+                row->result_code = 5012;
+                all_done = 0;
+            } else {
+                row->granted_octets = reserved;
+                row->final_unit = 0;
+                row->final_unit_action = 0;
+                row->service_state = 2;
+                balance.data_available -= reserved;
+                if (balance.data_available < 0)
+                    balance.data_available = 0;
+            }
+        }
+
+        if (ocs_db_insert_usage_with_cca(session_id, imsi, apn,
+                    (int)cc_request_type, (int)cc_request_number,
+                    0, 0, (uint64_t)row->used_octets,
+                    row->charging_type[0] ? row->charging_type : "unknown",
+                    (int)row->result_code, (uint64_t)row->granted_octets,
+                    row->validity_time, row->final_unit,
+                    row->final_unit_action, (int)row->rating_group,
+                    (int)row->service_identifier, row->rule_id) != OGS_OK)
+            all_done = 0;
+
+        if (ocs_db_gy_outcome_store_group(request_id, order[i], row) !=
+                OGS_OK)
+            all_done = 0;
+        gy_exec_point("after-service-grant");
+    }
+
+    gy_exec_point("before-outcome-finish");
+
+    if (ocs_db_gy_outcome_finish(request_id, all_done ? 2001 : 5012,
+                all_done ? 1 : 2) != OGS_OK)
+        return OCS_GY_EXEC_ERROR;
+
+    if (ocs_db_gy_outcome_load(request_id, outcome) !=
+            OCS_DB_OUTCOME_EXISTS)
+        return OCS_GY_EXEC_ERROR;
+
+    ogs_info("[ocs] multi-service request=%s services=%d result=%u state=%d",
+            request_id, req->count, outcome->cca_result, outcome->state);
+    return all_done ? OCS_GY_EXEC_OK : OCS_GY_EXEC_ERROR;
+}

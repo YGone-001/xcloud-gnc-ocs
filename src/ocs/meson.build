@@ -39,6 +39,7 @@ libocs_sources = files('''
     ocs-init.h
     ocs-db.h
     ocs-gy-service.h
+    ocs-gy-exec.h
     ocs-sms-op.h
     metrics.h
     ocs-info.h
@@ -64,6 +65,7 @@ libocs_sources = files('''
     ocs-sm.c
     ocs-db.c
     ocs-gy-service.c
+    ocs-gy-exec.c
     ocs-sms-op.c
     ocs-fd-path.c
     ocs-ro-path.c

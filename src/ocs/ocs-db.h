@@ -287,6 +287,76 @@ int ocs_db_find_tariff_plan(const char *plan_id,
 int ocs_db_find_tariff_rule_by_apn(const char *plan_id, const char *apn,
         ocs_db_tariff_rule_t *rule);
 
+/*
+ * Durable whole-request Gy outcome.
+ *
+ * One document per Diameter request identity holds the complete per-service
+ * result. It is written before financial work starts (state in_progress) and
+ * completed only after every service reached a terminal outcome, so a replay
+ * reconstructs the answer without touching balances and a crash is always
+ * recoverable from durable progress.
+ */
+#define OCS_GY_OUTCOME_MAX_GROUPS  8
+#define OCS_GY_OUTCOME_KEY_LEN     160
+#define OCS_GY_OUTCOME_ID_LEN      65
+
+typedef struct ocs_db_gy_group_s {
+    char service_key[OCS_GY_OUTCOME_KEY_LEN];
+    uint32_t rating_group;
+    uint32_t service_identifier;
+    int rating_group_present;
+    int service_identifier_present;
+
+    char rule_id[64];
+    char charging_type[32];
+    char unit[16];
+    char mutation_id[OCS_GY_OUTCOME_ID_LEN];
+    char usage_id[OCS_GY_OUTCOME_ID_LEN];
+
+    int64_t requested_octets;
+    int requested_present;
+    int64_t used_octets;
+    int used_present;
+    int64_t granted_octets;
+    uint32_t validity_time;
+    int final_unit;
+    int final_unit_action;
+    uint32_t result_code;
+
+    int64_t settled_used;
+    int64_t settled_debit;
+    int service_state;   /* 0 pending, 1 settled, 2 authorized, 3 failed */
+} ocs_db_gy_group_t;
+
+typedef struct ocs_db_gy_outcome_s {
+    char request_id[OCS_GY_OUTCOME_ID_LEN];
+    char fingerprint[OCS_GY_OUTCOME_ID_LEN];
+    char session_id[256];
+    char imsi[32];
+    char apn[100];
+    uint32_t cc_request_type;
+    uint32_t cc_request_number;
+    uint32_t cca_result;
+    int group_count;
+    int state;           /* 0 in_progress, 1 completed, 2 recovery_required */
+    ocs_db_gy_group_t groups[OCS_GY_OUTCOME_MAX_GROUPS];
+} ocs_db_gy_outcome_t;
+
+typedef enum {
+    OCS_DB_OUTCOME_OK = 0,
+    OCS_DB_OUTCOME_EXISTS,      /* same request id already durable */
+    OCS_DB_OUTCOME_CONFLICT,    /* same id, different payload */
+    OCS_DB_OUTCOME_ERROR,
+} ocs_db_outcome_rc_t;
+
+ocs_db_outcome_rc_t ocs_db_gy_outcome_begin(const ocs_db_gy_outcome_t *o);
+ocs_db_outcome_rc_t ocs_db_gy_outcome_load(const char *request_id,
+        ocs_db_gy_outcome_t *o);
+int ocs_db_gy_outcome_store_group(const char *request_id, int index,
+        const ocs_db_gy_group_t *group);
+int ocs_db_gy_outcome_finish(const char *request_id, uint32_t cca_result,
+        int state);
+
 /* Tariff rule selection status. NO_MATCH and AMBIGUOUS are not errors in the
  * database sense; callers must distinguish them from a failed lookup. */
 typedef enum {
@@ -544,6 +614,18 @@ int ocs_db_reserve_quota_service(const char *session_id, const char *imsi,
         int final_unit, int final_unit_action,
         int64_t *before_available, int64_t *after_available,
         const char *tariff_rule_id, int64_t *reserved_out);
+
+/*
+ * Service-scoped settlement: settle the active reservation of exactly one
+ * service (session + APN + RG/SI identity). The historical tariff and grant
+ * snapshot stay on the reservation; nothing is re-selected here.
+ */
+int ocs_db_settle_active_reservation_by_service(const char *imsi,
+        const char *session_id, const char *apn,
+        uint32_t rating_group, int rating_group_present,
+        uint32_t service_identifier, int service_identifier_present,
+        uint64_t used_octets,
+        int64_t *new_available, int *exhausted);
 
 /*
  * Read the service-scoped active reservation (session + APN + service

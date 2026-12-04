@@ -30,6 +30,7 @@ static struct {
         void *balance;      /* mongoc_collection_t* for ocs_balances */
         void *tariff_plan;  /* mongoc_collection_t* for ocs_tariff_plans */
         void *reservation;  /* mongoc_collection_t* for ocs_reservations */
+        void *outcome;      /* mongoc_collection_t* for ocs_gy_request_outcomes */
         void *event;        /* mongoc_collection_t* for ocs_events */
         void *config;       /* mongoc_collection_t* for ocs_config */
         void *recon_anomaly; /* mongoc_collection_t* for ocs_reconciliation_anomalies */
@@ -154,6 +155,14 @@ int ocs_db_init(void)
                 "ocs_tariff_plans");
     if (!db_state.collection.tariff_plan) {
         ogs_error("Failed to open ocs_tariff_plans collection");
+        return OGS_ERROR;
+    }
+
+    db_state.collection.outcome =
+        mongoc_client_get_collection(client, ogs_mongoc()->name,
+                "ocs_gy_request_outcomes");
+    if (!db_state.collection.outcome) {
+        ogs_error("Failed to open ocs_gy_request_outcomes collection");
         return OGS_ERROR;
     }
 
@@ -3868,6 +3877,332 @@ int ocs_db_reserve_quota(const char *session_id, const char *imsi,
             before_available, after_available, tariff_rule_id, reserved_out);
 }
 
+/* ------------------------------------------------------------------ */
+/* Durable whole-request Gy outcome                                   */
+/* ------------------------------------------------------------------ */
+
+static void gy_group_append(bson_t *parent, const char *key,
+        const ocs_db_gy_group_t *g)
+{
+    bson_t d;
+
+    BSON_APPEND_DOCUMENT_BEGIN(parent, key, &d);
+    BSON_APPEND_UTF8(&d, "service_key", g->service_key);
+    BSON_APPEND_INT64(&d, "rating_group", (int64_t)g->rating_group);
+    BSON_APPEND_INT64(&d, "service_identifier",
+            (int64_t)g->service_identifier);
+    BSON_APPEND_BOOL(&d, "rg_present", g->rating_group_present ? true : false);
+    BSON_APPEND_BOOL(&d, "si_present", g->service_identifier_present ? true : false);
+    BSON_APPEND_UTF8(&d, "rule_id", g->rule_id);
+    BSON_APPEND_UTF8(&d, "charging_type", g->charging_type);
+    BSON_APPEND_UTF8(&d, "unit", g->unit);
+    BSON_APPEND_UTF8(&d, "mutation_id", g->mutation_id);
+    BSON_APPEND_UTF8(&d, "usage_id", g->usage_id);
+    BSON_APPEND_INT64(&d, "requested_octets", g->requested_octets);
+    BSON_APPEND_BOOL(&d, "requested_present", g->requested_present ? true : false);
+    BSON_APPEND_INT64(&d, "used_octets", g->used_octets);
+    BSON_APPEND_BOOL(&d, "used_present", g->used_present ? true : false);
+    BSON_APPEND_INT64(&d, "granted_octets", g->granted_octets);
+    BSON_APPEND_INT32(&d, "validity_time", (int32_t)g->validity_time);
+    BSON_APPEND_INT32(&d, "final_unit", g->final_unit);
+    BSON_APPEND_INT32(&d, "final_unit_action", g->final_unit_action);
+    BSON_APPEND_INT32(&d, "result_code", (int32_t)g->result_code);
+    BSON_APPEND_INT64(&d, "settled_used", g->settled_used);
+    BSON_APPEND_INT64(&d, "settled_debit", g->settled_debit);
+    BSON_APPEND_INT32(&d, "service_state", g->service_state);
+    bson_append_document_end(parent, &d);
+}
+
+static void gy_str(const bson_t *doc, const char *key, char *out, size_t len)
+{
+    bson_iter_t found;
+
+    out[0] = '\0';
+    if (bson_iter_init_find(&found, doc, key) && BSON_ITER_HOLDS_UTF8(&found))
+        ogs_cpystrn(out, bson_iter_utf8(&found, NULL), len);
+}
+
+static int64_t gy_int(const bson_t *doc, const char *key, int64_t def)
+{
+    bson_iter_t found;
+
+    if (bson_iter_init_find(&found, doc, key) && BSON_ITER_HOLDS_NUMBER(&found))
+        return bson_iter_as_int64(&found);
+    return def;
+}
+
+static int gy_bool(const bson_t *doc, const char *key)
+{
+    bson_iter_t found;
+
+    if (bson_iter_init_find(&found, doc, key) && BSON_ITER_HOLDS_BOOL(&found))
+        return bson_iter_bool(&found) ? 1 : 0;
+    return 0;
+}
+
+static void gy_group_read(const bson_t *doc, ocs_db_gy_group_t *g)
+{
+    memset(g, 0, sizeof(*g));
+
+    gy_str(doc, "service_key", g->service_key, sizeof(g->service_key));
+    g->rating_group = (uint32_t)gy_int(doc, "rating_group", 0);
+    g->service_identifier = (uint32_t)gy_int(doc, "service_identifier", 0);
+    g->rating_group_present = gy_bool(doc, "rg_present");
+    g->service_identifier_present = gy_bool(doc, "si_present");
+    gy_str(doc, "rule_id", g->rule_id, sizeof(g->rule_id));
+    gy_str(doc, "charging_type", g->charging_type, sizeof(g->charging_type));
+    gy_str(doc, "unit", g->unit, sizeof(g->unit));
+    gy_str(doc, "mutation_id", g->mutation_id, sizeof(g->mutation_id));
+    gy_str(doc, "usage_id", g->usage_id, sizeof(g->usage_id));
+    g->requested_octets = gy_int(doc, "requested_octets", 0);
+    g->requested_present = gy_bool(doc, "requested_present");
+    g->used_octets = gy_int(doc, "used_octets", 0);
+    g->used_present = gy_bool(doc, "used_present");
+    g->granted_octets = gy_int(doc, "granted_octets", 0);
+    g->validity_time = (uint32_t)gy_int(doc, "validity_time", 0);
+    g->final_unit = (int)gy_int(doc, "final_unit", 0);
+    g->final_unit_action = (int)gy_int(doc, "final_unit_action", 0);
+    g->result_code = (uint32_t)gy_int(doc, "result_code", 0);
+    g->settled_used = gy_int(doc, "settled_used", 0);
+    g->settled_debit = gy_int(doc, "settled_debit", 0);
+    g->service_state = (int)gy_int(doc, "service_state", 0);
+}
+
+static void gy_outcome_fill(const bson_t *doc, ocs_db_gy_outcome_t *o)
+{
+    bson_iter_t it;
+    bson_iter_t groups;
+    bson_t child;
+    int n = 0;
+
+    memset(o, 0, sizeof(*o));
+    bson_iter_init(&it, doc);
+
+    gy_str(doc, "_id", o->request_id, sizeof(o->request_id));
+    gy_str(doc, "fingerprint", o->fingerprint, sizeof(o->fingerprint));
+    gy_str(doc, "session_id", o->session_id, sizeof(o->session_id));
+    gy_str(doc, "imsi", o->imsi, sizeof(o->imsi));
+    gy_str(doc, "apn", o->apn, sizeof(o->apn));
+    o->cc_request_type = (uint32_t)gy_int(doc, "cc_request_type", 0);
+    o->cc_request_number = (uint32_t)gy_int(doc, "cc_request_number", 0);
+    o->cca_result = (uint32_t)gy_int(doc, "cca_result", 0);
+    o->state = (int)gy_int(doc, "state", 0);
+
+    if (!bson_iter_init_find(&it, doc, "groups") ||
+        !BSON_ITER_HOLDS_ARRAY(&it) ||
+        !bson_iter_recurse(&it, &groups))
+        return;
+
+    while (bson_iter_next(&groups) && n < OCS_GY_OUTCOME_MAX_GROUPS) {
+        const uint8_t *buf = NULL;
+        uint32_t len = 0;
+
+        if (!BSON_ITER_HOLDS_DOCUMENT(&groups))
+            continue;
+        bson_iter_document(&groups, &len, &buf);
+        bson_init_static(&child, buf, len);
+        gy_group_read(&child, &o->groups[n]);
+        bson_destroy(&child);
+        n++;
+    }
+    o->group_count = n;
+}
+
+ocs_db_outcome_rc_t ocs_db_gy_outcome_begin(const ocs_db_gy_outcome_t *o)
+{
+    bson_t *doc = NULL;
+    bson_t groups_arr;
+    bson_error_t error;
+    char timestamp[32];
+    int i;
+
+    if (!db_state.initialized || !o) return OCS_DB_OUTCOME_ERROR;
+
+    get_iso8601(timestamp, sizeof(timestamp));
+    doc = BCON_NEW(
+            "_id", BCON_UTF8(o->request_id),
+            "fingerprint", BCON_UTF8(o->fingerprint),
+            "session_id", BCON_UTF8(o->session_id),
+            "imsi", BCON_UTF8(o->imsi),
+            "apn", BCON_UTF8(o->apn),
+            "cc_request_type", BCON_INT32((int32_t)o->cc_request_type),
+            "cc_request_number", BCON_INT32((int32_t)o->cc_request_number),
+            "cca_result", BCON_INT32(0),
+            "state", BCON_INT32(0),
+            "created_at", BCON_UTF8(timestamp),
+            "updated_at", BCON_UTF8(timestamp));
+
+    BSON_APPEND_ARRAY_BEGIN(doc, "groups", &groups_arr);
+    for (i = 0; i < o->group_count; i++) {
+        char key[16];
+
+        snprintf(key, sizeof(key), "%d", i);
+        gy_group_append(&groups_arr, key, &o->groups[i]);
+    }
+    bson_append_array_end(doc, &groups_arr);
+
+    ogs_thread_mutex_lock(&ocs_self()->db_lock);
+    if (!mongoc_collection_insert(
+                (mongoc_collection_t *)db_state.collection.outcome,
+                MONGOC_INSERT_NONE, doc, NULL, &error)) {
+        ogs_thread_mutex_unlock(&ocs_self()->db_lock);
+        bson_destroy(doc);
+        if (error.code == MONGOC_ERROR_DUPLICATE_KEY)
+            return OCS_DB_OUTCOME_EXISTS;
+        ogs_error("[ocs] outcome insert failed: %s", error.message);
+        return OCS_DB_OUTCOME_ERROR;
+    }
+    ogs_thread_mutex_unlock(&ocs_self()->db_lock);
+    bson_destroy(doc);
+    return OCS_DB_OUTCOME_OK;
+}
+
+ocs_db_outcome_rc_t ocs_db_gy_outcome_load(const char *request_id,
+        ocs_db_gy_outcome_t *o)
+{
+    bson_t *query = NULL;
+    mongoc_cursor_t *cursor = NULL;
+    const bson_t *doc = NULL;
+    bson_error_t error;
+    int found = 0;
+
+    if (!db_state.initialized || !request_id || !o)
+        return OCS_DB_OUTCOME_ERROR;
+
+    memset(o, 0, sizeof(*o));
+    query = BCON_NEW("_id", BCON_UTF8(request_id));
+
+    ogs_thread_mutex_lock(&ocs_self()->db_lock);
+    cursor = mongoc_collection_find_with_opts(
+            (mongoc_collection_t *)db_state.collection.outcome,
+            query, NULL, NULL);
+    if (mongoc_cursor_next(cursor, &doc)) {
+        found = 1;
+        gy_outcome_fill(doc, o);
+    }
+    if (mongoc_cursor_error(cursor, &error)) {
+        ogs_error("[ocs] outcome read failed: %s", error.message);
+        mongoc_cursor_destroy(cursor);
+        bson_destroy(query);
+        ogs_thread_mutex_unlock(&ocs_self()->db_lock);
+        return OCS_DB_OUTCOME_ERROR;
+    }
+    mongoc_cursor_destroy(cursor);
+    bson_destroy(query);
+    ogs_thread_mutex_unlock(&ocs_self()->db_lock);
+    return found ? OCS_DB_OUTCOME_EXISTS : OCS_DB_OUTCOME_OK;
+}
+
+int ocs_db_gy_outcome_store_group(const char *request_id, int index,
+        const ocs_db_gy_group_t *group)
+{
+    bson_t *query = NULL;
+    bson_t *update = NULL;
+    bson_t set;
+    char path[32];
+    char timestamp[32];
+    bson_error_t error;
+    int matched;
+
+    if (!db_state.initialized || !request_id || !group ||
+        index < 0 || index >= OCS_GY_OUTCOME_MAX_GROUPS)
+        return OGS_ERROR;
+
+    get_iso8601(timestamp, sizeof(timestamp));
+    snprintf(path, sizeof(path), "groups.%d", index);
+
+    query = BCON_NEW("_id", BCON_UTF8(request_id));
+    update = bson_new();
+    BSON_APPEND_DOCUMENT_BEGIN(update, "$set", &set);
+    gy_group_append(&set, path, group);
+    BSON_APPEND_UTF8(&set, "updated_at", timestamp);
+    bson_append_document_end(update, &set);
+
+    ogs_thread_mutex_lock(&ocs_self()->db_lock);
+    matched = ocs_db_update_one_count(
+            (mongoc_collection_t *)db_state.collection.outcome,
+            query, update, &error);
+    ogs_thread_mutex_unlock(&ocs_self()->db_lock);
+    bson_destroy(query);
+    bson_destroy(update);
+
+    if (matched < 0) {
+        ogs_error("[ocs] outcome group update failed: %s", error.message);
+        return OGS_ERROR;
+    }
+    return matched == 1 ? OGS_OK : OGS_ERROR;
+}
+
+int ocs_db_gy_outcome_finish(const char *request_id, uint32_t cca_result,
+        int state)
+{
+    bson_t *query = NULL;
+    bson_t *update = NULL;
+    bson_error_t error;
+    char timestamp[32];
+    int matched;
+
+    if (!db_state.initialized || !request_id) return OGS_ERROR;
+
+    get_iso8601(timestamp, sizeof(timestamp));
+    query = BCON_NEW("_id", BCON_UTF8(request_id));
+    update = BCON_NEW(
+            "$set", "{",
+                "cca_result", BCON_INT32((int32_t)cca_result),
+                "state", BCON_INT32(state),
+                "updated_at", BCON_UTF8(timestamp),
+            "}");
+
+    ogs_thread_mutex_lock(&ocs_self()->db_lock);
+    matched = ocs_db_update_one_count(
+            (mongoc_collection_t *)db_state.collection.outcome,
+            query, update, &error);
+    ogs_thread_mutex_unlock(&ocs_self()->db_lock);
+    bson_destroy(query);
+    bson_destroy(update);
+
+    if (matched < 0) {
+        ogs_error("[ocs] outcome finish failed: %s", error.message);
+        return OGS_ERROR;
+    }
+    return matched == 1 ? OGS_OK : OGS_ERROR;
+}
+
+static int ocs_settle_active_reservation(const char *imsi,
+        const char *session_id, const char *apn, const char *service_key,
+        uint64_t used_octets, int64_t *new_available, int *exhausted);
+
+int ocs_db_settle_active_reservation(const char *imsi,
+        const char *session_id, const char *apn,
+        uint64_t used_octets,
+        int64_t *new_available, int *exhausted)
+{
+    return ocs_settle_active_reservation(imsi, session_id, apn, NULL,
+            used_octets, new_available, exhausted);
+}
+
+int ocs_db_settle_active_reservation_by_service(const char *imsi,
+        const char *session_id, const char *apn,
+        uint32_t rating_group, int rating_group_present,
+        uint32_t service_identifier, int service_identifier_present,
+        uint64_t used_octets,
+        int64_t *new_available, int *exhausted)
+{
+    ocs_gy_service_id_t service;
+    char service_key[OCS_GY_SERVICE_KEY_LEN];
+
+    if (!imsi || !session_id || !apn) return OCS_DB_SETTLE_ERROR;
+    ocs_gy_service_id_set(&service, apn, rating_group,
+            rating_group_present ? true : false, service_identifier,
+            service_identifier_present ? true : false);
+    if (ocs_gy_service_id_key(&service, service_key,
+                sizeof(service_key)) != 0)
+        return OCS_DB_SETTLE_ERROR;
+
+    return ocs_settle_active_reservation(imsi, session_id, apn, service_key,
+            used_octets, new_available, exhausted);
+}
+
 int ocs_db_find_active_reservation_by_service(const char *session_id,
         const char *apn,
         uint32_t rating_group, int rating_group_present,
@@ -4352,8 +4687,8 @@ void ocs_db_set_test_hook(ocs_db_test_hook_t hook)
     db_test_hook = hook;
 }
 
-int ocs_db_settle_active_reservation(const char *imsi,
-        const char *session_id, const char *apn,
+static int ocs_settle_active_reservation(const char *imsi,
+        const char *session_id, const char *apn, const char *service_key,
         uint64_t used_octets,
         int64_t *new_available, int *exhausted)
 {
@@ -4403,11 +4738,19 @@ int ocs_db_settle_active_reservation(const char *imsi,
     get_iso8601(timestamp, sizeof(timestamp));
 
 
-    /* Step 1: Read active reservation */
-    query = BCON_NEW(
-            "session_id", BCON_UTF8(session_id),
-            "apn", BCON_UTF8(apn),
-            "state", BCON_UTF8("active"));
+    /* Step 1: Read active reservation, scoped to one service when given. */
+    if (service_key && service_key[0]) {
+        query = BCON_NEW(
+                "session_id", BCON_UTF8(session_id),
+                "apn", BCON_UTF8(apn),
+                "service_key", BCON_UTF8(service_key),
+                "state", BCON_UTF8("active"));
+    } else {
+        query = BCON_NEW(
+                "session_id", BCON_UTF8(session_id),
+                "apn", BCON_UTF8(apn),
+                "state", BCON_UTF8("active"));
+    }
     opts = BCON_NEW(
             "limit", BCON_INT64(1),
             "sort", "{", "created_at", BCON_INT32(-1), "}");
