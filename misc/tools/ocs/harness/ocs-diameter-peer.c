@@ -834,6 +834,19 @@ int main(int argc, char **argv)
         }
     }
 
+    /* A multi-group request without explicit --update-used still exercises one
+     * CCR-U, using the per-group used units from the --mscc specs. */
+    if (opt.mscc_count > 0 && opt.update_count == 0 && opt.skip_initial &&
+        opt.skip_terminate) {
+        int r = send_ccr("U", 2, number++, 0, opt.form, opt.expect_update);
+
+        rc |= r;
+        if (r != 0) {
+            fprintf(stderr, "CCR-U failed; not continuing the lifecycle\n");
+            goto done;
+        }
+    }
+
     for (i = 0; i < opt.update_count; i++) {
         int r = send_ccr("U", 2, number++, opt.updates[i], opt.form,
                 opt.expect_update);

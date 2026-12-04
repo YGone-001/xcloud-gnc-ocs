@@ -36,6 +36,7 @@
 #include "ocs-context.h"
 #include "ocs-db.h"
 #include "ocs-gy-service.h"
+#include "ocs-gy-exec.h"
 #include "reconciliation-history.h"
 #include "reconciliation-scanner.h"
 #include "repair-engine.h"
@@ -1228,6 +1229,84 @@ static void scenario_reserve_service(const char *imsi, const char *session,
     fflush(stdout);
 }
 
+/* gy-exec-multi <imsi> <session> <apn> <spec> [pause-point]
+ * spec = "rg:si:req:used,rg:si:req:used" ("x" for absent) */
+static void scenario_gy_exec_multi(const char *imsi, const char *session,
+        const char *apn, const char *spec, const char *pause)
+{
+    ocs_gy_request_t req;
+    ocs_db_gy_outcome_t outcome;
+    char copy[1024];
+    char *tok = NULL;
+    char *save = NULL;
+    int idx = 0;
+    int rc;
+
+    memset(&req, 0, sizeof(req));
+    memset(&outcome, 0, sizeof(outcome));
+    snprintf(copy, sizeof(copy), "%s", spec ? spec : "");
+
+    for (tok = strtok_r(copy, ",", &save); tok && idx < OCS_GY_MAX_SERVICE_GROUPS;
+            tok = strtok_r(NULL, ",", &save)) {
+        char *p1 = strchr(tok, ':');
+        char *p2 = p1 ? strchr(p1 + 1, ':') : NULL;
+        char *p3 = p2 ? strchr(p2 + 1, ':') : NULL;
+        uint32_t rg = 0, si = 0;
+        int rg_present = 0, si_present = 0;
+        int i = idx;
+
+        if (!p3) {
+            printf("EXEC rc=-2 bad-spec\n");
+            fflush(stdout);
+            return;
+        }
+        *p1 = '\0'; *p2 = '\0'; *p3 = '\0';
+        if (strcmp(tok, "x")) {
+            rg = (uint32_t)strtoul(tok, NULL, 10);
+            rg_present = 1;
+        }
+        if (strcmp(p1 + 1, "x")) {
+            si = (uint32_t)strtoul(p1 + 1, NULL, 10);
+            si_present = 1;
+        }
+        ocs_gy_service_id_set(&req.groups[i].service, apn, rg,
+                rg_present ? true : false, si, si_present ? true : false);
+        req.groups[i].order = i;
+        req.groups[i].requested_octets =
+                (uint64_t)strtoull(p2 + 1, NULL, 10);
+        req.groups[i].requested_present = 1;
+        req.groups[i].used_total = (uint64_t)strtoull(p3 + 1, NULL, 10);
+        req.groups[i].used_total_present = 1;
+        req.groups[i].status = OCS_GY_GROUP_OK;
+        idx++;
+    }
+    req.count = idx;
+    req.total = idx;
+
+    if (pause)
+        ocs_gy_exec_set_test_hook(blocking_hook_list);
+
+    if (pause) {
+        blocking_points[0] = pause;
+        blocking_point_count = 1;
+    }
+
+    rc = ocs_gy_execute_multi(&req, imsi, session, apn,
+            1, 0, &outcome);
+
+    printf("EXEC rc=%d groups=%d result=%u state=%d\n", (int)rc,
+            outcome.group_count, outcome.cca_result, outcome.state);
+    for (idx = 0; idx < outcome.group_count; idx++) {
+        printf("ROW idx=%d rg=%u si=%u granted=%lld result=%u state=%d\n",
+                idx, outcome.groups[idx].rating_group,
+                outcome.groups[idx].service_identifier,
+                (long long)outcome.groups[idx].granted_octets,
+                outcome.groups[idx].result_code,
+                outcome.groups[idx].service_state);
+    }
+    fflush(stdout);
+}
+
 static void scenario_service_ids(const char *imsi, const char *session,
         const char *apn, uint32_t rg, uint32_t si,
         uint32_t cc_request_type, uint32_t cc_request_number)
@@ -1327,6 +1406,7 @@ int main(int argc, char **argv)
                !strcmp(scenario, "reserve-service") ||
                !strcmp(scenario, "find-service") ||
                !strcmp(scenario, "service-ids") ||
+               !strcmp(scenario, "gy-exec-multi") ||
                !strcmp(scenario, "release-delta-a") ||
                !strcmp(scenario, "release-delta-b") ||
                !strcmp(scenario, "settle-mutex") ||
@@ -1431,6 +1511,12 @@ int main(int argc, char **argv)
                     argc > 5 ? (uint32_t)strtoul(argv[5], NULL, 10) : 0,
                     argc > 6 ? (uint32_t)strtoul(argv[6], NULL, 10) : 0,
                     argc > 7 ? strtoll(argv[7], NULL, 10) : 100);
+        } else if (!strcmp(scenario, "gy-exec-multi")) {
+            scenario_gy_exec_multi(argc > 2 ? argv[2] : "999000000000993",
+                    argc > 3 ? argv[3] : "exec;1",
+                    argc > 4 ? argv[4] : "internet",
+                    argc > 5 ? argv[5] : "1001:1:1000:100",
+                    argc > 6 ? argv[6] : NULL);
         } else if (!strcmp(scenario, "service-ids")) {
             scenario_service_ids(argc > 2 ? argv[2] : "999000000000991",
                     argc > 3 ? argv[3] : "svc;1",

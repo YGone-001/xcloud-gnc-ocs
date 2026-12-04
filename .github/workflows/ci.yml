@@ -146,6 +146,9 @@ jobs:
       - name: Gy canonical service identity and boundaries
         run: ./misc/tools/ocs/run-recon-isolated.sh misc/tools/ocs/test-gy-service-identity.sh
 
+      - name: Gy multi-service execution, recovery and replay
+        run: ./misc/tools/ocs/run-recon-isolated.sh misc/tools/ocs/test-gy-multi-exec.sh
+
       - name: Diameter Gy integration (transport, lifecycle, 64-bit matrix)
         run: ./misc/tools/ocs/test-diameter-gy.sh
 

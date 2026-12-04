@@ -507,120 +507,189 @@ mscc_case() { # name imsi sid groups-json-expect status-assert...
     : # placeholder for readability; cases are written inline below
 }
 
-seed_multi() { # imsi session plan
-    seed "$1" "$2" "$3" 100000000 1000
+seed_exec() { # imsi sid plan rules total
+    local imsi="$1" sid="$2" plan="$3" rules="$4" total="$5"
+    mongosh_q "
+        db.ocs_subscribers.deleteMany({imsi:'$imsi'});
+        db.ocs_balances.deleteMany({imsi:'$imsi'});
+        db.ocs_sessions.deleteMany({session_id:'$sid'});
+        db.ocs_reservations.deleteMany({session_id:'$sid'});
+        db.ocs_usage_records.deleteMany({session_id:'$sid'});
+        db.ocs_gy_request_outcomes.deleteMany({session_id:'$sid'});
+        db.ocs_subscribers.insertOne({imsi:'$imsi', msisdn:'999000000000',
+            status:'active', plan_id:'$plan'});
+        db.ocs_balances.insertOne({imsi:'$imsi',
+            data_total:NumberLong('$total'), data_used:NumberLong(0),
+            data_reserved:NumberLong(0),
+            data_available:NumberLong('$total'), version:NumberInt(1)});
+        db.ocs_tariff_plans.deleteMany({plan_id:'$plan'});
+        db.ocs_tariff_plans.insertOne({plan_id:'$plan',
+            quota_per_grant:NumberLong(1000), validity_time:NumberInt(300),
+            rules: $rules});
+    " >/dev/null 2>&1
 }
 
-assert_refused() { # name answer-groups
-    local name="$1" want_groups="$2"
-    assert_eq "$name: request-level 5012" 1 \
-        "$(echo "$PEER_OUT" | grep -c '^RESULT I result=5012 ')"
-    assert_eq "$name: $want_groups answer groups" 1 \
-        "$(echo "$PEER_OUT" | grep -c "groups=$want_groups\$")"
-    assert_eq "$name: every group refuses quota" "$want_groups" \
-        "$(echo "$PEER_OUT" | grep -c '^GROUP .*granted=0 gsu=0')"
-}
+resv_count() { mongosh_q "print(db.ocs_reservations.countDocuments({session_id:'$1'}))" | tr -d '\r'; }
+resv_sum() { mongosh_q "
+    var r=db.ocs_reservations.aggregate([{\$match:{session_id:'$1',state:'active'}},
+        {\$group:{_id:null,t:{\$sum:'\$reserved_octets'}}}]).toArray();
+    print(r.length ? r[0].t.toString() : '0');" | tr -d '\r'; }
+outcome_field() { mongosh_q "
+    var o=db.ocs_gy_request_outcomes.findOne({session_id:'$1'});
+    print(o ? String(o['$2']) : 'missing');" | tr -d '\r'; }
 
-IMSI_M=999000000000992
-seed_multi "$IMSI_M" "multi-2;1" plan_multi_2
-peer_run multi-2 "$IMSI_M" "multi-2;1" --requested 1000 \
-    --mscc "1001:1:1000:0" --mscc "1002:1:1000:0" \
-    --expect-initial 5012 --expect-groups 2 --skip-terminate
-assert_refused multi-2 2
-assert_eq "M1: group order and identity echoed" 2 \
-    "$(echo "$PEER_OUT" | grep -cE '^GROUP idx=[01] rg=(1001|1002) si=1 result=5012')"
-assert_eq "M1: each group has its own rating decision" 2 \
-    "$(grep -c "service group rating: imsi=$IMSI_M order=[01]" \
-        "$OCS_TEST_WORKDIR/ocs.log" 2>/dev/null || true)"
-assert_eq "M1: no reservation created" 0 "$(reservations_of 'multi-2;1')"
-assert_eq "M1: no usage recorded" 0 "$(usage_count 'multi-2;1')"
-read -r USED RES AVAIL TOTAL <<<"$(balance "$IMSI_M")"
-assert_eq "M1: balance untouched" "0 0 100000000" "$USED $RES $AVAIL"
+TWO_RULES='[{rule_id:"r1",apn:"internet",rating_group:NumberInt(1001),
+    service_identifier:NumberInt(1),unit:"octets",
+    quota_per_grant:NumberLong(1000),validity_time:NumberInt(300),
+    charging_type:"data_volume"},
+   {rule_id:"r2",apn:"internet",rating_group:NumberInt(1002),
+    service_identifier:NumberInt(1),unit:"octets",
+    quota_per_grant:NumberLong(700),validity_time:NumberInt(300),
+    charging_type:"data_volume"}]'
 
-seed_multi "$IMSI_M" "multi-3;1" plan_multi_3
-peer_run multi-3 "$IMSI_M" "multi-3;1" --requested 1000 \
-    --mscc "1001:1:1000:0" --mscc "1002:1:1000:0" --mscc "1003:1:1000:0" \
-    --expect-initial 5012 --expect-groups 3 --skip-terminate
-assert_refused multi-3 3
-assert_eq "M2: three groups decoded in order" 3 \
-    "$(echo "$PEER_OUT" | grep -cE '^GROUP idx=[0-2] rg=100[123] si=1')"
+echo ""
+echo "== E1: two-service lifecycle =="
+IMSI_E=999000000000994
+seed_exec "$IMSI_E" "exec2;1" plan_exec2 "$TWO_RULES" 100000
+peer_run exec2-i "$IMSI_E" "exec2;1" --requested 1000 \
+    --mscc "1001:1:1000:100" --mscc "1002:1:700:100" \
+    --skip-terminate --expect-groups 2
+assert_eq "E1: CCR-I succeeded" 1 \
+    "$(echo "$PEER_OUT" | grep -cE '^RESULT I result=2001 granted=[0-9]+ .*groups=2')"
+assert_eq "E1: both grants match the rule policy" 2 \
+    "$(echo "$PEER_OUT" | grep -cE '^GROUP idx=[01] rg=(1001|1002) si=1 result=2001 granted=(1000|700) gsu=1')"
+assert_eq "E1: two reservations exist" 2 "$(resv_count 'exec2;1')"
+assert_eq "E1: reserved equals the sum of grants" 1700 "$(resv_sum 'exec2;1')"
+assert_eq "E1: outcome is completed" 1 "$(outcome_field 'exec2;1' state)"
 
-seed_multi "$IMSI_M" "multi-same-rg;1" plan_multi_same_rg
-peer_run multi-same-rg "$IMSI_M" "multi-same-rg;1" --requested 1000 \
-    --mscc "1001:1:1000:0" --mscc "1001:2:1000:0" \
-    --expect-initial 5012 --expect-groups 2 --skip-terminate
-assert_refused multi-same-rg 2
-assert_eq "M3: same RG with different SI is decoded as two groups" 1 \
-    "$(echo "$PEER_OUT" | grep -c '^GROUP idx=1 rg=1001 si=2 result=5012')"
+peer_run exec2-u "$IMSI_E" "exec2;1" --skip-initial \
+    --mscc "1001:1:1000:100" --mscc "1002:1:700:100" \
+    --skip-terminate --expect-groups 2
+assert_eq "E1: CCR-U succeeded" 1 \
+    "$(echo "$PEER_OUT" | grep -cE '^RESULT U result=2001 .*groups=2')"
+read -r USED RES AVAIL TOTAL <<<"$(balance "$IMSI_E")"
+assert_eq "E1: CCR-U settled the reported usage" 200 "$USED"
+assert_eq "E1: CCR-U renewed both reservations" 1700 "$RES"
 
-seed_multi "$IMSI_M" "multi-order;1" plan_multi_order
-peer_run multi-order "$IMSI_M" "multi-order;1" --requested 1000 \
-    --mscc "1002:1:1000:0" --mscc "1001:1:1000:0" \
-    --expect-initial 5012 --expect-groups 2 --skip-terminate
-assert_refused multi-order 2
-assert_eq "M4: first answer group follows the request order" 1 \
-    "$(echo "$PEER_OUT" | grep -c '^GROUP idx=0 rg=1002 si=1')"
+peer_run exec2-t "$IMSI_E" "exec2;1" --skip-initial \
+    --mscc "1001:1:1000:100" --mscc "1002:1:700:100" --expect-groups 1
+assert_eq "E1: CCR-T succeeded" 1 \
+    "$(echo "$PEER_OUT" | grep -c '^RESULT T result=2001 ')"
+read -r USED RES AVAIL TOTAL <<<"$(balance "$IMSI_E")"
+assert_eq "E1: final usage settled once" 400 "$USED"
+assert_eq "E1: no reservation remains active" 0 "$RES"
+assert_eq "E1: usage record per service and request" 6 \
+    "$(usage_count 'exec2;1')"
+check_b1 "$IMSI_E"
 
-seed_multi "$IMSI_M" "multi-dup;1" plan_multi_dup
-peer_run multi-dup "$IMSI_M" "multi-dup;1" --requested 1000 \
+echo ""
+echo "== E2: three services share one balance =="
+IMSI3=999000000000995
+THREE='[{rule_id:"r1",apn:"internet",rating_group:NumberInt(1001),service_identifier:NumberInt(1),unit:"octets",quota_per_grant:NumberLong(1000),charging_type:"data_volume"},
+   {rule_id:"r2",apn:"internet",rating_group:NumberInt(1002),service_identifier:NumberInt(1),unit:"octets",quota_per_grant:NumberLong(700),charging_type:"data_volume"},
+   {rule_id:"r3",apn:"internet",rating_group:NumberInt(1003),service_identifier:NumberInt(1),unit:"octets",quota_per_grant:NumberLong(300),charging_type:"data_volume"}]'
+seed_exec "$IMSI3" "exec3;1" plan_exec3 "$THREE" 100000
+peer_run exec3 "$IMSI3" "exec3;1" --requested 1000 \
+    --mscc "1001:1:1000:0" --mscc "1002:1:700:0" --mscc "1003:1:300:0" \
+    --skip-terminate --expect-groups 3
+assert_eq "E2: three independent grants" 3 \
+    "$(echo "$PEER_OUT" | grep -cE '^GROUP idx=[0-2] rg=100[123] si=1 result=2001 granted=[0-9]+ gsu=1')"
+assert_eq "E2: three reservations exist" 3 "$(resv_count 'exec3;1')"
+assert_eq "E2: reserved equals the sum" 2000 "$(resv_sum 'exec3;1')"
+
+echo ""
+echo "== E3: same RG, different Service-Identifier =="
+IMSI_S=999000000000996
+SAME_RG='[{rule_id:"s1",apn:"internet",rating_group:NumberInt(1001),service_identifier:NumberInt(1),unit:"octets",quota_per_grant:NumberLong(400),charging_type:"data_volume"},
+   {rule_id:"s2",apn:"internet",rating_group:NumberInt(1001),service_identifier:NumberInt(2),unit:"octets",quota_per_grant:NumberLong(600),charging_type:"data_volume"}]'
+seed_exec "$IMSI_S" "exec-si;1" plan_exec_si "$SAME_RG" 100000
+peer_run exec-si "$IMSI_S" "exec-si;1" --requested 1000 \
+    --mscc "1001:1:400:0" --mscc "1001:2:600:0" \
+    --skip-terminate --expect-groups 2
+assert_eq "E3: both SI grants use their own rule" 2 \
+    "$(echo "$PEER_OUT" | grep -cE '^GROUP idx=[01] rg=1001 si=[12] result=2001 granted=(400|600) gsu=1')"
+assert_eq "E3: two reservations for the same RG" 2 "$(resv_count 'exec-si;1')"
+
+echo ""
+echo "== E4: reordered services allocate identically =="
+IMSI_R=999000000000997
+seed_exec "$IMSI_R" "exec-order-a;1" plan_exec_oa "$TWO_RULES" 100000
+peer_run order-a "$IMSI_R" "exec-order-a;1" --requested 1000 \
+    --mscc "1001:1:1000:0" --mscc "1002:1:700:0" --skip-terminate --expect-groups 2
+A_SUM="$(resv_sum 'exec-order-a;1')"
+seed_exec "$IMSI_R" "exec-order-b;1" plan_exec_ob "$TWO_RULES" 100000
+peer_run order-b "$IMSI_R" "exec-order-b;1" --requested 1000 \
+    --mscc "1002:1:700:0" --mscc "1001:1:1000:0" --skip-terminate --expect-groups 2
+B_SUM="$(resv_sum 'exec-order-b;1')"
+assert_eq "E4: wire order does not change allocation" "$A_SUM" "$B_SUM"
+assert_eq "E4: both orders reserve the same total" 1700 "$B_SUM"
+
+echo ""
+echo "== E5: shared balance is insufficient =="
+IMSI_I=999000000000998
+seed_exec "$IMSI_I" "exec-ins;1" plan_exec_ins "$TWO_RULES" 1500
+peer_run exec-ins "$IMSI_I" "exec-ins;1" --requested 1000 \
+    --mscc "1001:1:1000:0" --mscc "1002:1:700:0" --skip-terminate --expect-groups 2
+assert_eq "E5: allocation stops at the available balance" 1500 \
+    "$(resv_sum 'exec-ins;1')"
+read -r USED RES AVAIL TOTAL <<<"$(balance "$IMSI_I")"
+assert_eq "E5: available balance is exactly zero" 0 "$AVAIL"
+assert_eq "E5: reserved equals the allocated total" 1500 "$RES"
+check_b1 "$IMSI_I"
+
+echo ""
+echo "== E6: explicit zero grant policy =="
+IMSI_Z=999000000000999
+ZERO='[{rule_id:"z1",apn:"internet",rating_group:NumberInt(1001),service_identifier:NumberInt(1),unit:"octets",quota_per_grant:NumberLong(1000),charging_type:"data_volume"},
+   {rule_id:"z2",apn:"internet",rating_group:NumberInt(1002),service_identifier:NumberInt(1),unit:"octets",quota_per_grant:NumberLong(0),charging_type:"data_volume"}]'
+seed_exec "$IMSI_Z" "exec-zero;1" plan_exec_zero "$ZERO" 100000
+peer_run exec-zero "$IMSI_Z" "exec-zero;1" --requested 1000 \
+    --mscc "1001:1:1000:0" --mscc "1002:1:700:0" --skip-terminate --expect-groups 2
+assert_eq "E6: zero-grant service gets no GSU" 1 \
+    "$(echo "$PEER_OUT" | grep -cE '^GROUP idx=[01] rg=1002 si=1 result=2001 granted=0 gsu=0')"
+assert_eq "E6: only one reservation exists" 1 "$(resv_count 'exec-zero;1')"
+
+echo ""
+echo "== E7: identical retransmission replays without mutation =="
+IMSI_P=999000000001001
+seed_exec "$IMSI_P" "exec-replay;1" plan_exec_replay "$TWO_RULES" 100000
+peer_run replay-a "$IMSI_P" "exec-replay;1" --requested 1000 \
+    --mscc "1001:1:1000:0" --mscc "1002:1:700:0" --skip-terminate --expect-groups 2
+RES_A="$(resv_sum 'exec-replay;1')"
+peer_run replay-b "$IMSI_P" "exec-replay;1" --requested 1000 \
+    --mscc "1001:1:1000:0" --mscc "1002:1:700:0" --skip-terminate --expect-groups 2
+assert_eq "E7: replay answers success" 1 \
+    "$(echo "$PEER_OUT" | grep -cE '^RESULT I result=2001 .*groups=2')"
+assert_eq "E7: replay grants the committed values" 2 \
+    "$(echo "$PEER_OUT" | grep -cE '^GROUP idx=[01] .*granted=(1000|700) gsu=1')"
+assert_eq "E7: replay creates no extra reservation" 2 "$(resv_count 'exec-replay;1')"
+assert_eq "E7: replay does not change the balance" "$RES_A" "$(resv_sum 'exec-replay;1')"
+
+echo ""
+echo "== E8: conflicting payload reusing the request identity =="
+peer_run replay-conflict "$IMSI_P" "exec-replay;1" --requested 1000 \
+    --mscc "1001:1:2000:0" --mscc "1002:1:700:0" \
+    --expect-initial 5012 --skip-terminate
+assert_eq "E8: conflicting reuse is refused" 1 \
+    "$(echo "$PEER_OUT" | grep -c '^RESULT I result=5012 ')"
+assert_eq "E8: conflicting reuse mutates nothing" "$RES_A" "$(resv_sum 'exec-replay;1')"
+
+echo ""
+echo "== E9: refusal cases =="
+IMSI_X=999000000001002
+seed_exec "$IMSI_X" "exec-bad;1" plan_exec_bad "$TWO_RULES" 100000
+peer_run bad-dup "$IMSI_X" "exec-bad;1" --requested 1000 \
     --mscc "1001:1:1000:0" --mscc "1001:1:1000:0" \
     --expect-initial 5012 --expect-groups 2 --skip-terminate
-assert_refused multi-dup 2
-assert_eq "M5: duplicate identity is refused" 0 "$(reservations_of 'multi-dup;1')"
-
-seed_multi "$IMSI_M" "multi-conflict;1" plan_multi_conflict
-peer_run multi-conflict "$IMSI_M" "multi-conflict;1" --requested 1000 \
-    --mscc "1001:1:1000:0" --mscc "1001:1:2000:0" \
+assert_eq "E9: duplicate identity refused" 0 "$(resv_count 'exec-bad;1')"
+peer_run bad-zero "$IMSI_X" "exec-bad;1" --requested 1000 \
+    --mscc "0:1:1000:0" --mscc "1002:1:700:0" \
     --expect-initial 5012 --expect-groups 2 --skip-terminate
-assert_refused multi-conflict 2
-read -r USED RES AVAIL TOTAL <<<"$(balance "$IMSI_M")"
-assert_eq "M6: conflicting duplicate units leave the balance untouched" \
-    "0 0 100000000" "$USED $RES $AVAIL"
-
-seed_multi "$IMSI_M" "multi-noag;1" plan_multi_noag
-peer_run multi-noag "$IMSI_M" "multi-noag;1" --requested 1000 \
-    --mscc "x:1:1000:0" --mscc "1002:1:1000:0" \
+assert_eq "E9: explicit zero RG refused" 0 "$(resv_count 'exec-bad;1')"
+peer_run bad-uint "$IMSI_X" "exec-bad;1" --requested 1000 \
+    --mscc "4294967295:1:1000:0" --mscc "1002:1:700:0" \
     --expect-initial 5012 --expect-groups 2 --skip-terminate
-assert_refused multi-noag 2
-assert_eq "M7: missing Rating-Group is decoded, not invented" 1 \
-    "$(echo "$PEER_OUT" | grep -c '^GROUP idx=0 rg=-1 si=1 result=5012')"
-
-seed_multi "$IMSI_M" "multi-zero;1" plan_multi_zero
-peer_run multi-zero "$IMSI_M" "multi-zero;1" --requested 1000 \
-    --mscc "0:1:1000:0" --mscc "1002:1:1000:0" \
-    --expect-initial 5012 --expect-groups 2 --skip-terminate
-assert_refused multi-zero 2
-
-seed_multi "$IMSI_M" "multi-uint;1" plan_multi_uint
-peer_run multi-uint "$IMSI_M" "multi-uint;1" --requested 1000 \
-    --mscc "4294967295:1:1000:0" --mscc "1002:1:1000:0" \
-    --expect-initial 5012 --expect-groups 2 --skip-terminate
-assert_refused multi-uint 2
-assert_eq "M9: UINT32_MAX is echoed without truncation" 1 \
-    "$(echo "$PEER_OUT" | grep -c '^GROUP idx=0 rg=4294967295 si=1')"
-
-seed_multi "$IMSI_M" "multi-many;1" plan_multi_many
-peer_run multi-many "$IMSI_M" "multi-many;1" --requested 1000 \
-    --mscc "1001:1:1000:0" --mscc "1002:1:1000:0" --mscc "1003:1:1000:0" \
-    --mscc "1004:1:1000:0" --mscc "1005:1:1000:0" --mscc "1006:1:1000:0" \
-    --mscc "1007:1:1000:0" --mscc "1008:1:1000:0" --mscc "1009:1:1000:0" \
-    --expect-initial 5012 --expect-groups 8 --skip-terminate
-assert_refused multi-many 8
-assert_eq "M10: excessive group count creates no reservation" 0 \
-    "$(reservations_of 'multi-many;1')"
-
-# A single group still follows the accepted single-service path.
-seed_multi "$IMSI_M" "multi-single;1" plan_multi_single
-peer_run multi-single "$IMSI_M" "multi-single;1" --requested 1000 \
-    --mscc "1001:1:1000:0" --expect-groups 1
-assert_eq "M11: one group keeps the single-service grant" 1 \
-    "$(echo "$PEER_OUT" | grep -cE '^RESULT I result=2001 granted=1000 .*groups=1')"
-assert_eq "M11: the session closes through the single-service path" closed \
-    "$(session_state 'multi-single;1')"
-read -r USED RES AVAIL TOTAL <<<"$(balance "$IMSI_M")"
-assert_eq "M11: zero usage leaves the balance intact" "0 0 100000000" \
-    "$USED $RES $AVAIL"
-check_b1 "$IMSI_M"
+assert_eq "E9: UINT32_MAX refused without truncation" 0 "$(resv_count 'exec-bad;1')"
 
 echo ""
 echo "diameter gy: passed=$PASS failed=$FAIL"
