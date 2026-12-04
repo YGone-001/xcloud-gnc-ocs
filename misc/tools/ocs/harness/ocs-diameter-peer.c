@@ -26,7 +26,17 @@
 #include <freeDiameter/libfdcore.h>
 
 #define MAX_UPDATES 16
+#define MAX_MSCC 16
 #define SEND_TIMEOUT_SEC 30
+
+typedef struct {
+    int rg_present;
+    uint32_t rg;
+    int si_present;
+    uint32_t si;
+    uint64_t requested;
+    uint64_t used;
+} mscc_spec_t;
 
 enum used_form {
     FORM_TOTAL = 0,
@@ -66,6 +76,9 @@ typedef struct {
     uint32_t service_identifier;
     int omit_rating_group;
     int omit_service_identifier;
+    mscc_spec_t mscc[MAX_MSCC];
+    int mscc_count;
+    int expect_groups;
 } opts_t;
 
 static opts_t opt;
@@ -76,6 +89,7 @@ static int answered;
 static uint32_t last_result;
 static uint64_t last_granted;
 static int last_has_gsu;
+static int last_group_count;
 static char last_error[256];
 
 static void peer_log(int level, const char *format, va_list ap)
@@ -209,7 +223,6 @@ static void answer_cb(void *data, struct msg **msg)
 {
     struct avp *avp = NULL;
     struct avp_hdr *hdr = NULL;
-    struct avp *mscc = NULL, *gsu = NULL;
 
     (void)data;
 
@@ -235,18 +248,76 @@ static void answer_cb(void *data, struct msg **msg)
             last_error[n] = '\0';
         }
 
-        if (fd_msg_search_avp(*msg,
-                    dict_avp("Multiple-Services-Credit-Control"), &mscc) == 0 &&
-            mscc &&
-            fd_msg_search_avp(mscc, dict_avp("Granted-Service-Unit"),
-                    &gsu) == 0 && gsu) {
-            struct avp *oct = NULL;
+        {
+            struct dict_object *mscc_obj =
+                    dict_avp("Multiple-Services-Credit-Control");
+            struct avp *cur = NULL;
+            int idx = 0;
 
-            last_has_gsu = 1;
-            if (fd_msg_search_avp(gsu, dict_avp("CC-Total-Octets"), &oct) == 0 &&
-                oct && fd_msg_avp_hdr(oct, &hdr) == 0 && hdr &&
-                hdr->avp_value)
-                last_granted = hdr->avp_value->u64;
+            last_group_count = 0;
+            if (mscc_obj &&
+                fd_msg_browse(*msg, MSG_BRW_FIRST_CHILD, &cur, NULL) == 0) {
+                while (cur) {
+                    struct dict_object *model = NULL;
+                    struct avp *next = NULL;
+
+                    if (fd_msg_model(cur, &model) == 0 &&
+                        model == mscc_obj) {
+                        struct avp *rg = NULL, *si = NULL, *rc = NULL;
+                        struct avp *gsu = NULL;
+                        long rg_val = -1, si_val = -1;
+                        uint32_t group_result = 0;
+                        uint64_t group_grant = 0;
+                        int group_gsu = 0;
+
+                        if (fd_msg_search_avp(cur, dict_avp("Rating-Group"),
+                                    &rg) == 0 && rg &&
+                            fd_msg_avp_hdr(rg, &hdr) == 0 && hdr &&
+                            hdr->avp_value)
+                            rg_val = (long)hdr->avp_value->u32;
+                        if (fd_msg_search_avp(cur,
+                                    dict_avp("Service-Identifier"), &si) == 0 &&
+                            si && fd_msg_avp_hdr(si, &hdr) == 0 && hdr &&
+                            hdr->avp_value)
+                            si_val = (long)hdr->avp_value->u32;
+                        if (fd_msg_search_avp(cur, dict_avp("Result-Code"),
+                                    &rc) == 0 && rc &&
+                            fd_msg_avp_hdr(rc, &hdr) == 0 && hdr &&
+                            hdr->avp_value)
+                            group_result = hdr->avp_value->u32;
+                        if (fd_msg_search_avp(cur,
+                                    dict_avp("Granted-Service-Unit"),
+                                    &gsu) == 0 && gsu) {
+                            struct avp *oct = NULL;
+
+                            group_gsu = 1;
+                            if (fd_msg_search_avp(gsu,
+                                        dict_avp("CC-Total-Octets"), &oct) == 0 &&
+                                oct && fd_msg_avp_hdr(oct, &hdr) == 0 &&
+                                hdr && hdr->avp_value)
+                                group_grant = hdr->avp_value->u64;
+                        }
+
+                        printf("GROUP idx=%d rg=%ld si=%ld result=%u "
+                               "granted=%llu gsu=%d\n",
+                                idx, rg_val, si_val, group_result,
+                                (unsigned long long)group_grant, group_gsu);
+                        fflush(stdout);
+
+                        if (idx == 0) {
+                            last_has_gsu = group_gsu;
+                            last_granted = group_grant;
+                        }
+                        idx++;
+                    }
+
+                    if (fd_msg_browse(cur, MSG_BRW_NEXT, &next, NULL) != 0 ||
+                        !next)
+                        break;
+                    cur = next;
+                }
+            }
+            last_group_count = idx;
         }
         fd_msg_free(*msg);
         *msg = NULL;
@@ -262,8 +333,7 @@ static int send_ccr(const char *step, int type, int number, uint64_t value,
     struct msg *msg = NULL;
     struct msg_hdr *mh = NULL;
     struct dict_object *cmd = NULL;
-    struct avp *mscc = NULL, *sub = NULL, *si = NULL, *psi = NULL;
-    struct avp *unit = NULL;
+    struct avp *sub = NULL, *si = NULL, *psi = NULL;
     uint32_t result;
     uint64_t granted;
     int has_gsu;
@@ -324,49 +394,76 @@ static int send_ccr(const char *step, int type, int number, uint64_t value,
         return -1;
     }
 
-    if (fd_msg_avp_new(dict_avp("Multiple-Services-Credit-Control"), 0,
-                &mscc) != 0) {
-        fprintf(stderr, "%s: cannot build MSCC\n", step);
-        fd_msg_free(msg);
-        return -1;
-    }
-    if (!opt.omit_rating_group &&
-        avp_add_u32(NULL, mscc, "Rating-Group", opt.rating_group) != 0) {
-        fprintf(stderr, "%s: cannot add Rating-Group\n", step);
-        fd_msg_free(msg);
-        return -1;
-    }
-    if (!opt.omit_service_identifier &&
-        avp_add_u32(NULL, mscc, "Service-Identifier",
-                opt.service_identifier) != 0) {
-        fprintf(stderr, "%s: cannot add Service-Identifier\n", step);
-        fd_msg_free(msg);
-        return -1;
-    }
+    {
+        int groups = opt.mscc_count > 0 ? opt.mscc_count : 1;
+        int g;
 
-    if (type == 1) {
-        if (fd_msg_avp_new(dict_avp("Requested-Service-Unit"), 0,
-                    &unit) != 0 ||
-            avp_add_u64(NULL, unit, "CC-Total-Octets", opt.requested) != 0 ||
-            fd_msg_avp_add(mscc, MSG_BRW_LAST_CHILD, unit) != 0) {
-            fprintf(stderr, "%s: cannot build Requested-Service-Unit\n", step);
-            fd_msg_free(msg);
-            return -1;
-        }
-    } else {
-        if (fd_msg_avp_new(dict_avp("Used-Service-Unit"), 0, &unit) != 0 ||
-            used_unit_add(unit, value, form) != 0 ||
-            fd_msg_avp_add(mscc, MSG_BRW_LAST_CHILD, unit) != 0) {
-            fprintf(stderr, "%s: cannot build Used-Service-Unit\n", step);
-            fd_msg_free(msg);
-            return -1;
-        }
-    }
+        for (g = 0; g < groups; g++) {
+            mscc_spec_t spec;
+            struct avp *mscc = NULL, *unit = NULL;
 
-    if (fd_msg_avp_add(msg, MSG_BRW_LAST_CHILD, mscc) != 0) {
-        fprintf(stderr, "%s: cannot attach MSCC\n", step);
-        fd_msg_free(msg);
-        return -1;
+            if (opt.mscc_count > 0) {
+                spec = opt.mscc[g];
+            } else {
+                spec.rg_present = !opt.omit_rating_group;
+                spec.rg = opt.rating_group;
+                spec.si_present = !opt.omit_service_identifier;
+                spec.si = opt.service_identifier;
+                spec.requested = opt.requested;
+                spec.used = value;
+            }
+
+            if (fd_msg_avp_new(dict_avp(
+                        "Multiple-Services-Credit-Control"), 0,
+                        &mscc) != 0) {
+                fprintf(stderr, "%s: cannot build MSCC %d\n", step, g);
+                fd_msg_free(msg);
+                return -1;
+            }
+            if (spec.rg_present &&
+                avp_add_u32(NULL, mscc, "Rating-Group", spec.rg) != 0) {
+                fprintf(stderr, "%s: cannot add Rating-Group %d\n", step, g);
+                fd_msg_free(msg);
+                return -1;
+            }
+            if (spec.si_present &&
+                avp_add_u32(NULL, mscc, "Service-Identifier",
+                        spec.si) != 0) {
+                fprintf(stderr, "%s: cannot add Service-Identifier %d\n",
+                        step, g);
+                fd_msg_free(msg);
+                return -1;
+            }
+
+            if (type == 1) {
+                if (fd_msg_avp_new(dict_avp("Requested-Service-Unit"), 0,
+                            &unit) != 0 ||
+                    avp_add_u64(NULL, unit, "CC-Total-Octets",
+                            spec.requested) != 0 ||
+                    fd_msg_avp_add(mscc, MSG_BRW_LAST_CHILD, unit) != 0) {
+                    fprintf(stderr, "%s: cannot build Requested-Service-Unit "
+                            "%d\n", step, g);
+                    fd_msg_free(msg);
+                    return -1;
+                }
+            } else {
+                if (fd_msg_avp_new(dict_avp("Used-Service-Unit"), 0,
+                            &unit) != 0 ||
+                    used_unit_add(unit, spec.used, form) != 0 ||
+                    fd_msg_avp_add(mscc, MSG_BRW_LAST_CHILD, unit) != 0) {
+                    fprintf(stderr, "%s: cannot build Used-Service-Unit "
+                            "%d\n", step, g);
+                    fd_msg_free(msg);
+                    return -1;
+                }
+            }
+
+            if (fd_msg_avp_add(msg, MSG_BRW_LAST_CHILD, mscc) != 0) {
+                fprintf(stderr, "%s: cannot attach MSCC %d\n", step, g);
+                fd_msg_free(msg);
+                return -1;
+            }
+        }
     }
 
     pthread_mutex_lock(&mtx);
@@ -403,9 +500,17 @@ static int send_ccr(const char *step, int type, int number, uint64_t value,
             fprintf(stderr, "%s: CCA error-message: %s\n", step, err);
     }
 
-    printf("RESULT %s result=%u granted=%llu gsu=%d\n", step, result,
-            (unsigned long long)granted, has_gsu);
+    printf("RESULT %s result=%u granted=%llu gsu=%d groups=%d\n", step,
+            result, (unsigned long long)granted, has_gsu, last_group_count);
     fflush(stdout);
+
+    /* CCA-T carries no MSCC: the group expectation applies to I and U only. */
+    if (opt.expect_groups > 0 && type != 3 &&
+        last_group_count != opt.expect_groups) {
+        fprintf(stderr, "%s: expected %d answer groups, got %d\n", step,
+                opt.expect_groups, last_group_count);
+        return 1;
+    }
 
     if (result != expect) {
         fprintf(stderr, "%s: expected result %u, got %u\n", step, expect,
@@ -512,6 +617,8 @@ int main(int argc, char **argv)
         { "expect-initial",  required_argument, NULL, 'I' },
         { "expect-update",   required_argument, NULL, 'P' },
         { "expect-terminate", required_argument, NULL, 'Q' },
+        { "mscc",            required_argument, NULL, 'M' },
+        { "expect-groups",   required_argument, NULL, 'K' },
         { "rating-group",    required_argument, NULL, 'g' },
         { "service-identifier", required_argument, NULL, 'n' },
         { "omit-rating-group", no_argument, NULL, 'G' },
@@ -541,7 +648,7 @@ int main(int argc, char **argv)
     opt.terminate_form_set = 0;
 
     while ((c = getopt_long(argc, argv,
-                    "c:i:r:m:a:s:q:u:t:f:F:I:P:Q:g:n:GNUTSXdh",
+                    "c:i:r:m:a:s:q:u:t:f:F:I:P:Q:g:n:M:K:GNUTSXdh",
                     long_opts, NULL)) != -1) {
         switch (c) {
         case 'c': opt.conf = optarg; break;
@@ -616,6 +723,52 @@ int main(int argc, char **argv)
                           "service-identifier"); break;
         case 'G': opt.omit_rating_group = 1; break;
         case 'N': opt.omit_service_identifier = 1; break;
+        case 'M': {
+            /* rg:si:requested:used — "x" means the identifier is absent. */
+            char *copy = strdup(optarg);
+            char *parts[4] = { NULL, NULL, NULL, NULL };
+            char *p = copy;
+            int n = 0;
+
+            if (!copy) {
+                fprintf(stderr, "out of memory\n");
+                return 64;
+            }
+            while (n < 4) {
+                parts[n++] = p;
+                p = strchr(p, ':');
+                if (!p)
+                    break;
+                *p++ = 0;
+            }
+            if (n != 4 || opt.mscc_count >= MAX_MSCC) {
+                fprintf(stderr, "invalid --mscc '%s'\n", optarg);
+                free(copy);
+                return 64;
+            }
+            {
+                mscc_spec_t *m = &opt.mscc[opt.mscc_count++];
+
+                if (!strcmp(parts[0], "x")) {
+                    m->rg_present = 0;
+                } else {
+                    m->rg_present = 1;
+                    m->rg = (uint32_t)parse_u64(parts[0], "mscc rg");
+                }
+                if (!strcmp(parts[1], "x")) {
+                    m->si_present = 0;
+                } else {
+                    m->si_present = 1;
+                    m->si = (uint32_t)parse_u64(parts[1], "mscc si");
+                }
+                m->requested = parse_u64(parts[2], "mscc requested");
+                m->used = parse_u64(parts[3], "mscc used");
+            }
+            free(copy);
+            break;
+        }
+        case 'K': opt.expect_groups = (int)parse_u64(optarg,
+                          "expect-groups"); break;
         case 'd': opt.debug = 1; break;
         case 'h': usage(argv[0]); return 0;
         default: usage(argv[0]); return 64;

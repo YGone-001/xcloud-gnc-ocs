@@ -499,6 +499,126 @@ assert_eq "D6: CCR-T settles without a selectable rule" 300 "$USED"
 assert_eq "D6: no quota remains reserved" 0 "$RES"
 check_b1 999000000000986
 
+# ── 6. multi-MSCC decoding and explicit refusal ──────────────────────
+echo ""
+echo "== multi-service request decoding =="
+
+mscc_case() { # name imsi sid groups-json-expect status-assert...
+    : # placeholder for readability; cases are written inline below
+}
+
+seed_multi() { # imsi session plan
+    seed "$1" "$2" "$3" 100000000 1000
+}
+
+assert_refused() { # name answer-groups
+    local name="$1" want_groups="$2"
+    assert_eq "$name: request-level 5012" 1 \
+        "$(echo "$PEER_OUT" | grep -c '^RESULT I result=5012 ')"
+    assert_eq "$name: $want_groups answer groups" 1 \
+        "$(echo "$PEER_OUT" | grep -c "groups=$want_groups\$")"
+    assert_eq "$name: every group refuses quota" "$want_groups" \
+        "$(echo "$PEER_OUT" | grep -c '^GROUP .*granted=0 gsu=0')"
+}
+
+IMSI_M=999000000000992
+seed_multi "$IMSI_M" "multi-2;1" plan_multi_2
+peer_run multi-2 "$IMSI_M" "multi-2;1" --requested 1000 \
+    --mscc "1001:1:1000:0" --mscc "1002:1:1000:0" \
+    --expect-initial 5012 --expect-groups 2 --skip-terminate
+assert_refused multi-2 2
+assert_eq "M1: group order and identity echoed" 2 \
+    "$(echo "$PEER_OUT" | grep -cE '^GROUP idx=[01] rg=(1001|1002) si=1 result=5012')"
+assert_eq "M1: no reservation created" 0 "$(reservations_of 'multi-2;1')"
+assert_eq "M1: no usage recorded" 0 "$(usage_count 'multi-2;1')"
+read -r USED RES AVAIL TOTAL <<<"$(balance "$IMSI_M")"
+assert_eq "M1: balance untouched" "0 0 100000000" "$USED $RES $AVAIL"
+
+seed_multi "$IMSI_M" "multi-3;1" plan_multi_3
+peer_run multi-3 "$IMSI_M" "multi-3;1" --requested 1000 \
+    --mscc "1001:1:1000:0" --mscc "1002:1:1000:0" --mscc "1003:1:1000:0" \
+    --expect-initial 5012 --expect-groups 3 --skip-terminate
+assert_refused multi-3 3
+assert_eq "M2: three groups decoded in order" 3 \
+    "$(echo "$PEER_OUT" | grep -cE '^GROUP idx=[0-2] rg=100[123] si=1')"
+
+seed_multi "$IMSI_M" "multi-same-rg;1" plan_multi_same_rg
+peer_run multi-same-rg "$IMSI_M" "multi-same-rg;1" --requested 1000 \
+    --mscc "1001:1:1000:0" --mscc "1001:2:1000:0" \
+    --expect-initial 5012 --expect-groups 2 --skip-terminate
+assert_refused multi-same-rg 2
+assert_eq "M3: same RG with different SI is decoded as two groups" 1 \
+    "$(echo "$PEER_OUT" | grep -c '^GROUP idx=1 rg=1001 si=2 result=5012')"
+
+seed_multi "$IMSI_M" "multi-order;1" plan_multi_order
+peer_run multi-order "$IMSI_M" "multi-order;1" --requested 1000 \
+    --mscc "1002:1:1000:0" --mscc "1001:1:1000:0" \
+    --expect-initial 5012 --expect-groups 2 --skip-terminate
+assert_refused multi-order 2
+assert_eq "M4: first answer group follows the request order" 1 \
+    "$(echo "$PEER_OUT" | grep -c '^GROUP idx=0 rg=1002 si=1')"
+
+seed_multi "$IMSI_M" "multi-dup;1" plan_multi_dup
+peer_run multi-dup "$IMSI_M" "multi-dup;1" --requested 1000 \
+    --mscc "1001:1:1000:0" --mscc "1001:1:1000:0" \
+    --expect-initial 5012 --expect-groups 2 --skip-terminate
+assert_refused multi-dup 2
+assert_eq "M5: duplicate identity is refused" 0 "$(reservations_of 'multi-dup;1')"
+
+seed_multi "$IMSI_M" "multi-conflict;1" plan_multi_conflict
+peer_run multi-conflict "$IMSI_M" "multi-conflict;1" --requested 1000 \
+    --mscc "1001:1:1000:0" --mscc "1001:1:2000:0" \
+    --expect-initial 5012 --expect-groups 2 --skip-terminate
+assert_refused multi-conflict 2
+read -r USED RES AVAIL TOTAL <<<"$(balance "$IMSI_M")"
+assert_eq "M6: conflicting duplicate units leave the balance untouched" \
+    "0 0 100000000" "$USED $RES $AVAIL"
+
+seed_multi "$IMSI_M" "multi-noag;1" plan_multi_noag
+peer_run multi-noag "$IMSI_M" "multi-noag;1" --requested 1000 \
+    --mscc "x:1:1000:0" --mscc "1002:1:1000:0" \
+    --expect-initial 5012 --expect-groups 2 --skip-terminate
+assert_refused multi-noag 2
+assert_eq "M7: missing Rating-Group is decoded, not invented" 1 \
+    "$(echo "$PEER_OUT" | grep -c '^GROUP idx=0 rg=-1 si=1 result=5012')"
+
+seed_multi "$IMSI_M" "multi-zero;1" plan_multi_zero
+peer_run multi-zero "$IMSI_M" "multi-zero;1" --requested 1000 \
+    --mscc "0:1:1000:0" --mscc "1002:1:1000:0" \
+    --expect-initial 5012 --expect-groups 2 --skip-terminate
+assert_refused multi-zero 2
+
+seed_multi "$IMSI_M" "multi-uint;1" plan_multi_uint
+peer_run multi-uint "$IMSI_M" "multi-uint;1" --requested 1000 \
+    --mscc "4294967295:1:1000:0" --mscc "1002:1:1000:0" \
+    --expect-initial 5012 --expect-groups 2 --skip-terminate
+assert_refused multi-uint 2
+assert_eq "M9: UINT32_MAX is echoed without truncation" 1 \
+    "$(echo "$PEER_OUT" | grep -c '^GROUP idx=0 rg=4294967295 si=1')"
+
+seed_multi "$IMSI_M" "multi-many;1" plan_multi_many
+peer_run multi-many "$IMSI_M" "multi-many;1" --requested 1000 \
+    --mscc "1001:1:1000:0" --mscc "1002:1:1000:0" --mscc "1003:1:1000:0" \
+    --mscc "1004:1:1000:0" --mscc "1005:1:1000:0" --mscc "1006:1:1000:0" \
+    --mscc "1007:1:1000:0" --mscc "1008:1:1000:0" --mscc "1009:1:1000:0" \
+    --expect-initial 5012 --expect-groups 8 --skip-terminate
+assert_refused multi-many 8
+assert_eq "M10: excessive group count creates no reservation" 0 \
+    "$(reservations_of 'multi-many;1')"
+
+# A single group still follows the accepted single-service path.
+seed_multi "$IMSI_M" "multi-single;1" plan_multi_single
+peer_run multi-single "$IMSI_M" "multi-single;1" --requested 1000 \
+    --mscc "1001:1:1000:0" --expect-groups 1
+assert_eq "M11: one group keeps the single-service grant" 1 \
+    "$(echo "$PEER_OUT" | grep -cE '^RESULT I result=2001 granted=1000 .*groups=1')"
+assert_eq "M11: the session closes through the single-service path" closed \
+    "$(session_state 'multi-single;1')"
+read -r USED RES AVAIL TOTAL <<<"$(balance "$IMSI_M")"
+assert_eq "M11: zero usage leaves the balance intact" "0 0 100000000" \
+    "$USED $RES $AVAIL"
+check_b1 "$IMSI_M"
+
 echo ""
 echo "diameter gy: passed=$PASS failed=$FAIL"
 [ "$FAIL" = "0" ] || exit 1

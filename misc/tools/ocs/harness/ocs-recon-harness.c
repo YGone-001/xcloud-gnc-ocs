@@ -35,6 +35,7 @@
 
 #include "ocs-context.h"
 #include "ocs-db.h"
+#include "ocs-gy-service.h"
 #include "reconciliation-history.h"
 #include "reconciliation-scanner.h"
 #include "repair-engine.h"
@@ -1162,6 +1163,108 @@ static void scenario_tariff_select(const char *plan, const char *apn,
     fflush(stdout);
 }
 
+/* ── Gy service identity / grant policy / persistence drivers ───────── */
+
+static void scenario_service_identity(const char *apn, uint32_t rg,
+        int rg_present, uint32_t si, int si_present,
+        const char *apn2, uint32_t rg2, int rg2_present,
+        uint32_t si2, int si2_present)
+{
+    ocs_gy_service_id_t a, b;
+    char key[OCS_GY_SERVICE_KEY_LEN];
+
+    ocs_gy_service_id_set(&a, apn, rg, rg_present ? true : false,
+            si, si_present ? true : false);
+    ocs_gy_service_id_set(&b, apn2, rg2, rg2_present ? true : false,
+            si2, si2_present ? true : false);
+
+    if (ocs_gy_service_id_key(&a, key, sizeof(key)) != 0) {
+        printf("KEY=error\n");
+        return;
+    }
+    printf("KEY=%s EQUAL=%d CMP=%d\n", key,
+            ocs_gy_service_id_equal(&a, &b) ? 1 : 0,
+            ocs_gy_service_id_cmp(&a, &b));
+    fflush(stdout);
+}
+
+static void scenario_grant_policy(int64_t plan_quota, int64_t plan_validity,
+        int64_t rule_quota, int rule_quota_present,
+        int64_t rule_validity, int rule_validity_present)
+{
+    ocs_db_tariff_plan_t plan;
+    ocs_db_tariff_rule_t rule;
+    ocs_gy_grant_policy_t policy;
+
+    memset(&plan, 0, sizeof(plan));
+    memset(&rule, 0, sizeof(rule));
+    plan.quota_per_grant = plan_quota;
+    plan.validity_time = (int32_t)plan_validity;
+    rule.quota_per_grant = rule_quota;
+    rule.validity_time = rule_validity;
+
+    policy = ocs_gy_resolve_grant(&plan, &rule,
+            rule_quota_present ? true : false,
+            rule_validity_present ? true : false);
+    printf("GRANT valid=%d value=%lld validity=%u source=%d\n",
+            policy.valid ? 1 : 0, (long long)policy.grant,
+            policy.validity_time, (int)policy.source);
+    fflush(stdout);
+}
+
+static void scenario_reserve_service(const char *imsi, const char *session,
+        const char *apn, uint32_t rg, uint32_t si, int64_t grant)
+{
+    int64_t before = 0, after = 0, reserved = 0;
+    int rc;
+
+    rc = ocs_db_reserve_quota_service(session, imsi, apn,
+            rg, rg > 0, si, si > 0, "INITIAL", 0,
+            grant, 2001, 300, 0, 0, &before, &after,
+            "svc-rule", &reserved);
+    printf("RESERVE rc=%d granted=%lld before=%lld after=%lld\n",
+            rc, (long long)reserved, (long long)before,
+            (long long)after);
+    fflush(stdout);
+}
+
+static void scenario_service_ids(const char *imsi, const char *session,
+        const char *apn, uint32_t rg, uint32_t si,
+        uint32_t cc_request_type, uint32_t cc_request_number)
+{
+    ocs_gy_service_id_t svc;
+    char request_id[OCS_GY_SERVICE_ID_LEN];
+    char grant_id[OCS_GY_SERVICE_ID_LEN];
+    char mutation_id[OCS_GY_SERVICE_ID_LEN];
+    char usage_id[OCS_GY_SERVICE_ID_LEN];
+
+    ocs_gy_service_id_set(&svc, apn, rg, rg > 0, si, si > 0);
+    ocs_gy_request_id(imsi, session, cc_request_type, cc_request_number,
+            request_id);
+    ocs_gy_grant_id(imsi, session, &svc, cc_request_type,
+            cc_request_number, grant_id);
+    ocs_gy_mutation_id(imsi, session, &svc, "settle", cc_request_type,
+            cc_request_number, mutation_id);
+    ocs_gy_usage_id(imsi, session, &svc, cc_request_type,
+            cc_request_number, usage_id);
+
+    printf("IDS request=%s grant=%s mutation=%s usage=%s\n",
+            request_id, grant_id, mutation_id, usage_id);
+    fflush(stdout);
+}
+
+static void scenario_find_service(const char *session, const char *apn,
+        uint32_t rg, uint32_t si)
+{
+    int64_t reserved = 0, used = 0;
+    int rc = ocs_db_find_active_reservation_by_service(session, apn,
+            rg, rg > 0, si, si > 0, &reserved, &used);
+
+    printf("FIND rc=%d reserved=%lld used=%lld\n", rc,
+            (long long)reserved, (long long)used);
+    fflush(stdout);
+}
+
 /* ── main ────────────────────────────────────────────────────────── */
 
 static int usage(void)
@@ -1219,6 +1322,11 @@ int main(int argc, char **argv)
                !strcmp(scenario, "gy-settle") ||
                !strcmp(scenario, "gy-release") ||
                !strcmp(scenario, "tariff-select") ||
+               !strcmp(scenario, "service-identity") ||
+               !strcmp(scenario, "grant-policy") ||
+               !strcmp(scenario, "reserve-service") ||
+               !strcmp(scenario, "find-service") ||
+               !strcmp(scenario, "service-ids") ||
                !strcmp(scenario, "release-delta-a") ||
                !strcmp(scenario, "release-delta-b") ||
                !strcmp(scenario, "settle-mutex") ||
@@ -1296,6 +1404,46 @@ int main(int argc, char **argv)
                     argc > 4 ? strtoull(argv[4], NULL, 10) : 100,
                     argc > 5 ? argv[5] : NULL,
                     argc > 6 ? argv[6] : NULL);
+        } else if (!strcmp(scenario, "service-identity")) {
+            scenario_service_identity(
+                    argc > 2 ? argv[2] : "internet",
+                    argc > 3 ? (uint32_t)strtoul(argv[3], NULL, 10) : 0,
+                    argc > 4 ? atoi(argv[4]) : 0,
+                    argc > 5 ? (uint32_t)strtoul(argv[5], NULL, 10) : 0,
+                    argc > 6 ? atoi(argv[6]) : 0,
+                    argc > 7 ? argv[7] : "internet",
+                    argc > 8 ? (uint32_t)strtoul(argv[8], NULL, 10) : 0,
+                    argc > 9 ? atoi(argv[9]) : 0,
+                    argc > 10 ? (uint32_t)strtoul(argv[10], NULL, 10) : 0,
+                    argc > 11 ? atoi(argv[11]) : 0);
+        } else if (!strcmp(scenario, "grant-policy")) {
+            scenario_grant_policy(
+                    argc > 2 ? strtoll(argv[2], NULL, 10) : 0,
+                    argc > 3 ? strtoll(argv[3], NULL, 10) : 0,
+                    argc > 4 ? strtoll(argv[4], NULL, 10) : 0,
+                    argc > 5 ? atoi(argv[5]) : 0,
+                    argc > 6 ? strtoll(argv[6], NULL, 10) : 0,
+                    argc > 7 ? atoi(argv[7]) : 0);
+        } else if (!strcmp(scenario, "reserve-service")) {
+            scenario_reserve_service(argc > 2 ? argv[2] : "999000000000991",
+                    argc > 3 ? argv[3] : "svc;1",
+                    argc > 4 ? argv[4] : "internet",
+                    argc > 5 ? (uint32_t)strtoul(argv[5], NULL, 10) : 0,
+                    argc > 6 ? (uint32_t)strtoul(argv[6], NULL, 10) : 0,
+                    argc > 7 ? strtoll(argv[7], NULL, 10) : 100);
+        } else if (!strcmp(scenario, "service-ids")) {
+            scenario_service_ids(argc > 2 ? argv[2] : "999000000000991",
+                    argc > 3 ? argv[3] : "svc;1",
+                    argc > 4 ? argv[4] : "internet",
+                    argc > 5 ? (uint32_t)strtoul(argv[5], NULL, 10) : 1001,
+                    argc > 6 ? (uint32_t)strtoul(argv[6], NULL, 10) : 1,
+                    argc > 7 ? (uint32_t)strtoul(argv[7], NULL, 10) : 2,
+                    argc > 8 ? (uint32_t)strtoul(argv[8], NULL, 10) : 1);
+        } else if (!strcmp(scenario, "find-service")) {
+            scenario_find_service(argc > 2 ? argv[2] : "svc;1",
+                    argc > 3 ? argv[3] : "internet",
+                    argc > 4 ? (uint32_t)strtoul(argv[4], NULL, 10) : 0,
+                    argc > 5 ? (uint32_t)strtoul(argv[5], NULL, 10) : 0);
         } else if (!strcmp(scenario, "tariff-select")) {
             scenario_tariff_select(argc > 2 ? argv[2] : "",
                     argc > 3 ? argv[3] : "",
