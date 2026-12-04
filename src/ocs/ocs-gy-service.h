@@ -17,6 +17,8 @@
 
 #include "ocs-db.h"
 
+struct msg;   /* freeDiameter message, decoded by ocs_gy_request_parse */
+
 #ifdef __cplusplus
 extern "C" {
 #endif
