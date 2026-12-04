@@ -707,28 +707,38 @@ static int ocs_gy_ccr_cb(
                     cc_request_type, cc_request_number);
         }
 
-        /* Step 4: Find tariff rule (APN + Rating-Group + Service-Identifier) */
-        if (!apn[0] ||
-            ocs_db_find_tariff_rule(subscriber.plan_id,
-                    apn, rating_group, service_identifier,
-                    &rule) != OGS_OK) {
-            ogs_warn("[ocs] CCR-I tariff rule not found: "
-                     "imsi=%s plan_id=%s apn=%s "
-                     "rating_group=%d service_identifier=%d",
-                    imsi, subscriber.plan_id,
-                    apn[0] ? apn : "unknown",
-                    rating_group, service_identifier);
-            return ocs_gy_send_error_cca(msg,
-                    "DIAMETER_UNABLE_TO_COMPLY",
-                    cc_request_type, cc_request_number);
-        }
+        /* Step 4: Select the tariff rule deterministically. */
+        {
+            ocs_db_tariff_decision_t decision;
+            ocs_tariff_select_status_t sel = ocs_db_select_tariff_rule(
+                    subscriber.plan_id, apn[0] ? apn : "",
+                    rating_group, service_identifier, &rule, &decision);
 
-        ogs_info("[ocs] tariff rule matched rule_id=%s charging_type=%s "
-                 "rating_group=%ld service_identifier=%ld",
-                rule.rule_id[0] ? rule.rule_id : "-",
-                rule.charging_type,
-                (long)rule.rating_group,
-                (long)rule.service_identifier);
+            if (!apn[0] || sel != OCS_TARIFF_SELECT_OK) {
+                ogs_warn("[ocs] CCR-I tariff rule not selected: "
+                         "imsi=%s plan_id=%s apn=%s "
+                         "rating_group=%d service_identifier=%d "
+                         "status=%d reason=%s eligible=%d candidates=%d",
+                        imsi, subscriber.plan_id,
+                        apn[0] ? apn : "unknown",
+                        rating_group, service_identifier,
+                        (int)sel, decision.reason,
+                        decision.candidates_eligible,
+                        decision.candidates_total);
+                return ocs_gy_send_error_cca(msg,
+                        "DIAMETER_UNABLE_TO_COMPLY",
+                        cc_request_type, cc_request_number);
+            }
+
+            ogs_info("[ocs] tariff rule matched imsi=%s rule_id=%s "
+                     "specificity=%d priority=%d charging_type=%s "
+                     "rating_group=%ld service_identifier=%ld reason=%s",
+                    imsi, rule.rule_id[0] ? rule.rule_id : "-",
+                    decision.specificity, decision.priority,
+                    rule.charging_type,
+                    (long)rule.rating_group,
+                    (long)rule.service_identifier, decision.reason);
+        }
 
         /* Step 5: Branch on charging_type */
         if (!strcmp(rule.charging_type, "free")) {
@@ -999,6 +1009,7 @@ static int ocs_gy_ccr_cb(
         const char *charging_type = NULL;
         int final_unit = 0;
         int final_unit_action = 0;
+        int rule_selected = 0;
 
         CHECK_FCT(fd_msg_search_avp(qry,
                 ogs_diam_gy_multiple_services_cc, &avpch1));
@@ -1073,20 +1084,39 @@ static int ocs_gy_ccr_cb(
                     cc_request_type, cc_request_number);
         }
 
-        if (!apn[0] ||
-            ocs_db_find_tariff_rule(subscriber.plan_id,
-                    apn, rating_group, service_identifier,
-                    &rule) != OGS_OK) {
-            ogs_warn("[ocs] CCR-U tariff rule not found: "
-                     "imsi=%s apn=%s rating_group=%d service_identifier=%d",
-                    imsi, apn[0] ? apn : "unknown",
-                    rating_group, service_identifier);
-            return ocs_gy_send_error_cca(msg,
-                    "DIAMETER_UNABLE_TO_COMPLY",
-                    cc_request_type, cc_request_number);
+        {
+            ocs_db_tariff_decision_t decision;
+            ocs_tariff_select_status_t sel = ocs_db_select_tariff_rule(
+                    subscriber.plan_id, apn[0] ? apn : "",
+                    rating_group, service_identifier, &rule, &decision);
+
+            rule_selected = (apn[0] && sel == OCS_TARIFF_SELECT_OK);
+            if (!rule_selected) {
+                /*
+                 * No rule for a new grant. The reported usage still belongs to
+                 * the existing reservation and is settled below; only the new
+                 * authorization is refused.
+                 */
+                ogs_warn("[ocs] CCR-U tariff rule not selected: "
+                         "imsi=%s apn=%s rating_group=%d "
+                         "service_identifier=%d status=%d reason=%s "
+                         "eligible=%d candidates=%d",
+                        imsi, apn[0] ? apn : "unknown",
+                        rating_group, service_identifier,
+                        (int)sel, decision.reason,
+                        decision.candidates_eligible,
+                        decision.candidates_total);
+                memset(&rule, 0, sizeof(rule));
+            } else {
+                ogs_info("[ocs] CCR-U tariff rule matched imsi=%s "
+                         "rule_id=%s specificity=%d priority=%d reason=%s",
+                        imsi, rule.rule_id[0] ? rule.rule_id : "-",
+                        decision.specificity, decision.priority,
+                        decision.reason);
+            }
         }
 
-        charging_type = rule.charging_type;
+        charging_type = rule_selected ? rule.charging_type : "unknown";
         validity_time = (uint32_t)tariff_plan.validity_time;
 
         /*
@@ -1183,7 +1213,36 @@ static int ocs_gy_ccr_cb(
             }
         }
 
-        if (!strcmp(charging_type, "data_volume")) {
+        if (!rule_selected) {
+            /*
+             * Settlement-only path: charge what the peer reports against the
+             * reservation created by CCR-I, then refuse further quota.
+             */
+            int settle_rc = ocs_db_settle_active_reservation(
+                    imsi[0] ? imsi : "",
+                    sid ? (char *)sid : "",
+                    apn[0] ? apn : "",
+                    total_octets,
+                    &new_available, &exhausted);
+
+            if (settle_rc == OCS_DB_SETTLE_ERROR) {
+                ogs_error("[ocs] CCR-U settlement failed without a selected "
+                          "rule: imsi=%s session=%s",
+                        imsi[0] ? imsi : "unknown",
+                        sid ? (char *)sid : "unknown");
+                ocs_session_unlock(sid ? (char *)sid : "");
+                return ocs_gy_send_error_cca(msg,
+                        "DIAMETER_UNABLE_TO_COMPLY",
+                        cc_request_type, cc_request_number);
+            }
+            if (settle_rc == OCS_DB_SETTLE_OK)
+                ocs_metrics_inst_global_dec(
+                        OCS_METR_GLOB_GAUGE_RESERVATIONS_ACTIVE);
+
+            granted_octets = 0;
+            final_unit = 1;
+            final_unit_action = OGS_DIAM_GY_FINAL_UNIT_ACTION_TERMINATE;
+        } else if (!strcmp(charging_type, "data_volume")) {
             /*
              * data_volume APN: settle previous reservation, then
              * reserve next grant.
@@ -1223,7 +1282,9 @@ static int ocs_gy_ccr_cb(
          * Calculate next grant before writing usage record,
          * so we can save the CCA result for replay.
          */
-        if (!strcmp(charging_type, "free")) {
+        if (!rule_selected) {
+            /* Zero grant with FUI already set above. */
+        } else if (!strcmp(charging_type, "free")) {
             /* Free APN: always grant full quota, no FUI */
             granted_octets = (uint64_t)tariff_plan.quota_per_grant;
             final_unit = 0;
@@ -1246,7 +1307,8 @@ static int ocs_gy_ccr_cb(
         }
 
         /* Reserve next grant for data_volume APN */
-        if (!strcmp(charging_type, "data_volume") && granted_octets > 0) {
+        if (rule_selected && !strcmp(charging_type, "data_volume") &&
+            granted_octets > 0) {
             int64_t before_avail = 0, after_avail = 0;
             int64_t reserved_grant = 0;
 
@@ -1368,6 +1430,7 @@ static int ocs_gy_ccr_cb(
         ocs_db_subscriber_t subscriber;
         ocs_db_tariff_rule_t rule;
         const char *charging_type = NULL;
+        int rule_selected = 0;
 
         CHECK_FCT(fd_msg_search_avp(qry,
                 ogs_diam_gy_multiple_services_cc, &avpch1));
@@ -1407,17 +1470,38 @@ static int ocs_gy_ccr_cb(
             }
         }
 
-        /* Look up tariff rule for this APN + Rating-Group + Service-Identifier */
+        /*
+         * Select the tariff rule for this request. A selection failure must
+         * never prevent settlement of usage the reservation already covers.
+         */
         if (imsi[0] &&
-            ocs_db_find_subscriber_by_imsi(imsi, &subscriber) == OGS_OK &&
-            ocs_db_find_tariff_rule(subscriber.plan_id,
-                    apn[0] ? apn : "",
-                    rating_group, service_identifier,
-                    &rule) == OGS_OK) {
-            charging_type = rule.charging_type;
-        } else {
-            charging_type = "unknown";
+            ocs_db_find_subscriber_by_imsi(imsi, &subscriber) == OGS_OK) {
+            ocs_db_tariff_decision_t decision;
+            ocs_tariff_select_status_t sel = ocs_db_select_tariff_rule(
+                    subscriber.plan_id, apn[0] ? apn : "",
+                    rating_group, service_identifier, &rule, &decision);
+
+            rule_selected = (apn[0] && sel == OCS_TARIFF_SELECT_OK);
+            if (rule_selected) {
+                charging_type = rule.charging_type;
+                ogs_info("[ocs] CCR-T tariff rule matched imsi=%s "
+                         "rule_id=%s specificity=%d priority=%d reason=%s",
+                        imsi, rule.rule_id[0] ? rule.rule_id : "-",
+                        decision.specificity, decision.priority,
+                        decision.reason);
+            } else {
+                ogs_warn("[ocs] CCR-T tariff rule not selected: "
+                         "imsi=%s apn=%s rating_group=%d "
+                         "service_identifier=%d status=%d reason=%s; "
+                         "settling the existing reservation only",
+                        imsi, apn[0] ? apn : "unknown",
+                        rating_group, service_identifier, (int)sel,
+                        decision.reason);
+                memset(&rule, 0, sizeof(rule));
+            }
         }
+        if (!rule_selected)
+            charging_type = "unknown";
 
         /*
          * Idempotency check: if this Session-Id + CC-Request-Type +
@@ -1584,7 +1668,8 @@ static int ocs_gy_ccr_cb(
          *   OCS_DB_SETTLE_ALREADY_SETTLED → continue (recovery)
          *   OCS_DB_SETTLE_ERROR          → stop, keep session closing
          */
-        if (!strcmp(charging_type, "data_volume") && imsi[0]) {
+        if ((!strcmp(charging_type, "data_volume") || !rule_selected) &&
+            imsi[0]) {
             int settle_rc = ocs_db_settle_active_reservation(
                     imsi, sid ? (char *)sid : "",
                     apn[0] ? apn : "",

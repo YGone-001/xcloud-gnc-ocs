@@ -2105,19 +2105,36 @@ int ocs_ro_handle_ccr(struct msg **msg, struct avp *avp,
                         cc_request_type, cc_request_number);
             }
 
-            if (ocs_db_find_tariff_rule(subscriber.plan_id,
-                    "ims", rating_group, service_identifier,
-                    &rule) != OGS_OK) {
-                ogs_warn("[ocs] Ro CCR-E tariff rule not found: "
-                         "imsi=%s plan_id=%s rating_group=%d "
-                         "service_identifier=%d",
-                        imsi, subscriber.plan_id,
-                        rating_group, service_identifier);
-                (void)ocs_sms_op_reject(&op, "tariff_rule_not_found");
-                ogs_thread_mutex_unlock(slock);
-                return ocs_ro_send_error_cca(msg,
-                        "DIAMETER_UNABLE_TO_COMPLY",
-                        cc_request_type, cc_request_number);
+            {
+                ocs_db_tariff_decision_t decision;
+                ocs_tariff_select_status_t sel = ocs_db_select_tariff_rule(
+                        subscriber.plan_id, "ims", rating_group,
+                        service_identifier, &rule, &decision);
+
+                if (sel != OCS_TARIFF_SELECT_OK) {
+                    ogs_warn("[ocs] Ro CCR-E tariff rule not selected: "
+                             "imsi=%s plan_id=%s rating_group=%d "
+                             "service_identifier=%d status=%d reason=%s "
+                             "eligible=%d candidates=%d",
+                            imsi, subscriber.plan_id,
+                            rating_group, service_identifier, (int)sel,
+                            decision.reason,
+                            decision.candidates_eligible,
+                            decision.candidates_total);
+                    (void)ocs_sms_op_reject(&op,
+                            sel == OCS_TARIFF_SELECT_AMBIGUOUS ?
+                                "ambiguous_tariff_rules" :
+                                "tariff_rule_not_found");
+                    ogs_thread_mutex_unlock(slock);
+                    return ocs_ro_send_error_cca(msg,
+                            "DIAMETER_UNABLE_TO_COMPLY",
+                            cc_request_type, cc_request_number);
+                }
+                ogs_info("[ocs] Ro CCR-E tariff rule matched imsi=%s "
+                         "rule_id=%s specificity=%d priority=%d reason=%s",
+                        imsi, rule.rule_id[0] ? rule.rule_id : "-",
+                        decision.specificity, decision.priority,
+                        decision.reason);
             }
 
             if (strcmp(rule.charging_type, "sms_event") != 0) {

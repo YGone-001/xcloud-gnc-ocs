@@ -643,159 +643,204 @@ int ocs_db_find_tariff_plan(const char *plan_id,
 int ocs_db_find_tariff_rule_by_apn(const char *plan_id, const char *apn,
         ocs_db_tariff_rule_t *rule)
 {
-    ocs_context_t *ctx = ocs_self();
-    bson_t *query = NULL;
-    bson_t *opts = NULL;
-    mongoc_cursor_t *cursor = NULL;
-    const bson_t *doc = NULL;
-    bson_iter_t iter, rules_iter, child_iter;
-    int found = 0;
-
-    if (!db_state.initialized) return OGS_ERROR;
-    if (!plan_id || !apn || !rule) return OGS_ERROR;
-
-    memset(rule, 0, sizeof(ocs_db_tariff_rule_t));
-
-    query = BCON_NEW("plan_id", BCON_UTF8(plan_id));
-    opts = BCON_NEW("limit", BCON_INT64(1));
-
-    ogs_thread_mutex_lock(&ctx->db_lock);
-    cursor = mongoc_collection_find_with_opts(
-            (mongoc_collection_t *)db_state.collection.tariff_plan,
-            query, opts, NULL);
-
-    if (mongoc_cursor_next(cursor, &doc)) {
-        if (bson_iter_init_find(&iter, doc, "rules") &&
-            BSON_ITER_HOLDS_ARRAY(&iter) &&
-            bson_iter_recurse(&iter, &rules_iter)) {
-            while (bson_iter_next(&rules_iter)) {
-                if (BSON_ITER_HOLDS_DOCUMENT(&rules_iter) &&
-                    bson_iter_recurse(&rules_iter, &child_iter)) {
-                    const char *rule_apn = NULL;
-                    while (bson_iter_next(&child_iter)) {
-                        const char *key = bson_iter_key(&child_iter);
-                        if (!strcmp(key, "apn") &&
-                            BSON_ITER_HOLDS_UTF8(&child_iter)) {
-                            rule_apn = bson_iter_utf8(&child_iter, NULL);
-                        }
-                    }
-                    if (rule_apn && !strcmp(rule_apn, apn)) {
-                        /* Found matching rule, parse all fields */
-                        bson_iter_recurse(&rules_iter, &child_iter);
-                        while (bson_iter_next(&child_iter)) {
-                            const char *key = bson_iter_key(&child_iter);
-                            if (!strcmp(key, "apn") &&
-                                BSON_ITER_HOLDS_UTF8(&child_iter))
-                                ogs_cpystrn(rule->apn,
-                                        bson_iter_utf8(&child_iter, NULL),
-                                        sizeof(rule->apn));
-                            else if (!strcmp(key, "rating_group")) {
-                                if (BSON_ITER_HOLDS_INT64(&child_iter))
-                                    rule->rating_group =
-                                            bson_iter_int64(&child_iter);
-                                else if (BSON_ITER_HOLDS_INT32(&child_iter))
-                                    rule->rating_group =
-                                            bson_iter_int32(&child_iter);
-                            } else if (!strcmp(key, "service_identifier")) {
-                                if (BSON_ITER_HOLDS_INT64(&child_iter))
-                                    rule->service_identifier =
-                                            bson_iter_int64(&child_iter);
-                                else if (BSON_ITER_HOLDS_INT32(&child_iter))
-                                    rule->service_identifier =
-                                            bson_iter_int32(&child_iter);
-                            }
-                            else if (!strcmp(key, "unit") &&
-                                BSON_ITER_HOLDS_UTF8(&child_iter))
-                                ogs_cpystrn(rule->unit,
-                                        bson_iter_utf8(&child_iter, NULL),
-                                        sizeof(rule->unit));
-                            else if (!strcmp(key, "quota_per_grant")) {
-                                if (BSON_ITER_HOLDS_INT64(&child_iter))
-                                    rule->quota_per_grant =
-                                            bson_iter_int64(&child_iter);
-                                else if (BSON_ITER_HOLDS_INT32(&child_iter))
-                                    rule->quota_per_grant =
-                                            bson_iter_int32(&child_iter);
-                            }
-                            else if (!strcmp(key, "validity_time") &&
-                                BSON_ITER_HOLDS_INT32(&child_iter))
-                                rule->validity_time =
-                                        bson_iter_int32(&child_iter);
-                            else if (!strcmp(key, "validity_time") &&
-                                BSON_ITER_HOLDS_INT64(&child_iter))
-                                rule->validity_time =
-                                        bson_iter_int64(&child_iter);
-                            else if (!strcmp(key, "volume_threshold")) {
-                                if (BSON_ITER_HOLDS_INT64(&child_iter))
-                                    rule->volume_threshold =
-                                            bson_iter_int64(&child_iter);
-                                else if (BSON_ITER_HOLDS_INT32(&child_iter))
-                                    rule->volume_threshold =
-                                            bson_iter_int32(&child_iter);
-                            }
-                            else if (!strcmp(key, "charging_type") &&
-                                BSON_ITER_HOLDS_UTF8(&child_iter))
-                                ogs_cpystrn(rule->charging_type,
-                                        bson_iter_utf8(&child_iter, NULL),
-                                        sizeof(rule->charging_type));
-                            else if (!strcmp(key, "rule_id") &&
-                                BSON_ITER_HOLDS_UTF8(&child_iter))
-                                ogs_cpystrn(rule->rule_id,
-                                        bson_iter_utf8(&child_iter, NULL),
-                                        sizeof(rule->rule_id));
-                            else if (!strcmp(key, "priority") &&
-                                BSON_ITER_HOLDS_INT32(&child_iter))
-                                rule->priority =
-                                        bson_iter_int32(&child_iter);
-                            else if (!strcmp(key, "priority") &&
-                                BSON_ITER_HOLDS_INT64(&child_iter))
-                                rule->priority =
-                                        (int)bson_iter_int64(&child_iter);
-                        }
-                        found = 1;
-                        break;
-                    }
-                }
-            }
-        }
-    }
-    mongoc_cursor_destroy(cursor);
-    ogs_thread_mutex_unlock(&ctx->db_lock);
-
-    bson_destroy(query);
-    bson_destroy(opts);
-
-    return found ? OGS_OK : OGS_ERROR;
+    /*
+     * Legacy helper: resolve an APN-generic rule through the same deterministic
+     * selector so it cannot depend on the rules-array order.
+     */
+    return ocs_db_select_tariff_rule(plan_id, apn, 0, 0, rule, NULL) ==
+            OCS_TARIFF_SELECT_OK ? OGS_OK : OGS_ERROR;
 }
 
 /*
- * Find tariff rule with APN + Rating-Group + Service-Identifier matching.
- * Priority:
- *   1. apn + rating_group + service_identifier exact match
- *   2. apn + rating_group match (service_identifier=0 or wildcard)
- *   3. apn only match (rating_group=0, service_identifier=0)
- *   4. No match: returns OGS_ERROR
+ * Deterministic tariff rule selection (see ocs-db.h for the contract).
+ *
+ * The rules array is scanned completely: no early exit, no dependence on the
+ * physical order, and priority participates in the ranking. Equal specificity
+ * and priority with different charging behaviour is reported as ambiguous
+ * instead of silently picking one.
  */
-int ocs_db_find_tariff_rule(const char *plan_id, const char *apn,
+
+typedef struct {
+    ocs_db_tariff_rule_t rule;
+    char order_key[80];   /* rule_id, or "#<index>" when the id is missing */
+    int rg_exact;
+    int si_exact;
+    int level;
+} ocs_tariff_candidate_t;
+
+static int ocs_tariff_rule_int(bson_iter_t *it, int64_t *out)
+{
+    if (BSON_ITER_HOLDS_INT64(it)) {
+        *out = bson_iter_int64(it);
+        return 1;
+    }
+    if (BSON_ITER_HOLDS_INT32(it)) {
+        *out = bson_iter_int32(it);
+        return 1;
+    }
+    return 0;
+}
+
+static void ocs_tariff_parse_rule(bson_iter_t *rules_iter, int index,
+        ocs_tariff_candidate_t *cand, int *flags)
+{
+    bson_iter_t child;
+    int have_id = 0;
+
+    memset(cand, 0, sizeof(*cand));
+    snprintf(cand->order_key, sizeof(cand->order_key), "#%d", index);
+
+    if (!bson_iter_recurse(rules_iter, &child))
+        return;
+
+    while (bson_iter_next(&child)) {
+        const char *key = bson_iter_key(&child);
+
+        if (!strcmp(key, "rule_id") && BSON_ITER_HOLDS_UTF8(&child)) {
+            ogs_cpystrn(cand->rule.rule_id, bson_iter_utf8(&child, NULL),
+                    sizeof(cand->rule.rule_id));
+            have_id = cand->rule.rule_id[0] != '\0';
+        } else if (!strcmp(key, "apn") && BSON_ITER_HOLDS_UTF8(&child)) {
+            ogs_cpystrn(cand->rule.apn, bson_iter_utf8(&child, NULL),
+                    sizeof(cand->rule.apn));
+        } else if (!strcmp(key, "rating_group")) {
+            if (!ocs_tariff_rule_int(&child, &cand->rule.rating_group))
+                *flags |= OCS_TARIFF_FLAG_INVALID_FIELD_TYPE;
+        } else if (!strcmp(key, "service_identifier")) {
+            if (!ocs_tariff_rule_int(&child,
+                        &cand->rule.service_identifier))
+                *flags |= OCS_TARIFF_FLAG_INVALID_FIELD_TYPE;
+        } else if (!strcmp(key, "unit") && BSON_ITER_HOLDS_UTF8(&child)) {
+            ogs_cpystrn(cand->rule.unit, bson_iter_utf8(&child, NULL),
+                    sizeof(cand->rule.unit));
+        } else if (!strcmp(key, "charging_type") &&
+                   BSON_ITER_HOLDS_UTF8(&child)) {
+            ogs_cpystrn(cand->rule.charging_type,
+                    bson_iter_utf8(&child, NULL),
+                    sizeof(cand->rule.charging_type));
+        } else if (!strcmp(key, "quota_per_grant")) {
+            if (!ocs_tariff_rule_int(&child, &cand->rule.quota_per_grant))
+                *flags |= OCS_TARIFF_FLAG_INVALID_FIELD_TYPE;
+        } else if (!strcmp(key, "validity_time")) {
+            if (!ocs_tariff_rule_int(&child, &cand->rule.validity_time))
+                *flags |= OCS_TARIFF_FLAG_INVALID_FIELD_TYPE;
+        } else if (!strcmp(key, "volume_threshold")) {
+            if (!ocs_tariff_rule_int(&child,
+                        &cand->rule.volume_threshold))
+                *flags |= OCS_TARIFF_FLAG_INVALID_FIELD_TYPE;
+        } else if (!strcmp(key, "priority")) {
+            int64_t priority = 0;
+
+            if (!ocs_tariff_rule_int(&child, &priority)) {
+                *flags |= OCS_TARIFF_FLAG_INVALID_PRIORITY;
+            } else if (priority > INT32_MAX) {
+                cand->rule.priority = INT32_MAX;
+                *flags |= OCS_TARIFF_FLAG_INVALID_PRIORITY;
+            } else if (priority < INT32_MIN) {
+                cand->rule.priority = INT32_MIN;
+                *flags |= OCS_TARIFF_FLAG_INVALID_PRIORITY;
+            } else {
+                cand->rule.priority = (int)priority;
+            }
+        }
+    }
+
+    if (!have_id) {
+        *flags |= OCS_TARIFF_FLAG_MISSING_RULE_ID;
+        cand->rule.rule_id[0] = '\0';
+    } else {
+        ogs_cpystrn(cand->order_key, cand->rule.rule_id,
+                sizeof(cand->order_key));
+    }
+}
+
+/*
+ * Eligibility and specificity. Returns 0 when the rule cannot charge this
+ * request. level = 2 * (rating-group exact) + (service-identifier exact).
+ */
+static int ocs_tariff_eligible(const ocs_tariff_candidate_t *cand,
+        int rating_group, int service_identifier)
+{
+    if (rating_group > 0) {
+        if (cand->rule.rating_group == rating_group)
+            ((ocs_tariff_candidate_t *)cand)->rg_exact = 1;
+        else if (cand->rule.rating_group == 0)
+            ((ocs_tariff_candidate_t *)cand)->rg_exact = 0;
+        else
+            return 0;
+    } else {
+        if (cand->rule.rating_group != 0)
+            return 0;
+    }
+
+    if (service_identifier > 0) {
+        if (cand->rule.service_identifier == service_identifier)
+            ((ocs_tariff_candidate_t *)cand)->si_exact = 1;
+        else if (cand->rule.service_identifier == 0)
+            ((ocs_tariff_candidate_t *)cand)->si_exact = 0;
+        else
+            return 0;
+    } else {
+        if (cand->rule.service_identifier != 0)
+            return 0;
+    }
+
+    ((ocs_tariff_candidate_t *)cand)->level =
+            cand->rg_exact * 2 + cand->si_exact;
+    return 1;
+}
+
+/* Equivalent charging behaviour: same unit, type and quantitative policy. */
+static int ocs_tariff_same_decision(const ocs_db_tariff_rule_t *a,
+        const ocs_db_tariff_rule_t *b)
+{
+    return !strcmp(a->charging_type, b->charging_type) &&
+           !strcmp(a->unit, b->unit) &&
+           a->quota_per_grant == b->quota_per_grant &&
+           a->validity_time == b->validity_time &&
+           a->volume_threshold == b->volume_threshold;
+}
+
+ocs_tariff_select_status_t ocs_db_select_tariff_rule(
+        const char *plan_id, const char *apn,
         int rating_group, int service_identifier,
-        ocs_db_tariff_rule_t *rule)
+        ocs_db_tariff_rule_t *rule,
+        ocs_db_tariff_decision_t *decision)
 {
     ocs_context_t *ctx = ocs_self();
     bson_t *query = NULL;
     bson_t *opts = NULL;
     mongoc_cursor_t *cursor = NULL;
     const bson_t *doc = NULL;
-    bson_iter_t iter, rules_iter, child_iter;
+    bson_iter_t iter, rules_iter;
+    ocs_tariff_candidate_t best;
+    int have_best = 0;
+    int ambiguous = 0;
+    int flags = 0;
+    int total = 0;
+    int eligible = 0;
+    int best_priority = 0;
+    char conflict_id[64] = "";
+    char seen_ids[64][64];
+    int seen_count = 0;
+    int index = 0;
+    ocs_tariff_select_status_t status = OCS_TARIFF_SELECT_ERROR;
 
-    /* Best match tracking: 0=none, 3=apn only, 2=apn+rg, 1=apn+rg+si */
-    int best_match_level = 0;
-    ocs_db_tariff_rule_t best_rule;
+    if (decision)
+        memset(decision, 0, sizeof(*decision));
 
-    if (!db_state.initialized) return OGS_ERROR;
-    if (!plan_id || !apn || !rule) return OGS_ERROR;
+    if (!db_state.initialized) return OCS_TARIFF_SELECT_ERROR;
+    if (!plan_id || !apn || !rule) return OCS_TARIFF_SELECT_ERROR;
 
-    memset(rule, 0, sizeof(ocs_db_tariff_rule_t));
-    memset(&best_rule, 0, sizeof(best_rule));
+    memset(rule, 0, sizeof(*rule));
+    memset(&best, 0, sizeof(best));
+
+    if (decision) {
+        ogs_cpystrn(decision->plan_id, plan_id, sizeof(decision->plan_id));
+        ogs_cpystrn(decision->apn, apn, sizeof(decision->apn));
+        decision->rating_group = rating_group;
+        decision->service_identifier = service_identifier;
+    }
 
     query = BCON_NEW("plan_id", BCON_UTF8(plan_id));
     opts = BCON_NEW("limit", BCON_INT64(1));
@@ -805,142 +850,161 @@ int ocs_db_find_tariff_rule(const char *plan_id, const char *apn,
             (mongoc_collection_t *)db_state.collection.tariff_plan,
             query, opts, NULL);
 
-    if (mongoc_cursor_next(cursor, &doc)) {
-        if (bson_iter_init_find(&iter, doc, "rules") &&
-            BSON_ITER_HOLDS_ARRAY(&iter) &&
-            bson_iter_recurse(&iter, &rules_iter)) {
-            while (bson_iter_next(&rules_iter)) {
-                if (!BSON_ITER_HOLDS_DOCUMENT(&rules_iter) ||
-                    !bson_iter_recurse(&rules_iter, &child_iter))
-                    continue;
+    if (!mongoc_cursor_next(cursor, &doc)) {
+        if (decision)
+            ogs_cpystrn(decision->reason, "plan_not_found",
+                    sizeof(decision->reason));
+        status = OCS_TARIFF_SELECT_NO_MATCH;
+        goto done;
+    }
 
-                /* First pass: extract matching fields */
-                const char *rule_apn = NULL;
-                int64_t rule_rg = 0;
-                int64_t rule_si = 0;
+    if (!bson_iter_init_find(&iter, doc, "rules") ||
+        !BSON_ITER_HOLDS_ARRAY(&iter) ||
+        !bson_iter_recurse(&iter, &rules_iter)) {
+        if (decision)
+            ogs_cpystrn(decision->reason, "plan_without_rules",
+                    sizeof(decision->reason));
+        status = OCS_TARIFF_SELECT_NO_MATCH;
+        goto done;
+    }
 
-                while (bson_iter_next(&child_iter)) {
-                    const char *key = bson_iter_key(&child_iter);
-                    if (!strcmp(key, "apn") &&
-                        BSON_ITER_HOLDS_UTF8(&child_iter))
-                        rule_apn = bson_iter_utf8(&child_iter, NULL);
-                    else if (!strcmp(key, "rating_group")) {
-                        if (BSON_ITER_HOLDS_INT64(&child_iter))
-                            rule_rg = bson_iter_int64(&child_iter);
-                        else if (BSON_ITER_HOLDS_INT32(&child_iter))
-                            rule_rg = bson_iter_int32(&child_iter);
-                    } else if (!strcmp(key, "service_identifier")) {
-                        if (BSON_ITER_HOLDS_INT64(&child_iter))
-                            rule_si = bson_iter_int64(&child_iter);
-                        else if (BSON_ITER_HOLDS_INT32(&child_iter))
-                            rule_si = bson_iter_int32(&child_iter);
-                    }
-                }
+    while (bson_iter_next(&rules_iter)) {
+        ocs_tariff_candidate_t cand;
 
-                if (!rule_apn || strcmp(rule_apn, apn) != 0)
-                    continue;
+        if (!BSON_ITER_HOLDS_DOCUMENT(&rules_iter))
+            continue;
 
-                /* Determine match level */
-                int match_level = 0;
-                if (rating_group > 0) {
-                    /* CCR has explicit Rating-Group: require exact match */
-                    if (rule_rg == rating_group) {
-                        if (service_identifier > 0 &&
-                            rule_si == service_identifier)
-                            match_level = 1;  /* apn + rg + si exact */
-                        else
-                            match_level = 2;  /* apn + rg */
-                    } else {
-                        continue;
-                    }
-                } else {
-                    /* CCR has no Rating-Group (0): match APN only */
-                    match_level = 3;  /* apn only */
-                }
+        ocs_tariff_parse_rule(&rules_iter, index, &cand, &flags);
+        index++;
+        total++;
 
-                /* Is this better than current best? (lower = better) */
-                if (best_match_level == 0 ||
-                    match_level < best_match_level) {
-                    ocs_db_tariff_rule_t candidate;
-                    memset(&candidate, 0, sizeof(candidate));
-                    candidate.rating_group = rule_rg;
-                    candidate.service_identifier = rule_si;
-
-                    bson_iter_recurse(&rules_iter, &child_iter);
-                    while (bson_iter_next(&child_iter)) {
-                        const char *key = bson_iter_key(&child_iter);
-                        if (!strcmp(key, "apn") &&
-                            BSON_ITER_HOLDS_UTF8(&child_iter))
-                            ogs_cpystrn(candidate.apn,
-                                bson_iter_utf8(&child_iter, NULL),
-                                sizeof(candidate.apn));
-                        else if (!strcmp(key, "unit") &&
-                            BSON_ITER_HOLDS_UTF8(&child_iter))
-                            ogs_cpystrn(candidate.unit,
-                                bson_iter_utf8(&child_iter, NULL),
-                                sizeof(candidate.unit));
-                        else if (!strcmp(key, "charging_type") &&
-                            BSON_ITER_HOLDS_UTF8(&child_iter))
-                            ogs_cpystrn(candidate.charging_type,
-                                bson_iter_utf8(&child_iter, NULL),
-                                sizeof(candidate.charging_type));
-                        else if (!strcmp(key, "rule_id") &&
-                            BSON_ITER_HOLDS_UTF8(&child_iter))
-                            ogs_cpystrn(candidate.rule_id,
-                                bson_iter_utf8(&child_iter, NULL),
-                                sizeof(candidate.rule_id));
-                        else if (!strcmp(key, "quota_per_grant")) {
-                            if (BSON_ITER_HOLDS_INT64(&child_iter))
-                                candidate.quota_per_grant =
-                                    bson_iter_int64(&child_iter);
-                            else if (BSON_ITER_HOLDS_INT32(&child_iter))
-                                candidate.quota_per_grant =
-                                    bson_iter_int32(&child_iter);
-                        } else if (!strcmp(key, "validity_time") &&
-                            BSON_ITER_HOLDS_INT32(&child_iter))
-                            candidate.validity_time =
-                                bson_iter_int32(&child_iter);
-                        else if (!strcmp(key, "validity_time") &&
-                            BSON_ITER_HOLDS_INT64(&child_iter))
-                            candidate.validity_time =
-                                bson_iter_int64(&child_iter);
-                        else if (!strcmp(key, "volume_threshold")) {
-                            if (BSON_ITER_HOLDS_INT64(&child_iter))
-                                candidate.volume_threshold =
-                                    bson_iter_int64(&child_iter);
-                            else if (BSON_ITER_HOLDS_INT32(&child_iter))
-                                candidate.volume_threshold =
-                                    bson_iter_int32(&child_iter);
-                        }
-                        else if (!strcmp(key, "priority") &&
-                            BSON_ITER_HOLDS_INT32(&child_iter))
-                            candidate.priority =
-                                bson_iter_int32(&child_iter);
-                        else if (!strcmp(key, "priority") &&
-                            BSON_ITER_HOLDS_INT64(&child_iter))
-                            candidate.priority =
-                                (int)bson_iter_int64(&child_iter);
-                    }
-
-                    best_rule = candidate;
-                    best_match_level = match_level;
-
-                    if (match_level == 1) break;
+        if (cand.rule.rule_id[0] && seen_count < 64) {
+            int i;
+            for (i = 0; i < seen_count; i++) {
+                if (!strcmp(seen_ids[i], cand.rule.rule_id)) {
+                    flags |= OCS_TARIFF_FLAG_DUPLICATE_RULE_ID;
+                    break;
                 }
             }
+            if (i == seen_count)
+                ogs_cpystrn(seen_ids[seen_count++],
+                        cand.rule.rule_id, 64);
         }
-    }
-    mongoc_cursor_destroy(cursor);
-    ogs_thread_mutex_unlock(&ctx->db_lock);
 
+        if (cand.rule.apn[0] && strcmp(cand.rule.apn, apn) != 0)
+            continue;
+        if (!cand.rule.apn[0])
+            continue;
+        if (!ocs_tariff_eligible(&cand, rating_group, service_identifier))
+            continue;
+
+        eligible++;
+
+        if (!have_best || cand.level > best.level) {
+            best = cand;
+            have_best = 1;
+            best_priority = cand.rule.priority;
+            ambiguous = 0;
+            conflict_id[0] = '\0';
+            continue;
+        }
+        if (cand.level < best.level)
+            continue;
+
+        /* Same specificity: priority decides. */
+        if (cand.rule.priority > best_priority) {
+            best = cand;
+            best_priority = cand.rule.priority;
+            ambiguous = 0;
+            conflict_id[0] = '\0';
+            continue;
+        }
+        if (cand.rule.priority < best_priority)
+            continue;
+
+        /*
+         * Equal specificity and priority. Equivalent decisions resolve to a
+         * stable identity; different decisions are ambiguous configuration.
+         */
+        if (!ocs_tariff_same_decision(&best.rule, &cand.rule)) {
+            ambiguous = 1;
+            if (!conflict_id[0])
+                ogs_cpystrn(conflict_id, cand.order_key,
+                        sizeof(conflict_id));
+            continue;
+        }
+        flags |= OCS_TARIFF_FLAG_EQUIVALENT_DUPLICATES;
+        if (strcmp(cand.order_key, best.order_key) < 0)
+            best = cand;
+    }
+
+    if (decision) {
+        decision->candidates_total = total;
+        decision->candidates_eligible = eligible;
+        decision->flags = flags;
+        ogs_cpystrn(decision->conflict_rule_id, conflict_id,
+                sizeof(decision->conflict_rule_id));
+    }
+
+    if (!have_best) {
+        if (decision)
+            ogs_cpystrn(decision->reason, "no_eligible_rule",
+                    sizeof(decision->reason));
+        status = OCS_TARIFF_SELECT_NO_MATCH;
+        goto done;
+    }
+
+    if (ambiguous) {
+        if (decision) {
+            ogs_cpystrn(decision->reason, "ambiguous_rules",
+                    sizeof(decision->reason));
+            decision->specificity = best.level;
+            decision->priority = best.rule.priority;
+        }
+        status = OCS_TARIFF_SELECT_AMBIGUOUS;
+        goto done;
+    }
+
+    *rule = best.rule;
+
+    if (decision) {
+        ogs_cpystrn(decision->rule_id, best.rule.rule_id,
+                sizeof(decision->rule_id));
+        decision->specificity = best.level;
+        decision->priority = best.rule.priority;
+        ogs_cpystrn(decision->charging_type, best.rule.charging_type,
+                sizeof(decision->charging_type));
+        ogs_cpystrn(decision->unit, best.rule.unit,
+                sizeof(decision->unit));
+        decision->quota_per_grant = best.rule.quota_per_grant;
+        ogs_cpystrn(decision->reason,
+                (flags & (OCS_TARIFF_FLAG_MISSING_RULE_ID |
+                          OCS_TARIFF_FLAG_DUPLICATE_RULE_ID |
+                          OCS_TARIFF_FLAG_INVALID_PRIORITY |
+                          OCS_TARIFF_FLAG_INVALID_FIELD_TYPE))
+                    ? "selected_invalid_config"
+                    : (best.level == 3 ? "exact_match" :
+                       best.level == 2 ? "rg_specific" :
+                       best.level == 1 ? "si_specific" : "generic_apn"),
+                sizeof(decision->reason));
+    }
+    status = OCS_TARIFF_SELECT_OK;
+
+done:
+    if (cursor) mongoc_cursor_destroy(cursor);
     bson_destroy(query);
     bson_destroy(opts);
+    ogs_thread_mutex_unlock(&ctx->db_lock);
+    return status;
+}
 
-    if (best_match_level > 0) {
-        *rule = best_rule;
-        return OGS_OK;
-    }
-    return OGS_ERROR;
+int ocs_db_find_tariff_rule(const char *plan_id, const char *apn,
+        int rating_group, int service_identifier,
+        ocs_db_tariff_rule_t *rule)
+{
+    return ocs_db_select_tariff_rule(plan_id, apn, rating_group,
+            service_identifier, rule, NULL) == OCS_TARIFF_SELECT_OK
+            ? OGS_OK : OGS_ERROR;
 }
 
 /*

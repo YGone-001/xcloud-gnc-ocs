@@ -287,13 +287,73 @@ int ocs_db_find_tariff_plan(const char *plan_id,
 int ocs_db_find_tariff_rule_by_apn(const char *plan_id, const char *apn,
         ocs_db_tariff_rule_t *rule);
 
+/* Tariff rule selection status. NO_MATCH and AMBIGUOUS are not errors in the
+ * database sense; callers must distinguish them from a failed lookup. */
+typedef enum {
+    OCS_TARIFF_SELECT_OK = 0,
+    OCS_TARIFF_SELECT_NO_MATCH,
+    OCS_TARIFF_SELECT_AMBIGUOUS,
+    OCS_TARIFF_SELECT_ERROR,
+} ocs_tariff_select_status_t;
+
+#define OCS_TARIFF_REASON_LEN 48
+
+/* Decision flags reported alongside a selection. */
+#define OCS_TARIFF_FLAG_MISSING_RULE_ID        0x01
+#define OCS_TARIFF_FLAG_DUPLICATE_RULE_ID      0x02
+#define OCS_TARIFF_FLAG_INVALID_PRIORITY       0x04
+#define OCS_TARIFF_FLAG_INVALID_FIELD_TYPE     0x08
+#define OCS_TARIFF_FLAG_EQUIVALENT_DUPLICATES  0x10
+
+/* Bounded explanation of one rating decision. */
+typedef struct ocs_db_tariff_decision_s {
+    char reason[OCS_TARIFF_REASON_LEN];
+    char plan_id[64];
+    char apn[100];
+    int rating_group;          /* 0 = not present in the request */
+    int service_identifier;    /* 0 = not present in the request */
+    char rule_id[64];
+    int specificity;           /* 0..3: (rg exact)*2 + (si exact) */
+    int priority;
+    char charging_type[32];
+    char unit[16];
+    int64_t quota_per_grant;
+    int candidates_total;
+    int candidates_eligible;
+    int flags;
+    char conflict_rule_id[64];
+} ocs_db_tariff_decision_t;
+
 /*
- * Find tariff rule with APN + Rating-Group + Service-Identifier matching.
- * Priority:
- *   1. apn + rating_group + service_identifier exact match
- *   2. apn + rating_group match (service_identifier=0 or absent)
- *   3. apn only match (rating_group=0, service_identifier=0)
- *   4. No match: returns OGS_ERROR
+ * Deterministic tariff rule selection.
+ *
+ * Eligibility (every candidate must satisfy it):
+ *   - rule APN equals the request APN exactly;
+ *   - the rule Rating-Group equals the requested one, or is generic (0) when
+ *     the request carries a non-zero Rating-Group. A rule with a different
+ *     explicit Rating-Group never matches, including when the request omits it;
+ *   - the rule Service-Identifier equals the requested one, or is generic (0)
+ *     when the request carries a non-zero Service-Identifier. A rule with a
+ *     different explicit Service-Identifier never matches.
+ *
+ * Ranking: higher specificity wins, then higher priority (missing = 0). Equal
+ * specificity and priority with equivalent charging behaviour resolve to the
+ * lexicographically smallest rule id; with different behaviour they are
+ * ambiguous and no rule is returned.
+ *
+ * A zero Rating-Group or Service-Identifier is treated as absent: both are
+ * 1..N identifiers in the charging protocols implemented here.
+ */
+ocs_tariff_select_status_t ocs_db_select_tariff_rule(
+        const char *plan_id, const char *apn,
+        int rating_group, int service_identifier,
+        ocs_db_tariff_rule_t *rule,
+        ocs_db_tariff_decision_t *decision);
+
+/*
+ * Compatibility wrapper around ocs_db_select_tariff_rule().
+ * Returns OGS_OK only when a unique rule was selected; NO_MATCH and AMBIGUOUS
+ * both map to OGS_ERROR (callers that need the distinction use the typed API).
  */
 int ocs_db_find_tariff_rule(const char *plan_id, const char *apn,
         int rating_group, int service_identifier,
