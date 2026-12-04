@@ -21,6 +21,7 @@
 #include "ocs-fd-path.h"
 #include "ocs-ro-path.h"
 #include "ocs-db.h"
+#include "ocs-gy-service.h"
 #include "metrics.h"
 
 /* Restore OCS log domain after ogs-metrics.h redefined it */
@@ -119,6 +120,110 @@ static int ocs_gy_send_error_cca(
     fd_msg_rescode_set(ans, (char *)rescode, NULL, NULL, 1);
 
     fd_msg_send(msg, NULL, NULL);
+    return 0;
+}
+
+/* Group-level failure code used while multi-service execution is unsupported. */
+#define OCS_GY_GROUP_RESULT_UNSUPPORTED 5012
+
+static const char *ocs_gy_group_status_reason(ocs_gy_group_status_t status)
+{
+    switch (status) {
+    case OCS_GY_GROUP_OK: return "ok";
+    case OCS_GY_GROUP_MISSING_APN: return "missing_apn";
+    case OCS_GY_GROUP_DUPLICATE_IDENTITY: return "duplicate_identity";
+    case OCS_GY_GROUP_CONFLICTING_UNITS: return "conflicting_units";
+    case OCS_GY_GROUP_INVALID_IDENTIFIER: return "invalid_identifier";
+    case OCS_GY_GROUP_OVERSIZED: return "too_many_groups";
+    }
+    return "unknown";
+}
+
+/*
+ * Build a CCA that echoes every decoded service group with a group-level
+ * failure code. Used only when multi-service financial execution is refused:
+ * no Granted-Service-Unit is emitted, so the peer can never mistake the answer
+ * for an authorization.
+ */
+static int ocs_gy_send_cca_multi(struct msg **msg, os0_t sid,
+        const char *imsi, const char *apn, uint32_t cc_request_type,
+        uint32_t cc_request_number, const ocs_gy_request_t *req,
+        const char *reason)
+{
+    struct msg *ans = NULL;
+    struct avp *avp = NULL;
+    union avp_value val;
+    int i;
+
+    (void)sid;
+
+    CHECK_FCT(fd_msg_new_answer_from_req(fd_g_config->cnf_dict, msg, 0));
+    ans = *msg;
+
+    CHECK_FCT(fd_msg_avp_new(ogs_diam_auth_application_id, 0, &avp));
+    val.u32 = OGS_DIAM_GY_APPLICATION_ID;
+    CHECK_FCT(fd_msg_avp_setvalue(avp, &val));
+    CHECK_FCT(fd_msg_avp_add(ans, MSG_BRW_LAST_CHILD, avp));
+
+    avp = NULL;
+    CHECK_FCT(fd_msg_avp_new(ogs_diam_gy_cc_request_type, 0, &avp));
+    val.u32 = cc_request_type;
+    CHECK_FCT(fd_msg_avp_setvalue(avp, &val));
+    CHECK_FCT(fd_msg_avp_add(ans, MSG_BRW_LAST_CHILD, avp));
+
+    avp = NULL;
+    CHECK_FCT(fd_msg_avp_new(ogs_diam_gy_cc_request_number, 0, &avp));
+    val.u32 = cc_request_number;
+    CHECK_FCT(fd_msg_avp_setvalue(avp, &val));
+    CHECK_FCT(fd_msg_avp_add(ans, MSG_BRW_LAST_CHILD, avp));
+
+    for (i = 0; i < req->count; i++) {
+        const ocs_gy_service_group_t *g = &req->groups[i];
+        struct avp *mscc = NULL;
+        struct avp *rc = NULL;
+
+        CHECK_FCT(fd_msg_avp_new(ogs_diam_gy_multiple_services_cc, 0,
+                &mscc));
+
+        if (g->service.rating_group_present && Rating_Group) {
+            struct avp *rg = NULL;
+
+            CHECK_FCT(fd_msg_avp_new(Rating_Group, 0, &rg));
+            val.u32 = g->service.rating_group;
+            CHECK_FCT(fd_msg_avp_setvalue(rg, &val));
+            CHECK_FCT(fd_msg_avp_add(mscc, MSG_BRW_LAST_CHILD, rg));
+        }
+        if (g->service.service_identifier_present &&
+            ogs_diam_gy_service_id) {
+            struct avp *si = NULL;
+
+            CHECK_FCT(fd_msg_avp_new(ogs_diam_gy_service_id, 0, &si));
+            val.u32 = g->service.service_identifier;
+            CHECK_FCT(fd_msg_avp_setvalue(si, &val));
+            CHECK_FCT(fd_msg_avp_add(mscc, MSG_BRW_LAST_CHILD, si));
+        }
+
+        if (ogs_diam_result_code) {
+            CHECK_FCT(fd_msg_avp_new(ogs_diam_result_code, 0, &rc));
+            val.u32 = OCS_GY_GROUP_RESULT_UNSUPPORTED;
+            CHECK_FCT(fd_msg_avp_setvalue(rc, &val));
+            CHECK_FCT(fd_msg_avp_add(mscc, MSG_BRW_LAST_CHILD, rc));
+        }
+
+        CHECK_FCT(fd_msg_avp_add(ans, MSG_BRW_LAST_CHILD, mscc));
+    }
+
+    fd_msg_rescode_set(ans, (char *)"DIAMETER_UNABLE_TO_COMPLY",
+            reason ? (char *)reason : NULL, NULL, 1);
+
+    ogs_warn("[ocs] multi-service request refused: imsi=%s apn=%s "
+             "session=%s cc_request_type=%u groups=%d reason=%s",
+            imsi && imsi[0] ? imsi : "unknown",
+            apn && apn[0] ? apn : "unknown",
+            sid ? (char *)sid : "unknown",
+            cc_request_type, req->total, reason ? reason : "unsupported");
+
+    CHECK_FCT(fd_msg_send(msg, NULL, NULL));
     return 0;
 }
 
@@ -515,6 +620,10 @@ static int ocs_gy_ccr_cb(
     char apn[OCS_MAX_APN_LEN + 1];
     int rating_group = 0;
     int service_identifier = 0;
+    uint32_t rating_group_u32 = 0;
+    uint32_t service_identifier_u32 = 0;
+    bool rating_group_present = false;
+    bool service_identifier_present = false;
 
     qry = *msg;
 
@@ -605,7 +714,8 @@ static int ocs_gy_ccr_cb(
             CHECK_FCT(fd_avp_search_avp(avpch1, Rating_Group, &avprg));
             if (avprg) {
                 CHECK_FCT(fd_msg_avp_hdr(avprg, &hdr));
-                rating_group = hdr->avp_value->i32;
+                rating_group_u32 = hdr->avp_value->u32;
+                rating_group_present = true;
             }
         }
         if (ogs_diam_gy_service_id) {
@@ -614,7 +724,8 @@ static int ocs_gy_ccr_cb(
                     ogs_diam_gy_service_id, &avpsi));
             if (avpsi) {
                 CHECK_FCT(fd_msg_avp_hdr(avpsi, &hdr));
-                service_identifier = hdr->avp_value->i32;
+                service_identifier_u32 = hdr->avp_value->u32;
+                service_identifier_present = true;
             }
         }
     }
@@ -628,6 +739,76 @@ static int ocs_gy_ccr_cb(
         return ocs_ro_handle_ccr(msg, avp, sess, opaque, act,
                 cc_request_type, cc_request_number, sid, imsi);
     }
+
+    /*
+     * Multi-service gate.
+     *
+     * Every MSCC group is decoded and validated here. Only a single, valid
+     * group may proceed to the existing single-service accounting path; a
+     * multi-service request is answered group by group with an explicit
+     * failure and no financial mutation. Identifiers outside the range the
+     * persistent model can represent are refused rather than truncated.
+     */
+    {
+        ocs_gy_request_t mreq;
+        const char *reason = NULL;
+        int i;
+        bool refuse = false;
+
+        if (ocs_gy_request_parse(qry, apn, &mreq) != 0) {
+            ogs_error("[ocs] CCR service-group decode failed: "
+                      "imsi=%s session=%s", imsi[0] ? imsi : "unknown",
+                    sid ? (char *)sid : "unknown");
+            return ocs_gy_send_error_cca(msg,
+                    "DIAMETER_UNABLE_TO_COMPLY",
+                    cc_request_type, cc_request_number);
+        }
+
+        if (mreq.oversized) {
+            refuse = true;
+            reason = "too_many_service_groups";
+        } else if (mreq.duplicate_identity) {
+            refuse = true;
+            reason = mreq.conflicting_identity ?
+                    "conflicting_service_units" : "duplicate_service_identity";
+        } else if (mreq.total > 1) {
+            refuse = true;
+            reason = "multi_service_unsupported";
+        } else {
+            for (i = 0; i < mreq.count; i++) {
+                const ocs_gy_service_group_t *g = &mreq.groups[i];
+
+                if (g->status != OCS_GY_GROUP_OK) {
+                    refuse = true;
+                    reason = ocs_gy_group_status_reason(g->status);
+                    break;
+                }
+                if ((g->service.rating_group_present &&
+                     g->service.rating_group > INT32_MAX) ||
+                    (g->service.service_identifier_present &&
+                     g->service.service_identifier > INT32_MAX)) {
+                    refuse = true;
+                    reason = "unsupported_identifier_range";
+                    break;
+                }
+            }
+        }
+
+        if (refuse) {
+            ogs_warn("[ocs] CCR service groups refused: imsi=%s apn=%s "
+                     "session=%s cc_request_type=%u groups=%d reason=%s",
+                    imsi[0] ? imsi : "unknown",
+                    apn[0] ? apn : "unknown",
+                    sid ? (char *)sid : "unknown",
+                    cc_request_type, mreq.total,
+                    reason ? reason : "unsupported");
+            return ocs_gy_send_cca_multi(msg, sid, imsi, apn,
+                    cc_request_type, cc_request_number, &mreq, reason);
+        }
+    }
+
+    rating_group = (int)rating_group_u32;
+    service_identifier = (int)service_identifier_u32;
 
     ogs_info("[ocs] CCR imsi=%s apn=%s session=%s "
              "cc_request_type=%d cc_request_number=%d "
@@ -710,9 +891,11 @@ static int ocs_gy_ccr_cb(
         /* Step 4: Select the tariff rule deterministically. */
         {
             ocs_db_tariff_decision_t decision;
-            ocs_tariff_select_status_t sel = ocs_db_select_tariff_rule(
+            ocs_tariff_select_status_t sel = ocs_db_select_tariff_rule_u32(
                     subscriber.plan_id, apn[0] ? apn : "",
-                    rating_group, service_identifier, &rule, &decision);
+                    rating_group_u32, rating_group_present,
+                    service_identifier_u32, service_identifier_present,
+                    &rule, &decision);
 
             if (!apn[0] || sel != OCS_TARIFF_SELECT_OK) {
                 ogs_warn("[ocs] CCR-I tariff rule not selected: "
@@ -1086,9 +1269,11 @@ static int ocs_gy_ccr_cb(
 
         {
             ocs_db_tariff_decision_t decision;
-            ocs_tariff_select_status_t sel = ocs_db_select_tariff_rule(
+            ocs_tariff_select_status_t sel = ocs_db_select_tariff_rule_u32(
                     subscriber.plan_id, apn[0] ? apn : "",
-                    rating_group, service_identifier, &rule, &decision);
+                    rating_group_u32, rating_group_present,
+                    service_identifier_u32, service_identifier_present,
+                    &rule, &decision);
 
             rule_selected = (apn[0] && sel == OCS_TARIFF_SELECT_OK);
             if (!rule_selected) {
@@ -1477,9 +1662,11 @@ static int ocs_gy_ccr_cb(
         if (imsi[0] &&
             ocs_db_find_subscriber_by_imsi(imsi, &subscriber) == OGS_OK) {
             ocs_db_tariff_decision_t decision;
-            ocs_tariff_select_status_t sel = ocs_db_select_tariff_rule(
+            ocs_tariff_select_status_t sel = ocs_db_select_tariff_rule_u32(
                     subscriber.plan_id, apn[0] ? apn : "",
-                    rating_group, service_identifier, &rule, &decision);
+                    rating_group_u32, rating_group_present,
+                    service_identifier_u32, service_identifier_present,
+                    &rule, &decision);
 
             rule_selected = (apn[0] && sel == OCS_TARIFF_SELECT_OK);
             if (rule_selected) {
