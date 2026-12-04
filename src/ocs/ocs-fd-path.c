@@ -22,6 +22,7 @@
 #include "ocs-ro-path.h"
 #include "ocs-db.h"
 #include "ocs-gy-service.h"
+#include "ocs-gy-exec.h"
 #include "metrics.h"
 
 /* Restore OCS log domain after ogs-metrics.h redefined it */
@@ -57,6 +58,9 @@ struct sess_state {
 static struct session_handler *ocs_gy_reg = NULL;
 static struct disp_hdl *hdl_gy_fb = NULL;
 static struct disp_hdl *hdl_gy_ccr = NULL;
+
+static int ocs_gy_add_final_unit_indication(
+        struct avp *mscc, int32_t action);
 
 static void ocs_gy_state_cleanup(
         struct sess_state *sess_data, os0_t sid, void *opaque)
@@ -222,6 +226,132 @@ static int ocs_gy_send_cca_multi(struct msg **msg, os0_t sid,
             apn && apn[0] ? apn : "unknown",
             sid ? (char *)sid : "unknown",
             cc_request_type, req->total, reason ? reason : "unsupported");
+
+    CHECK_FCT(fd_msg_send(msg, NULL, NULL));
+    return 0;
+}
+
+/*
+ * Build a CCA from committed per-service outcomes.
+ *
+ * Each MSCC reflects what was durably recorded: a grant only when a
+ * reservation was actually allocated, the group Result-Code, validity and
+ * Final-Unit-Indication. A CCR-T answer carries no MSCC, matching the
+ * single-service contract.
+ */
+static int ocs_gy_send_cca_outcome(struct msg **msg, os0_t sid,
+        const char *imsi, const char *apn, uint32_t cc_request_type,
+        uint32_t cc_request_number, const ocs_db_gy_outcome_t *o,
+        const char *reason)
+{
+    struct msg *ans = NULL;
+    struct avp *avp = NULL;
+    union avp_value val;
+    int i;
+
+    (void)sid;
+
+    CHECK_FCT(fd_msg_new_answer_from_req(fd_g_config->cnf_dict, msg, 0));
+    ans = *msg;
+
+    CHECK_FCT(fd_msg_avp_new(ogs_diam_auth_application_id, 0, &avp));
+    val.u32 = OGS_DIAM_GY_APPLICATION_ID;
+    CHECK_FCT(fd_msg_avp_setvalue(avp, &val));
+    CHECK_FCT(fd_msg_avp_add(ans, MSG_BRW_LAST_CHILD, avp));
+
+    avp = NULL;
+    CHECK_FCT(fd_msg_avp_new(ogs_diam_gy_cc_request_type, 0, &avp));
+    val.u32 = cc_request_type;
+    CHECK_FCT(fd_msg_avp_setvalue(avp, &val));
+    CHECK_FCT(fd_msg_avp_add(ans, MSG_BRW_LAST_CHILD, avp));
+
+    avp = NULL;
+    CHECK_FCT(fd_msg_avp_new(ogs_diam_gy_cc_request_number, 0, &avp));
+    val.u32 = cc_request_number;
+    CHECK_FCT(fd_msg_avp_setvalue(avp, &val));
+    CHECK_FCT(fd_msg_avp_add(ans, MSG_BRW_LAST_CHILD, avp));
+
+    if (cc_request_type != OGS_DIAM_GY_CC_REQUEST_TYPE_TERMINATION_REQUEST) {
+        for (i = 0; i < o->group_count; i++) {
+            const ocs_db_gy_group_t *g = &o->groups[i];
+            struct avp *mscc = NULL;
+            struct avp *rc = NULL;
+
+            CHECK_FCT(fd_msg_avp_new(ogs_diam_gy_multiple_services_cc, 0,
+                    &mscc));
+
+            if (g->rating_group_present && Rating_Group) {
+                struct avp *rg = NULL;
+
+                CHECK_FCT(fd_msg_avp_new(Rating_Group, 0, &rg));
+                val.u32 = g->rating_group;
+                CHECK_FCT(fd_msg_avp_setvalue(rg, &val));
+                CHECK_FCT(fd_msg_avp_add(mscc, MSG_BRW_LAST_CHILD, rg));
+            }
+            if (g->service_identifier_present && ogs_diam_gy_service_id) {
+                struct avp *si = NULL;
+
+                CHECK_FCT(fd_msg_avp_new(ogs_diam_gy_service_id, 0, &si));
+                val.u32 = g->service_identifier;
+                CHECK_FCT(fd_msg_avp_setvalue(si, &val));
+                CHECK_FCT(fd_msg_avp_add(mscc, MSG_BRW_LAST_CHILD, si));
+            }
+
+            if (g->granted_octets > 0) {
+                struct avp *gsu = NULL;
+                struct avp *oct = NULL;
+
+                CHECK_FCT(fd_msg_avp_new(Granted_Service_Unit, 0, &gsu));
+                CHECK_FCT(fd_msg_avp_new(ogs_diam_gy_cc_total_octets, 0,
+                        &oct));
+                val.u64 = (uint64_t)g->granted_octets;
+                CHECK_FCT(fd_msg_avp_setvalue(oct, &val));
+                CHECK_FCT(fd_msg_avp_add(gsu, MSG_BRW_LAST_CHILD, oct));
+                CHECK_FCT(fd_msg_avp_add(mscc, MSG_BRW_LAST_CHILD, gsu));
+            }
+
+            if (g->validity_time > 0) {
+                struct avp *vt = NULL;
+
+                CHECK_FCT(fd_msg_avp_new(Validity_Time, 0, &vt));
+                val.u32 = g->validity_time;
+                CHECK_FCT(fd_msg_avp_setvalue(vt, &val));
+                CHECK_FCT(fd_msg_avp_add(mscc, MSG_BRW_LAST_CHILD, vt));
+            }
+
+            if (g->final_unit) {
+                CHECK_FCT(ocs_gy_add_final_unit_indication(mscc,
+                        g->final_unit_action));
+            }
+
+            if (ogs_diam_result_code) {
+                CHECK_FCT(fd_msg_avp_new(ogs_diam_result_code, 0, &rc));
+                val.u32 = g->result_code;
+                CHECK_FCT(fd_msg_avp_setvalue(rc, &val));
+                CHECK_FCT(fd_msg_avp_add(mscc, MSG_BRW_LAST_CHILD, rc));
+            }
+
+            CHECK_FCT(fd_msg_avp_add(ans, MSG_BRW_LAST_CHILD, mscc));
+        }
+    }
+
+    fd_msg_rescode_set(ans,
+            o->cca_result == 2001 ? (char *)"DIAMETER_SUCCESS" :
+                (char *)"DIAMETER_UNABLE_TO_COMPLY",
+            reason ? (char *)reason : NULL, NULL, 1);
+
+    for (i = 0; i < o->group_count; i++) {
+        const ocs_db_gy_group_t *g = &o->groups[i];
+
+        ogs_info("[ocs] CCA multi imsi=%s session=%s type=%u order=%d "
+                 "rg=%u si=%u rule=%s granted=%lld result=%u final_unit=%d",
+                imsi && imsi[0] ? imsi : "unknown",
+                sid ? (char *)sid : "unknown", cc_request_type, i,
+                g->rating_group, g->service_identifier,
+                g->rule_id[0] ? g->rule_id : "-",
+                (long long)g->granted_octets, g->result_code,
+                g->final_unit);
+    }
 
     CHECK_FCT(fd_msg_send(msg, NULL, NULL));
     return 0;
@@ -771,9 +901,6 @@ static int ocs_gy_ccr_cb(
             refuse = true;
             reason = mreq.conflicting_identity ?
                     "conflicting_service_units" : "duplicate_service_identity";
-        } else if (mreq.total > 1) {
-            refuse = true;
-            reason = "multi_service_unsupported";
         } else {
             for (i = 0; i < mreq.count; i++) {
                 const ocs_gy_service_group_t *g = &mreq.groups[i];
@@ -846,6 +973,43 @@ static int ocs_gy_ccr_cb(
                     reason ? reason : "unsupported");
             return ocs_gy_send_cca_multi(msg, sid, imsi, apn,
                     cc_request_type, cc_request_number, &mreq, reason);
+        }
+
+        if (mreq.total > 1) {
+            ocs_db_gy_outcome_t outcome;
+            ocs_gy_exec_rc_t erc;
+
+            memset(&outcome, 0, sizeof(outcome));
+            erc = ocs_gy_execute_multi(&mreq, imsi,
+                    sid ? (char *)sid : "", apn, cc_request_type,
+                    cc_request_number, &outcome);
+
+            if (erc == OCS_GY_EXEC_OK || erc == OCS_GY_EXEC_REPLAY) {
+                return ocs_gy_send_cca_outcome(msg, sid, imsi, apn,
+                        cc_request_type, cc_request_number, &outcome, NULL);
+            }
+            if (erc == OCS_GY_EXEC_CONFLICT) {
+                ogs_error("[ocs] CCR request identity reused with a "
+                          "different payload: imsi=%s session=%s",
+                        imsi[0] ? imsi : "unknown",
+                        sid ? (char *)sid : "unknown");
+                return ocs_gy_send_error_cca(msg,
+                        "DIAMETER_UNABLE_TO_COMPLY",
+                        cc_request_type, cc_request_number);
+            }
+            if (erc == OCS_GY_EXEC_UNAVAILABLE) {
+                return ocs_gy_send_cca_multi(msg, sid, imsi, apn,
+                        cc_request_type, cc_request_number, &mreq,
+                        "subscriber_or_plan_unavailable");
+            }
+            if (outcome.group_count > 0) {
+                return ocs_gy_send_cca_outcome(msg, sid, imsi, apn,
+                        cc_request_type, cc_request_number, &outcome,
+                        "execution_incomplete");
+            }
+            return ocs_gy_send_cca_multi(msg, sid, imsi, apn,
+                    cc_request_type, cc_request_number, &mreq,
+                    "execution_incomplete");
         }
     }
 
