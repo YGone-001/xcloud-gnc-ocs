@@ -1137,6 +1137,31 @@ static void scenario_gy_release(const char *imsi, const char *session,
     fflush(stdout);
 }
 
+/* ── tariff selection driver ───────────────────────────────────────── */
+
+static void scenario_tariff_select(const char *plan, const char *apn,
+        int rating_group, int service_identifier)
+{
+    ocs_db_tariff_rule_t rule;
+    ocs_db_tariff_decision_t d;
+    ocs_tariff_select_status_t st;
+
+    st = ocs_db_select_tariff_rule(plan, apn, rating_group,
+            service_identifier, &rule, &d);
+
+    printf("DECISION status=%d rule=%s level=%d priority=%d "
+           "reason=%s eligible=%d total=%d flags=%d conflict=%s "
+           "charging_type=%s unit=%s quota=%lld\n",
+            (int)st, d.rule_id[0] ? d.rule_id : "-", d.specificity,
+            d.priority, d.reason, d.candidates_eligible,
+            d.candidates_total, d.flags,
+            d.conflict_rule_id[0] ? d.conflict_rule_id : "-",
+            d.charging_type[0] ? d.charging_type : "-",
+            d.unit[0] ? d.unit : "-",
+            (long long)d.quota_per_grant);
+    fflush(stdout);
+}
+
 /* ── main ────────────────────────────────────────────────────────── */
 
 static int usage(void)
@@ -1193,6 +1218,7 @@ int main(int argc, char **argv)
                !strcmp(scenario, "gy-resurrect-competitor") ||
                !strcmp(scenario, "gy-settle") ||
                !strcmp(scenario, "gy-release") ||
+               !strcmp(scenario, "tariff-select") ||
                !strcmp(scenario, "release-delta-a") ||
                !strcmp(scenario, "release-delta-b") ||
                !strcmp(scenario, "settle-mutex") ||
@@ -1270,6 +1296,11 @@ int main(int argc, char **argv)
                     argc > 4 ? strtoull(argv[4], NULL, 10) : 100,
                     argc > 5 ? argv[5] : NULL,
                     argc > 6 ? argv[6] : NULL);
+        } else if (!strcmp(scenario, "tariff-select")) {
+            scenario_tariff_select(argc > 2 ? argv[2] : "",
+                    argc > 3 ? argv[3] : "",
+                    argc > 4 ? atoi(argv[4]) : 0,
+                    argc > 5 ? atoi(argv[5]) : 0);
         } else if (!strcmp(scenario, "gy-release")) {
             scenario_gy_release(argc > 2 ? argv[2] : "999000000000966",
                     argc > 3 ? argv[3] : "fence-gy;1",

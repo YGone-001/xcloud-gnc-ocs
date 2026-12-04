@@ -383,6 +383,122 @@ reject_case int64max_plus_one 9223372036854775808
 reject_case uint64max 18446744073709551615
 reject_case directional_overflow 0 --used-form overflow --terminate-form total
 
+# ── 5. deterministic tariff rule selection ───────────────────────────
+echo ""
+echo "== rating rule selection =="
+
+seed_with_rules() { # imsi session plan total rules-array
+    local imsi="$1" sid="$2" plan="$3" total="$4" rules="$5"
+    mongosh_q "
+        db.ocs_subscribers.deleteMany({imsi:'$imsi'});
+        db.ocs_balances.deleteMany({imsi:'$imsi'});
+        db.ocs_sessions.deleteMany({session_id:'$sid'});
+        db.ocs_reservations.deleteMany({session_id:'$sid'});
+        db.ocs_usage_records.deleteMany({session_id:'$sid'});
+        db.ocs_tariff_plans.deleteMany({plan_id:'$plan'});
+        db.ocs_subscribers.insertOne({imsi:'$imsi', msisdn:'999000000000',
+            status:'active', plan_id:'$plan'});
+        db.ocs_balances.insertOne({imsi:'$imsi',
+            data_total:NumberLong('$total'), data_used:NumberLong(0),
+            data_reserved:NumberLong(0),
+            data_available:NumberLong('$total'), version:NumberInt(1)});
+        db.ocs_tariff_plans.insertOne({plan_id:'$plan',
+            quota_per_grant:NumberLong(1000), validity_time:NumberInt(300),
+            rules: $rules});
+    " >/dev/null 2>&1
+}
+
+rule_id_of() { # session
+    mongosh_q "
+        var r = db.ocs_reservations.findOne({session_id:'$1'});
+        print(r && r.tariff_rule_id ? r.tariff_rule_id : 'missing');
+    " | tr -d '\r'
+}
+
+reservations_of() { # session
+    mongosh_q "print(db.ocs_reservations.countDocuments({session_id:'$1'}))" \
+        | tr -d '\r'
+}
+
+RULES_A='[{rule_id:"rate_low",apn:"internet",rating_group:NumberInt(1001),
+    service_identifier:NumberInt(1),unit:"octets",
+    quota_per_grant:NumberLong(5000),validity_time:NumberInt(300),
+    charging_type:"free",priority:NumberInt(5)},
+   {rule_id:"rate_high",apn:"internet",rating_group:NumberInt(1001),
+    service_identifier:NumberInt(1),unit:"octets",
+    quota_per_grant:NumberLong(777),validity_time:NumberInt(300),
+    charging_type:"data_volume",priority:NumberInt(9)}]'
+RULES_B='[{rule_id:"rate_high",apn:"internet",rating_group:NumberInt(1001),
+    service_identifier:NumberInt(1),unit:"octets",
+    quota_per_grant:NumberLong(777),validity_time:NumberInt(300),
+    charging_type:"data_volume",priority:NumberInt(9)},
+   {rule_id:"rate_low",apn:"internet",rating_group:NumberInt(1001),
+    service_identifier:NumberInt(1),unit:"octets",
+    quota_per_grant:NumberLong(5000),validity_time:NumberInt(300),
+    charging_type:"free",priority:NumberInt(5)}]'
+
+AMBIG='[{rule_id:"amb_a",apn:"internet",rating_group:NumberInt(1001),
+    service_identifier:NumberInt(1),unit:"octets",
+    quota_per_grant:NumberLong(300),charging_type:"data_volume",
+    priority:NumberInt(1)},
+   {rule_id:"amb_b",apn:"internet",rating_group:NumberInt(1001),
+    service_identifier:NumberInt(1),unit:"octets",
+    quota_per_grant:NumberLong(900),charging_type:"data_volume",
+    priority:NumberInt(1)}]'
+seed_with_rules 999000000000983 "rate-amb;1" plan_rate_amb 100000000 "$AMBIG"
+peer_run rate-amb 999000000000983 "rate-amb;1" --requested 5000 \
+    --expect-initial 5012 --skip-terminate
+assert_eq "D3: ambiguous configuration is refused" 1 \
+    "$(echo "$PEER_OUT" | grep -c '^RESULT I result=5012 ')"
+assert_eq "D3: refusal creates no reservation" 0 \
+    "$(reservations_of 'rate-amb;1')"
+read -r USED RES AVAIL TOTAL <<<"$(balance 999000000000983)"
+assert_eq "D3: refusal mutates nothing" "0 0 100000000" "$USED $RES $AVAIL"
+
+RG_ONLY='[{rule_id:"rg_other",apn:"internet",rating_group:NumberInt(2002),
+    service_identifier:NumberInt(1),unit:"octets",
+    quota_per_grant:NumberLong(500),charging_type:"data_volume"}]'
+seed_with_rules 999000000000984 "rate-rg;1" plan_rate_rg 100000000 "$RG_ONLY"
+peer_run rate-rg 999000000000984 "rate-rg;1" --requested 5000 \
+    --expect-initial 5012 --skip-terminate
+assert_eq "D4: explicit Rating-Group mismatch is refused" 1 \
+    "$(echo "$PEER_OUT" | grep -c '^RESULT I result=5012 ')"
+assert_eq "D4: mismatch creates no reservation" 0 \
+    "$(reservations_of 'rate-rg;1')"
+
+# CCR-U after the tariff rule disappeared: usage must still be settled.
+seed_with_rules 999000000000985 "rate-u;1" plan_rate_u 100000000 "$RULES_A"
+peer_run rate-u-open 999000000000985 "rate-u;1" --requested 1000 \
+    --skip-terminate
+expect_result rate-u-open I 2001
+mongosh_q "db.ocs_tariff_plans.updateOne({plan_id:'plan_rate_u'},
+    {\$set:{rules:[]}});" >/dev/null 2>&1
+peer_run rate-u-close 999000000000985 "rate-u;1" --skip-initial \
+    --update-used 600 --terminate-used 0
+assert_eq "D5: CCR-U without a rule still answers 2001" 1 \
+    "$(echo "$PEER_OUT" | grep -c '^RESULT U result=2001 granted=0 gsu=0')"
+expect_result rate-u-close T 2001
+read -r USED RES AVAIL TOTAL <<<"$(balance 999000000000985)"
+assert_eq "D5: reported usage is still charged" 600 "$USED"
+assert_eq "D5: reservation settled once" 0 "$RES"
+assert_eq "D5: session closed" closed "$(session_state 'rate-u;1')"
+check_b1 999000000000985
+
+# CCR-T after the tariff rule disappeared: final usage must still be settled.
+seed_with_rules 999000000000986 "rate-t;1" plan_rate_t 100000000 "$RULES_A"
+peer_run rate-t-open 999000000000986 "rate-t;1" --requested 1000 \
+    --skip-terminate
+expect_result rate-t-open I 2001
+mongosh_q "db.ocs_tariff_plans.deleteMany({plan_id:'plan_rate_t'});" \
+    >/dev/null 2>&1
+peer_run rate-t-close 999000000000986 "rate-t;1" --skip-initial \
+    --terminate-used 300
+expect_result rate-t-close T 2001
+read -r USED RES AVAIL TOTAL <<<"$(balance 999000000000986)"
+assert_eq "D6: CCR-T settles without a selectable rule" 300 "$USED"
+assert_eq "D6: no quota remains reserved" 0 "$RES"
+check_b1 999000000000986
+
 echo ""
 echo "diameter gy: passed=$PASS failed=$FAIL"
 [ "$FAIL" = "0" ] || exit 1

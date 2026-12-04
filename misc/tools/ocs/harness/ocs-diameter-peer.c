@@ -62,6 +62,10 @@ typedef struct {
     uint32_t expect_initial;
     uint32_t expect_update;
     uint32_t expect_terminate;
+    uint32_t rating_group;
+    uint32_t service_identifier;
+    int omit_rating_group;
+    int omit_service_identifier;
 } opts_t;
 
 static opts_t opt;
@@ -321,10 +325,21 @@ static int send_ccr(const char *step, int type, int number, uint64_t value,
     }
 
     if (fd_msg_avp_new(dict_avp("Multiple-Services-Credit-Control"), 0,
-                &mscc) != 0 ||
-        avp_add_u32(NULL, mscc, "Rating-Group", 1001) != 0 ||
-        avp_add_u32(NULL, mscc, "Service-Identifier", 1) != 0) {
+                &mscc) != 0) {
         fprintf(stderr, "%s: cannot build MSCC\n", step);
+        fd_msg_free(msg);
+        return -1;
+    }
+    if (!opt.omit_rating_group &&
+        avp_add_u32(NULL, mscc, "Rating-Group", opt.rating_group) != 0) {
+        fprintf(stderr, "%s: cannot add Rating-Group\n", step);
+        fd_msg_free(msg);
+        return -1;
+    }
+    if (!opt.omit_service_identifier &&
+        avp_add_u32(NULL, mscc, "Service-Identifier",
+                opt.service_identifier) != 0) {
+        fprintf(stderr, "%s: cannot add Service-Identifier\n", step);
         fd_msg_free(msg);
         return -1;
     }
@@ -497,6 +512,10 @@ int main(int argc, char **argv)
         { "expect-initial",  required_argument, NULL, 'I' },
         { "expect-update",   required_argument, NULL, 'P' },
         { "expect-terminate", required_argument, NULL, 'Q' },
+        { "rating-group",    required_argument, NULL, 'g' },
+        { "service-identifier", required_argument, NULL, 'n' },
+        { "omit-rating-group", no_argument, NULL, 'G' },
+        { "omit-service-identifier", no_argument, NULL, 'N' },
         { "debug",           no_argument, NULL, 'd' },
         { "help",            no_argument, NULL, 'h' },
         { NULL, 0, NULL, 0 }
@@ -513,6 +532,8 @@ int main(int argc, char **argv)
      * dispatch this CCR to the Ro voice handler, so it must not be reused.
      */
     opt.service_context = "32251@3gpp.org";
+    opt.rating_group = 1001;
+    opt.service_identifier = 1;
     opt.expect_initial = 2001;
     opt.expect_update = 2001;
     opt.expect_terminate = 2001;
@@ -520,7 +541,7 @@ int main(int argc, char **argv)
     opt.terminate_form_set = 0;
 
     while ((c = getopt_long(argc, argv,
-                    "c:i:r:m:a:s:q:u:t:f:F:I:P:Q:UTSXdh",
+                    "c:i:r:m:a:s:q:u:t:f:F:I:P:Q:g:n:GNUTSXdh",
                     long_opts, NULL)) != -1) {
         switch (c) {
         case 'c': opt.conf = optarg; break;
@@ -589,6 +610,12 @@ int main(int argc, char **argv)
                           "expect-update"); break;
         case 'Q': opt.expect_terminate = (uint32_t)parse_u64(optarg,
                           "expect-terminate"); break;
+        case 'g': opt.rating_group = (uint32_t)parse_u64(optarg,
+                          "rating-group"); break;
+        case 'n': opt.service_identifier = (uint32_t)parse_u64(optarg,
+                          "service-identifier"); break;
+        case 'G': opt.omit_rating_group = 1; break;
+        case 'N': opt.omit_service_identifier = 1; break;
         case 'd': opt.debug = 1; break;
         case 'h': usage(argv[0]); return 0;
         default: usage(argv[0]); return 64;

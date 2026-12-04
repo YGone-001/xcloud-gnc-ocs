@@ -140,6 +140,9 @@ jobs:
       - name: Gy durable mutation fencing and receipt retirement
         run: ./misc/tools/ocs/run-recon-isolated.sh misc/tools/ocs/test-gy-mutation-fencing.sh
 
+      - name: Deterministic tariff rule selection
+        run: ./misc/tools/ocs/run-recon-isolated.sh misc/tools/ocs/test-tariff-selection.sh
+
       - name: Diameter Gy integration (transport, lifecycle, 64-bit matrix)
         run: ./misc/tools/ocs/test-diameter-gy.sh
 
