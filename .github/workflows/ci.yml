@@ -157,6 +157,9 @@ jobs:
       - name: Gy operation retirement and historical evidence
         run: ./misc/tools/ocs/run-recon-isolated.sh misc/tools/ocs/test-gy-fence-retirement.sh
 
+      - name: Gy durable allocation and crash recovery
+        run: ./misc/tools/ocs/run-recon-isolated.sh misc/tools/ocs/test-gy-durable-allocation.sh
+
       - name: Diameter Gy integration (transport, lifecycle, 64-bit matrix)
         run: ./misc/tools/ocs/test-diameter-gy.sh
 
