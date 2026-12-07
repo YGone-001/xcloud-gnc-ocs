@@ -8,7 +8,9 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 ocs_test_env_require
 
 ROOT="$(cd "$HERE/../../.." && pwd)"
-HARNESS="$ROOT/build/src/ocs/ocs-recon-harness"
+BUILD_DIR="$ROOT/build-isolated"
+[ -x "$BUILD_DIR/src/ocs/ocs-recon-harness" ] || BUILD_DIR="$ROOT/build"
+HARNESS="$BUILD_DIR/src/ocs/ocs-recon-harness"
 URI="$OCS_TEST_MONGODB_URI"
 WORK="$OCS_TEST_WORKDIR/multi-exec"
 mkdir -p "$WORK"

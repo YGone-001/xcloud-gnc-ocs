@@ -9,6 +9,9 @@ set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 . "$HERE/lib/ocs-test-env.sh"
 ocs_test_env_require
+ROOT_DIR="$(cd "$HERE/../../.." && pwd)"
+BUILD_DIR="$ROOT_DIR/build-isolated"
+[ -x "$BUILD_DIR/src/ocs/ocs-recon-harness" ] || BUILD_DIR="$ROOT_DIR/build"
 
 BASE="$(ocs_test_env_http)"
 MANIFEST="$OCS_TEST_ISOLATION_MANIFEST"
@@ -118,7 +121,7 @@ else
 fi
 
 # A verified environment must also accept fixture writes.
-if "$HERE/../../../build/src/ocs/ocs-recon-harness" isolation-probe >/dev/null 2>&1; then
+if "$BUILD_DIR/src/ocs/ocs-recon-harness" isolation-probe >/dev/null 2>&1; then
     pass "verified environment accepts a fixture write"
 else
     fail "verified environment rejected a legitimate fixture write"

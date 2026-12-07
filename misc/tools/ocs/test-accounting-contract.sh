@@ -11,7 +11,9 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 ocs_test_env_require
 
 ROOT="$(cd "$HERE/../../.." && pwd)"
-HARNESS="$ROOT/build/src/ocs/ocs-recon-harness"
+BUILD_DIR="$ROOT/build-isolated"
+[ -x "$BUILD_DIR/src/ocs/ocs-recon-harness" ] || BUILD_DIR="$ROOT/build"
+HARNESS="$BUILD_DIR/src/ocs/ocs-recon-harness"
 URI="$OCS_TEST_MONGODB_URI"
 PASS=0
 FAIL=0
@@ -170,7 +172,7 @@ assert_eq "protocol-3 plan applies exactly once" "100 0 9900" "$U $R $A"
 assert_eq "protocol-3 reservation settled" settled "$(resv 'contract-gy;1' state)"
 assert_eq "protocol-3 receipt retired" 0 \
     "$(m "print(Object.keys(db.ocs_balances.findOne({imsi:'999000000000961'}).gy_receipts||{}).length)" | tr -d '\r')"
-assert_eq "protocol-3 fence tombstone retained" 1 \
+assert_eq "protocol-3 fence retired from the hot state" 0 \
     "$(m "print(Object.keys(db.ocs_balances.findOne({imsi:'999000000000961'}).gy_fence||{}).length)" | tr -d '\r')"
 b1 999000000000961
 "$HARNESS" settle-contract >/dev/null 2>&1

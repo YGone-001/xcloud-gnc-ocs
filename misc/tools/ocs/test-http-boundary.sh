@@ -14,6 +14,9 @@ set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 . "$HERE/lib/ocs-test-env.sh"
 ocs_test_env_require
+ROOT_DIR="$(cd "$HERE/../../.." && pwd)"
+BUILD_DIR="$ROOT_DIR/build-isolated"
+[ -x "$BUILD_DIR/src/ocs/ocs-recon-harness" ] || BUILD_DIR="$ROOT_DIR/build"
 
 BASE="$(ocs_test_env_http)"
 DB="$(ocs_test_env_dbname "$OCS_TEST_MONGODB_URI")"
@@ -134,8 +137,8 @@ else
 fi
 rm -f /tmp/ocs_test_scan_delay_ms
 
-if [ -x "$HERE/../../../build/src/ocs/ocs-recon-harness" ]; then
-    "$HERE/../../../build/src/ocs/ocs-recon-harness" scan-overlap >/dev/null 2>&1 \
+if [ -x "$BUILD_DIR/src/ocs/ocs-recon-harness" ]; then
+    "$BUILD_DIR/src/ocs/ocs-recon-harness" scan-overlap >/dev/null 2>&1 \
         && pass "scan overlap guard still rejects concurrent scans" \
         || fail "scan overlap guard regression"
 fi

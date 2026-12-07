@@ -9,7 +9,9 @@ set -uo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/../../.." && pwd)"
-HARNESS="$ROOT/build/src/ocs/ocs-recon-harness"
+BUILD_DIR="$ROOT/build-isolated"
+[ -x "$BUILD_DIR/src/ocs/ocs-recon-harness" ] || BUILD_DIR="$ROOT/build"
+HARNESS="$BUILD_DIR/src/ocs/ocs-recon-harness"
 MONGOD_BIN="${MONGOD_BIN:-mongod}"
 TEST_DB="ocs_isolation_negative"
 

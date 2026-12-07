@@ -26,8 +26,10 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 ocs_test_env_require
 
 ROOT="$(cd "$HERE/../../.." && pwd)"
+BUILD_DIR="$ROOT/build-isolated"
+[ -x "$BUILD_DIR/src/ocs/ocs-recon-harness" ] || BUILD_DIR="$ROOT/build"
 PEER="$(printenv OCS_DIAMETER_PEER_BIN || true)"
-[ -n "$PEER" ] || PEER="$ROOT/build/src/ocs/ocs-diameter-peer"
+[ -n "$PEER" ] || PEER="$BUILD_DIR/src/ocs/ocs-diameter-peer"
 URI="$OCS_TEST_MONGODB_URI"
 CASEDIR="$OCS_TEST_WORKDIR/diameter"
 mkdir -p "$CASEDIR"

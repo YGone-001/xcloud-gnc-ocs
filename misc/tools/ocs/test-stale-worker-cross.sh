@@ -10,8 +10,11 @@ set -uo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 . "$HERE/lib/ocs-test-env.sh"
 ocs_test_env_require
+ROOT_DIR="$(cd "$HERE/../../.." && pwd)"
+BUILD_DIR="$ROOT_DIR/build-isolated"
+[ -x "$BUILD_DIR/src/ocs/ocs-recon-harness" ] || BUILD_DIR="$ROOT_DIR/build"
 
-HARNESS="$HERE/../../../build/src/ocs/ocs-recon-harness"
+HARNESS="$BUILD_DIR/src/ocs/ocs-recon-harness"
 IMSI_SMS="999000000000921"
 IMSI_GY="999000000000922"
 SID_GY="cross-process-gy;1"

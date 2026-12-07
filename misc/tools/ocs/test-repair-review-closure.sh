@@ -18,7 +18,9 @@ set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/../../.." && pwd)"
-HARNESS="${OCS_RECON_HARNESS:-$ROOT/build/src/ocs/ocs-recon-harness}"
+BUILD_DIR="$ROOT/build-isolated"
+[ -x "$BUILD_DIR/src/ocs/ocs-recon-harness" ] || BUILD_DIR="$ROOT/build"
+HARNESS="${OCS_RECON_HARNESS:-$BUILD_DIR/src/ocs/ocs-recon-harness}"
 
 if [ ! -x "$HARNESS" ]; then
     echo "building ocs-recon-harness ..."

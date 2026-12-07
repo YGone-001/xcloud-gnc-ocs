@@ -14,7 +14,9 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 ocs_test_env_require
 
 ROOT="$(cd "$HERE/../../.." && pwd)"
-HARNESS="$ROOT/build/src/ocs/ocs-recon-harness"
+BUILD_DIR="$ROOT/build-isolated"
+[ -x "$BUILD_DIR/src/ocs/ocs-recon-harness" ] || BUILD_DIR="$ROOT/build"
+HARNESS="$BUILD_DIR/src/ocs/ocs-recon-harness"
 URI="$OCS_TEST_MONGODB_URI"
 WORK="$OCS_TEST_WORKDIR/fencing"
 mkdir -p "$WORK"
@@ -133,7 +135,11 @@ assert_bal "S1: exactly one settlement (100/0/9900)" "$IMSI1" "100 0 9900 10000"
 assert_eq "S1: reservation settled" settled "$(state_of "$SID1")"
 assert_eq "S1: no executable claim left" 0 "$(counter "$IMSI1" settle_tokens)"
 assert_eq "S1: applied receipt retired" 0 "$(counter "$IMSI1" gy_receipts)"
-assert_eq "S1: fence tombstone retained" 1 "$(counter "$IMSI1" gy_fence)"
+# CP3B: a terminal operation leaves the hot state; its identity survives in the
+# operation archive and admission answers it as already applied.
+assert_eq "S1: fence retired from the hot state" 0 "$(counter "$IMSI1" gy_fence)"
+assert_eq "S1: operation archived" 1 \
+    "$(m "print(db.ocs_gy_operation_archive.countDocuments({imsi:'$IMSI1'}))" | tr -d '\r')"
 grep -q "settle rc=0" "$WORK/s1c.log" \
     && fail "S1: stale C must not report a successful settlement" \
     || pass "S1: stale C could not settle"

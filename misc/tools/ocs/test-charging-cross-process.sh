@@ -16,7 +16,9 @@ set -uo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/../../.." && pwd)"
-HARNESS="${OCS_HARNESS_BIN:-$ROOT/build/src/ocs/ocs-charging-harness}"
+BUILD_DIR="$ROOT/build-isolated"
+[ -x "$BUILD_DIR/src/ocs/ocs-recon-harness" ] || BUILD_DIR="$ROOT/build"
+HARNESS="${OCS_HARNESS_BIN:-$BUILD_DIR/src/ocs/ocs-charging-harness}"
 . "$HERE/lib/ocs-test-manifest.sh"
 MONGOD_BIN="${MONGOD_BIN:-mongod}"
 TEST_DB="ocs_cross_process_test"
