@@ -386,242 +386,6 @@ static int ocs_gy_add_final_unit_indication(
 
     return 0;
 }
-static int ocs_gy_send_cca_initial(
-        struct msg **msg, os0_t sid,
-        char *imsi, char *apn, uint32_t cc_request_number,
-        uint64_t granted_octets, uint32_t validity_time,
-        int final_unit, int final_unit_action)
-{
-    struct msg *ans = NULL;
-    struct avp *avp = NULL;
-    struct avp *avpch1 = NULL;
-    struct avp *avpch2 = NULL;
-    union avp_value val;
-
-    /* Create answer from request */
-    CHECK_FCT(fd_msg_new_answer_from_req(
-            fd_g_config->cnf_dict, msg, 0));
-    ans = *msg;
-
-    /* Set Auth-Application-Id = Gy (4) */
-    CHECK_FCT(fd_msg_avp_new(ogs_diam_auth_application_id, 0, &avp));
-    val.u32 = OGS_DIAM_GY_APPLICATION_ID;
-    CHECK_FCT(fd_msg_avp_setvalue(avp, &val));
-    CHECK_FCT(fd_msg_avp_add(ans, MSG_BRW_LAST_CHILD, avp));
-
-    /* Echo CC-Request-Type = INITIAL_REQUEST (1) */
-    CHECK_FCT(fd_msg_avp_new(ogs_diam_gy_cc_request_type, 0, &avp));
-    val.u32 = OGS_DIAM_GY_CC_REQUEST_TYPE_INITIAL_REQUEST;
-    CHECK_FCT(fd_msg_avp_setvalue(avp, &val));
-    CHECK_FCT(fd_msg_avp_add(ans, MSG_BRW_LAST_CHILD, avp));
-
-    /* Echo CC-Request-Number */
-    CHECK_FCT(fd_msg_avp_new(ogs_diam_gy_cc_request_number, 0, &avp));
-    val.u32 = cc_request_number;
-    CHECK_FCT(fd_msg_avp_setvalue(avp, &val));
-    CHECK_FCT(fd_msg_avp_add(ans, MSG_BRW_LAST_CHILD, avp));
-
-    /*
-     * Multiple-Services-Credit-Control:
-     *   Granted-Service-Unit:
-     *     CC-Total-Octets = granted_octets
-     *   Validity-Time = validity_time
-     *   Final-Unit-Indication (optional)
-     */
-    CHECK_FCT(fd_msg_avp_new(
-            ogs_diam_gy_multiple_services_cc, 0, &avp));
-
-    /* Granted-Service-Unit grouped AVP */
-    CHECK_FCT(fd_msg_avp_new(Granted_Service_Unit, 0, &avpch1));
-
-    /* CC-Total-Octets inside Granted-Service-Unit */
-    CHECK_FCT(fd_msg_avp_new(ogs_diam_gy_cc_total_octets, 0, &avpch2));
-    val.u64 = granted_octets;
-    CHECK_FCT(fd_msg_avp_setvalue(avpch2, &val));
-    CHECK_FCT(fd_msg_avp_add(avpch1, MSG_BRW_LAST_CHILD, avpch2));
-
-    CHECK_FCT(fd_msg_avp_add(avp, MSG_BRW_LAST_CHILD, avpch1));
-
-    /* Validity-Time inside MSCC */
-    CHECK_FCT(fd_msg_avp_new(Validity_Time, 0, &avpch1));
-    val.u32 = validity_time;
-    CHECK_FCT(fd_msg_avp_setvalue(avpch1, &val));
-    CHECK_FCT(fd_msg_avp_add(avp, MSG_BRW_LAST_CHILD, avpch1));
-
-    /* Final-Unit-Indication inside MSCC (if applicable) */
-    if (final_unit) {
-        CHECK_FCT(ocs_gy_add_final_unit_indication(
-                avp, (int32_t)final_unit_action));
-    }
-
-    CHECK_FCT(fd_msg_avp_add(ans, MSG_BRW_LAST_CHILD, avp));
-
-    /* Set Result-Code = DIAMETER_SUCCESS (2001) */
-    CHECK_FCT(fd_msg_rescode_set(ans, (char *)"DIAMETER_SUCCESS", NULL, NULL, 1));
-
-    ogs_info("[ocs] CCA-I imsi=%s apn=%s session=%s "
-             "granted=%lu validity=%u "
-             "final_unit=%s final_unit_action=%s",
-            imsi ? imsi : "unknown",
-            apn ? apn : "unknown",
-            sid ? (char *)sid : "unknown",
-            (unsigned long)granted_octets,
-            validity_time,
-            final_unit ? "true" : "false",
-            final_unit ? "TERMINATE" : "-");
-
-    /* Send the answer */
-    CHECK_FCT(fd_msg_send(msg, NULL, NULL));
-
-    return 0;
-}
-
-/*
- * Build and send CCA for CCR-U.
- * granted_octets: dynamically calculated from remaining balance.
- * validity_time: from tariff plan or default.
- * Returns DIAMETER_SUCCESS on success, or a Diameter error code.
- */
-static int ocs_gy_send_cca_update(
-        struct msg **msg, os0_t sid,
-        char *imsi, char *apn, uint32_t cc_request_number,
-        uint64_t granted_octets, uint32_t validity_time,
-        int final_unit, int final_unit_action)
-{
-    struct msg *ans = NULL;
-    struct avp *avp = NULL;
-    struct avp *avpch1 = NULL;
-    struct avp *avpch2 = NULL;
-    union avp_value val;
-
-    /* Create answer from request */
-    CHECK_FCT(fd_msg_new_answer_from_req(
-            fd_g_config->cnf_dict, msg, 0));
-    ans = *msg;
-
-    /* Set Auth-Application-Id = Gy (4) */
-    CHECK_FCT(fd_msg_avp_new(ogs_diam_auth_application_id, 0, &avp));
-    val.u32 = OGS_DIAM_GY_APPLICATION_ID;
-    CHECK_FCT(fd_msg_avp_setvalue(avp, &val));
-    CHECK_FCT(fd_msg_avp_add(ans, MSG_BRW_LAST_CHILD, avp));
-
-    /* Echo CC-Request-Type = UPDATE_REQUEST (2) */
-    CHECK_FCT(fd_msg_avp_new(ogs_diam_gy_cc_request_type, 0, &avp));
-    val.u32 = OGS_DIAM_GY_CC_REQUEST_TYPE_UPDATE_REQUEST;
-    CHECK_FCT(fd_msg_avp_setvalue(avp, &val));
-    CHECK_FCT(fd_msg_avp_add(ans, MSG_BRW_LAST_CHILD, avp));
-
-    /* Echo CC-Request-Number */
-    CHECK_FCT(fd_msg_avp_new(ogs_diam_gy_cc_request_number, 0, &avp));
-    val.u32 = cc_request_number;
-    CHECK_FCT(fd_msg_avp_setvalue(avp, &val));
-    CHECK_FCT(fd_msg_avp_add(ans, MSG_BRW_LAST_CHILD, avp));
-
-    /*
-     * Multiple-Services-Credit-Control:
-     *   Granted-Service-Unit:
-     *     CC-Total-Octets = granted_octets
-     *   Validity-Time = validity_time
-     *   Final-Unit-Indication (optional)
-     */
-    CHECK_FCT(fd_msg_avp_new(
-            ogs_diam_gy_multiple_services_cc, 0, &avp));
-
-    /* Granted-Service-Unit grouped AVP */
-    if (granted_octets > 0) {
-        CHECK_FCT(fd_msg_avp_new(Granted_Service_Unit, 0, &avpch1));
-
-        /* CC-Total-Octets inside Granted-Service-Unit */
-        CHECK_FCT(fd_msg_avp_new(ogs_diam_gy_cc_total_octets, 0, &avpch2));
-        val.u64 = granted_octets;
-        CHECK_FCT(fd_msg_avp_setvalue(avpch2, &val));
-        CHECK_FCT(fd_msg_avp_add(avpch1, MSG_BRW_LAST_CHILD, avpch2));
-
-        CHECK_FCT(fd_msg_avp_add(avp, MSG_BRW_LAST_CHILD, avpch1));
-    }
-
-    /* Validity-Time inside MSCC */
-    CHECK_FCT(fd_msg_avp_new(Validity_Time, 0, &avpch1));
-    val.u32 = validity_time;
-    CHECK_FCT(fd_msg_avp_setvalue(avpch1, &val));
-    CHECK_FCT(fd_msg_avp_add(avp, MSG_BRW_LAST_CHILD, avpch1));
-
-    /* Final-Unit-Indication inside MSCC (if applicable) */
-    if (final_unit) {
-        CHECK_FCT(ocs_gy_add_final_unit_indication(
-                avp, (int32_t)final_unit_action));
-    }
-
-    CHECK_FCT(fd_msg_avp_add(ans, MSG_BRW_LAST_CHILD, avp));
-
-    /* Set Result-Code = DIAMETER_SUCCESS (2001) */
-    CHECK_FCT(fd_msg_rescode_set(ans, (char *)"DIAMETER_SUCCESS", NULL, NULL, 1));
-
-    ogs_info("[ocs] CCA-U imsi=%s apn=%s session=%s "
-             "granted=%lu validity=%u "
-             "final_unit=%s final_unit_action=%s",
-            imsi ? imsi : "unknown",
-            apn ? apn : "unknown",
-            sid ? (char *)sid : "unknown",
-            (unsigned long)granted_octets,
-            validity_time,
-            final_unit ? "true" : "false",
-            final_unit ? "TERMINATE" : "-");
-
-    /* Send the answer */
-    CHECK_FCT(fd_msg_send(msg, NULL, NULL));
-
-    return 0;
-}
-
-/*
- * Build and send CCA for CCR-T.
- * Returns DIAMETER_SUCCESS on success, or a Diameter error code.
- */
-static int ocs_gy_send_cca_terminate(
-        struct msg **msg, os0_t sid,
-        char *imsi, char *apn, uint32_t cc_request_number)
-{
-    struct msg *ans = NULL;
-    struct avp *avp = NULL;
-    union avp_value val;
-
-    /* Create answer from request */
-    CHECK_FCT(fd_msg_new_answer_from_req(
-            fd_g_config->cnf_dict, msg, 0));
-    ans = *msg;
-
-    /* Set Auth-Application-Id = Gy (4) */
-    CHECK_FCT(fd_msg_avp_new(ogs_diam_auth_application_id, 0, &avp));
-    val.u32 = OGS_DIAM_GY_APPLICATION_ID;
-    CHECK_FCT(fd_msg_avp_setvalue(avp, &val));
-    CHECK_FCT(fd_msg_avp_add(ans, MSG_BRW_LAST_CHILD, avp));
-
-    /* Echo CC-Request-Type = TERMINATION_REQUEST (3) */
-    CHECK_FCT(fd_msg_avp_new(ogs_diam_gy_cc_request_type, 0, &avp));
-    val.u32 = OGS_DIAM_GY_CC_REQUEST_TYPE_TERMINATION_REQUEST;
-    CHECK_FCT(fd_msg_avp_setvalue(avp, &val));
-    CHECK_FCT(fd_msg_avp_add(ans, MSG_BRW_LAST_CHILD, avp));
-
-    /* Echo CC-Request-Number */
-    CHECK_FCT(fd_msg_avp_new(ogs_diam_gy_cc_request_number, 0, &avp));
-    val.u32 = cc_request_number;
-    CHECK_FCT(fd_msg_avp_setvalue(avp, &val));
-    CHECK_FCT(fd_msg_avp_add(ans, MSG_BRW_LAST_CHILD, avp));
-
-    /* Set Result-Code = DIAMETER_SUCCESS (2001) */
-    CHECK_FCT(fd_msg_rescode_set(ans, (char *)"DIAMETER_SUCCESS", NULL, NULL, 1));
-
-    ogs_info("[ocs] CCA-T imsi=%s apn=%s session=%s state=closed",
-            imsi ? imsi : "unknown",
-            apn ? apn : "unknown",
-            sid ? (char *)sid : "unknown");
-
-    /* Send the answer */
-    CHECK_FCT(fd_msg_send(msg, NULL, NULL));
-
-    return 0;
-}
 
 /*
  * Gy CCR callback.
@@ -730,6 +494,176 @@ static int ocs_gy_octets_representable(uint64_t total)
     return total <= (uint64_t)INT64_MAX;
 }
 
+/*
+ * Return the direct child AVP of a message with the given model.
+ *
+ * The recursive search would also find Requested-Service-Unit / Used-Service-Unit
+ * nested inside an MSCC group, which is exactly what the session-level adapter
+ * must not read: it only interprets the message-level unit AVPs.
+ */
+static struct avp *ocs_gy_direct_child(struct msg *msg,
+        struct dict_object *model)
+{
+    struct avp *avp = NULL;
+
+    if (!msg || !model)
+        return NULL;
+    if (fd_msg_browse(msg, MSG_BRW_FIRST_CHILD, &avp, NULL) != 0 || !avp)
+        return NULL;
+
+    while (avp) {
+        struct dict_object *cur = NULL;
+        struct avp *next = NULL;
+
+        if (fd_msg_model(avp, &cur) == 0 && cur == model)
+            return avp;
+        if (fd_msg_browse(avp, MSG_BRW_NEXT, &next, NULL) != 0 || !next)
+            break;
+        avp = next;
+    }
+    return NULL;
+}
+
+/*
+ * Session-level (No-MSCC) compatibility adapter.
+ *
+ * A CCR without any MSCC is a request about the session, not about a named
+ * service. It is mapped onto the canonical service model as one group whose
+ * Rating-Group and Service-Identifier are *absent* (they are never synthesized
+ * from a plan or a rule) and whose units are the message-level
+ * Requested-Service-Unit / Used-Service-Unit. The group then executes through
+ * the same engine as an MSCC request, so there is exactly one financial
+ * authority, one outcome document format and one replay contract.
+ *
+ * Attribution: when the session already holds exactly one active reservation,
+ * the request is attributed to that reservation's recorded identity. A
+ * session-level request cannot name a service, and charging the only real
+ * reservation is unambiguous; when several are active the reported usage
+ * cannot be attributed and the request is refused before any mutation. A
+ * termination that reports no usage needs no attribution: it releases every
+ * remaining reservation afterwards.
+ *
+ * Returns 0 when the request is ready to execute, 1 when it must be refused
+ * (*reason explains why), -1 when the units cannot be decoded.
+ */
+static int ocs_gy_build_no_mscc_request(struct msg *qry,
+        const char *session_id, const char *apn, uint32_t cc_request_type,
+        ocs_gy_request_t *out, char *exec_apn, size_t exec_apn_len,
+        const char **reason)
+{
+    ocs_gy_service_group_t *g;
+    ocs_gy_used_units_t used;
+    char attrib_apn[OCS_GY_MAX_APN_LEN + 1];
+    struct avp *avp = NULL;
+    uint64_t total = 0;
+    uint64_t requested = 0;
+    uint32_t attrib_rg = 0;
+    uint32_t attrib_si = 0;
+    int attrib_rg_present = 0;
+    int attrib_si_present = 0;
+    int requested_present = 0;
+    int count = 0;
+
+    if (reason)
+        *reason = NULL;
+    if (!out || !exec_apn || exec_apn_len == 0)
+        return -1;
+
+    if (cc_request_type != OGS_DIAM_GY_CC_REQUEST_TYPE_INITIAL_REQUEST &&
+        cc_request_type != OGS_DIAM_GY_CC_REQUEST_TYPE_UPDATE_REQUEST &&
+        cc_request_type != OGS_DIAM_GY_CC_REQUEST_TYPE_TERMINATION_REQUEST) {
+        if (reason)
+            *reason = "unsupported_cc_request_type";
+        return 1;
+    }
+
+    memset(out, 0, sizeof(*out));
+    memset(&used, 0, sizeof(used));
+    out->count = 1;
+    out->total = 1;
+    g = &out->groups[0];
+    g->order = 0;
+
+    avp = ocs_gy_direct_child(qry, ogs_diam_gy_requested_service_unit);
+    if (avp) {
+        if (ocs_gy_avp_u64(avp, ogs_diam_gy_cc_total_octets, &requested,
+                    &requested_present) != OGS_OK)
+            return -1;
+    }
+
+    avp = ocs_gy_direct_child(qry, ogs_diam_gy_used_service_unit);
+    if (avp) {
+        if (ocs_gy_parse_used_units(avp, &used) != OGS_OK)
+            return -1;
+        if (ocs_gy_used_units_total(&used, &total) != 0)
+            return -1;
+        g->used_total_present = true;
+    }
+
+    g->requested_octets = requested;
+    g->requested_present = requested_present ? true : false;
+    g->used_total = total;
+    g->used_input = used.input;
+    g->used_output = used.output;
+    g->used_input_present = used.have_input ? true : false;
+    g->used_output_present = used.have_output ? true : false;
+
+    if (!apn || !apn[0]) {
+        if (reason)
+            *reason = "missing_apn";
+        g->status = OCS_GY_GROUP_MISSING_APN;
+        return 1;
+    }
+
+    ocs_gy_service_id_set(&g->service, apn, 0, false, 0, false);
+    ogs_cpystrn(exec_apn, apn, exec_apn_len);
+
+    if (session_id && session_id[0]) {
+        if (ocs_db_session_active_reservation_identity(session_id, &count,
+                    &attrib_rg, &attrib_rg_present, &attrib_si,
+                    &attrib_si_present, attrib_apn,
+                    sizeof(attrib_apn)) != OGS_OK) {
+            if (reason)
+                *reason = "session_identity_unreadable";
+            return 1;
+        }
+        if (count == 1 && attrib_apn[0]) {
+            ocs_gy_service_id_set(&g->service, attrib_apn, attrib_rg,
+                    attrib_rg_present ? true : false, attrib_si,
+                    attrib_si_present ? true : false);
+            ogs_cpystrn(exec_apn, attrib_apn, exec_apn_len);
+        } else if (count > 1) {
+            if (cc_request_type ==
+                    OGS_DIAM_GY_CC_REQUEST_TYPE_TERMINATION_REQUEST &&
+                total == 0) {
+                /* Nothing to attribute: the termination releases the rest. */
+            } else {
+                if (reason)
+                    *reason = cc_request_type ==
+                            OGS_DIAM_GY_CC_REQUEST_TYPE_TERMINATION_REQUEST ?
+                            "no_mscc_usage_attribution_unavailable" :
+                            "no_mscc_service_attribution_unavailable";
+                return 1;
+            }
+        } else if (count == 0 && cc_request_type ==
+                OGS_DIAM_GY_CC_REQUEST_TYPE_UPDATE_REQUEST) {
+            /* No session-level grant exists, so usage cannot belong to one. */
+            if (reason)
+                *reason = "no_mscc_session_reservation";
+            return 1;
+        }
+    } else if (cc_request_type !=
+            OGS_DIAM_GY_CC_REQUEST_TYPE_INITIAL_REQUEST) {
+        if (reason)
+            *reason = "missing_session_id";
+        return 1;
+    }
+
+    g->status = OCS_GY_GROUP_OK;
+    ocs_gy_request_validate(out);
+    return 0;
+}
+
 static int ocs_gy_ccr_cb(
         struct msg **msg, struct avp *avp,
         struct session *sess, void *opaque,
@@ -748,12 +682,6 @@ static int ocs_gy_ccr_cb(
 
     char imsi[OCS_MAX_IMSI_BCD_LEN + 1];
     char apn[OCS_MAX_APN_LEN + 1];
-    int rating_group = 0;
-    int service_identifier = 0;
-    uint32_t rating_group_u32 = 0;
-    uint32_t service_identifier_u32 = 0;
-    bool rating_group_present = false;
-    bool service_identifier_present = false;
 
     qry = *msg;
 
@@ -833,34 +761,6 @@ static int ocs_gy_ccr_cb(
     }
 
     /*
-     * Extract Rating-Group and Service-Identifier from MSCC.
-     * These are inside Multiple-Services-Credit-Control.
-     */
-    CHECK_FCT(fd_msg_search_avp(qry,
-            ogs_diam_gy_multiple_services_cc, &avpch1));
-    if (avpch1) {
-        if (Rating_Group) {
-            struct avp *avprg = NULL;
-            CHECK_FCT(fd_avp_search_avp(avpch1, Rating_Group, &avprg));
-            if (avprg) {
-                CHECK_FCT(fd_msg_avp_hdr(avprg, &hdr));
-                rating_group_u32 = hdr->avp_value->u32;
-                rating_group_present = true;
-            }
-        }
-        if (ogs_diam_gy_service_id) {
-            struct avp *avpsi = NULL;
-            CHECK_FCT(fd_avp_search_avp(avpch1,
-                    ogs_diam_gy_service_id, &avpsi));
-            if (avpsi) {
-                CHECK_FCT(fd_msg_avp_hdr(avpsi, &hdr));
-                service_identifier_u32 = hdr->avp_value->u32;
-                service_identifier_present = true;
-            }
-        }
-    }
-
-    /*
      * Ro dispatch: if this CCR is an IMS charging request,
      * delegate to ocs_ro_handle_ccr() instead of Gy logic.
      * Ro CCR logs its own detailed message, so skip Gy log here.
@@ -870,20 +770,43 @@ static int ocs_gy_ccr_cb(
                 cc_request_type, cc_request_number, sid, imsi);
     }
 
+    /* Prometheus counter: one per Gy CCR, whatever request form it uses. */
+    if (cc_request_type ==
+            OGS_DIAM_GY_CC_REQUEST_TYPE_INITIAL_REQUEST)
+        ocs_metrics_inst_global_inc(OCS_METR_GLOB_CTR_CCR_INITIAL);
+    else if (cc_request_type ==
+            OGS_DIAM_GY_CC_REQUEST_TYPE_UPDATE_REQUEST)
+        ocs_metrics_inst_global_inc(OCS_METR_GLOB_CTR_CCR_UPDATE);
+    else if (cc_request_type ==
+            OGS_DIAM_GY_CC_REQUEST_TYPE_TERMINATION_REQUEST)
+        ocs_metrics_inst_global_inc(OCS_METR_GLOB_CTR_CCR_TERMINATE);
+
+    ogs_info("[ocs] CCR imsi=%s apn=%s session=%s "
+             "cc_request_type=%u cc_request_number=%u",
+            imsi[0] ? imsi : "unknown", apn[0] ? apn : "unknown",
+            sid ? (char *)sid : "unknown",
+            cc_request_type, cc_request_number);
+
     /*
-     * Multi-service gate.
+     * Unified request dispatch.
      *
-     * Every MSCC group is decoded and validated here. Only a single, valid
-     * group may proceed to the existing single-service accounting path; a
-     * multi-service request is answered group by group with an explicit
-     * failure and no financial mutation. Identifiers outside the range the
-     * persistent model can represent are refused rather than truncated.
+     * Every CCR is expressed in the canonical service model: one group per
+     * Multiple-Services-Credit-Control, or a single session-level group when
+     * the request carries none. Both forms then run through the same
+     * settlement, grant, outcome and replay engine, so a request form can no
+     * longer select a different financial authority.
      */
     {
         ocs_gy_request_t mreq;
+        ocs_db_gy_outcome_t outcome;
+        ocs_gy_exec_rc_t erc;
         const char *reason = NULL;
+        char exec_apn[OCS_GY_MAX_APN_LEN + 1];
         int i;
+        int crc;
         bool refuse = false;
+
+        ogs_cpystrn(exec_apn, apn, sizeof(exec_apn));
 
         if (ocs_gy_request_parse(qry, apn, &mreq) != 0) {
             ogs_error("[ocs] CCR service-group decode failed: "
@@ -894,7 +817,41 @@ static int ocs_gy_ccr_cb(
                     cc_request_type, cc_request_number);
         }
 
-        if (mreq.oversized) {
+        if (mreq.total == 0) {
+            /*
+             * No MSCC: interpret the request as a session-level request for
+             * the service whose Rating-Group and Service-Identifier are
+             * absent. The adapter returns refusal (crc > 0) whenever the
+             * reported usage cannot be attributed to a real reservation.
+             */
+            crc = ocs_gy_build_no_mscc_request(qry,
+                    sid ? (char *)sid : "", apn, cc_request_type, &mreq,
+                    exec_apn, sizeof(exec_apn), &reason);
+            if (crc < 0) {
+                ogs_error("[ocs] session-level request has undecodable "
+                          "units: imsi=%s session=%s",
+                        imsi[0] ? imsi : "unknown",
+                        sid ? (char *)sid : "unknown");
+                return ocs_gy_send_error_cca(msg,
+                        "DIAMETER_INVALID_AVP_VALUE",
+                        cc_request_type, cc_request_number);
+            }
+            if (crc > 0) {
+                ogs_warn("[ocs] session-level request refused: imsi=%s "
+                         "apn=%s session=%s cc_request_type=%u reason=%s",
+                        imsi[0] ? imsi : "unknown", exec_apn,
+                        sid ? (char *)sid : "unknown", cc_request_type,
+                        reason ? reason : "unsupported");
+                return ocs_gy_send_error_cca(msg,
+                        "DIAMETER_UNABLE_TO_COMPLY",
+                        cc_request_type, cc_request_number);
+            }
+            ogs_info("[ocs] session-level request imsi=%s apn=%s "
+                     "session=%s cc_request_type=%u used=%llu",
+                    imsi[0] ? imsi : "unknown", exec_apn,
+                    sid ? (char *)sid : "unknown", cc_request_type,
+                    (unsigned long long)mreq.groups[0].used_total);
+        } else if (mreq.oversized) {
             refuse = true;
             reason = "too_many_service_groups";
         } else if (mreq.duplicate_identity) {
@@ -903,69 +860,18 @@ static int ocs_gy_ccr_cb(
                     "conflicting_service_units" : "duplicate_service_identity";
         } else {
             for (i = 0; i < mreq.count; i++) {
-                const ocs_gy_service_group_t *g = &mreq.groups[i];
-
-                if (g->status != OCS_GY_GROUP_OK) {
+                if (mreq.groups[i].status != OCS_GY_GROUP_OK) {
                     refuse = true;
-                    reason = ocs_gy_group_status_reason(g->status);
+                    reason = ocs_gy_group_status_reason(
+                            mreq.groups[i].status);
                     break;
-                }
-                if ((g->service.rating_group_present &&
-                     g->service.rating_group > INT32_MAX) ||
-                    (g->service.service_identifier_present &&
-                     g->service.service_identifier > INT32_MAX)) {
-                    refuse = true;
-                    reason = "unsupported_identifier_range";
-                    break;
-                }
-            }
-        }
-
-        if (refuse && reason && !strcmp(reason, "multi_service_unsupported") &&
-            imsi[0]) {
-            /*
-             * Each decoded group still receives its own rating decision, so
-             * the refusal is explainable per service. Nothing is persisted:
-             * this is decision evidence for the unsupported multi-service
-             * request, not an authorization.
-             */
-            ocs_db_subscriber_t svc_subscriber;
-            ocs_db_tariff_plan_t svc_plan;
-
-            if (ocs_db_find_subscriber_by_imsi(imsi, &svc_subscriber) ==
-                    OGS_OK &&
-                ocs_db_find_tariff_plan(svc_subscriber.plan_id,
-                    &svc_plan) == OGS_OK) {
-                for (i = 0; i < mreq.count; i++) {
-                    ocs_db_tariff_rule_t srule;
-                    ocs_db_tariff_decision_t sdec;
-                    ocs_tariff_select_status_t st =
-                            ocs_db_select_tariff_rule_u32(
-                                svc_subscriber.plan_id,
-                                mreq.groups[i].service.apn,
-                                mreq.groups[i].service.rating_group,
-                                mreq.groups[i].service.rating_group_present,
-                                mreq.groups[i].service.service_identifier,
-                                mreq.groups[i].service.
-                                    service_identifier_present,
-                                &srule, &sdec);
-
-                    ogs_info("[ocs] service group rating: imsi=%s order=%d "
-                             "rg=%u si=%u status=%d rule=%s level=%d "
-                             "priority=%d reason=%s",
-                            imsi, i,
-                            mreq.groups[i].service.rating_group,
-                            mreq.groups[i].service.service_identifier,
-                            (int)st,
-                            sdec.rule_id[0] ? sdec.rule_id : "-",
-                            sdec.specificity, sdec.priority, sdec.reason);
                 }
             }
         }
 
         for (i = 0; i < mreq.count; i++) {
-            if (mreq.groups[i].used_total > (uint64_t)INT64_MAX) {
-                ogs_error("[ocs] multi-service used units out of range: "
+            if (!ocs_gy_octets_representable(mreq.groups[i].used_total)) {
+                ogs_error("[ocs] used units out of range: "
                           "imsi=%s order=%d used=%llu",
                         imsi[0] ? imsi : "unknown", i,
                         (unsigned long long)mreq.groups[i].used_total);
@@ -979,25 +885,39 @@ static int ocs_gy_ccr_cb(
             ogs_warn("[ocs] CCR service groups refused: imsi=%s apn=%s "
                      "session=%s cc_request_type=%u groups=%d reason=%s",
                     imsi[0] ? imsi : "unknown",
-                    apn[0] ? apn : "unknown",
+                    exec_apn[0] ? exec_apn : "unknown",
                     sid ? (char *)sid : "unknown",
                     cc_request_type, mreq.total,
                     reason ? reason : "unsupported");
-            return ocs_gy_send_cca_multi(msg, sid, imsi, apn,
+            return ocs_gy_send_cca_multi(msg, sid, imsi, exec_apn,
                     cc_request_type, cc_request_number, &mreq, reason);
         }
 
-        if (mreq.total >= 1) {
-            ocs_db_gy_outcome_t outcome;
-            ocs_gy_exec_rc_t erc;
+        /*
+         * Replay detection runs before any session-state validation: a request
+         * that was already committed must replay its stored answer even if the
+         * session has moved on since (for example a CCR-U retransmitted after
+         * the CCR-T closed the session). A genuinely new request still has to
+         * pass the active-session gate.
+         */
+        {
+            char request_id[OCS_GY_OUTCOME_ID_LEN];
+            char fingerprint[OCS_GY_OUTCOME_ID_LEN];
+            ocs_db_gy_outcome_t existing;
+            int replayable = 0;
 
-            /*
-             * Unified execution: one group is the one-element case of the
-             * canonical model, so every present MSCC set goes through the
-             * same settlement, grant, outcome and replay contract.
-             */
-            if (cc_request_type ==
-                    OGS_DIAM_GY_CC_REQUEST_TYPE_UPDATE_REQUEST && sid) {
+            ocs_gy_request_id(imsi, sid ? (char *)sid : "",
+                    cc_request_type, cc_request_number, request_id);
+            if (ocs_gy_request_fingerprint(&mreq, fingerprint) == 0 &&
+                ocs_db_gy_outcome_load(request_id, &existing) ==
+                    OCS_DB_OUTCOME_EXISTS &&
+                existing.state == 1 &&
+                !strcmp(existing.fingerprint, fingerprint))
+                replayable = 1;
+
+            if (!replayable && sid &&
+                cc_request_type ==
+                    OGS_DIAM_GY_CC_REQUEST_TYPE_UPDATE_REQUEST) {
                 char st[16] = "";
 
                 if (ocs_db_get_session_state((char *)sid, st, sizeof(st)) !=
@@ -1009,1245 +929,68 @@ static int ocs_gy_ccr_cb(
                             cc_request_type, cc_request_number);
                 }
             }
-
-            memset(&outcome, 0, sizeof(outcome));
-            erc = ocs_gy_execute_multi(&mreq, imsi,
-                    sid ? (char *)sid : "", apn, cc_request_type,
-                    cc_request_number, &outcome);
-
-            if (erc == OCS_GY_EXEC_OK || erc == OCS_GY_EXEC_REPLAY) {
-                if (cc_request_type ==
-                        OGS_DIAM_GY_CC_REQUEST_TYPE_TERMINATION_REQUEST &&
-                    sid) {
-                    (void)ocs_db_close_reservations_by_session(
-                            (char *)sid);
-                    if (ocs_db_close_session((char *)sid, 0) ==
-                            OCS_DB_CLOSE_ERROR) {
-                        ogs_error("[ocs] unified CCR-T close_session failed: "
-                                  "session=%s", (char *)sid);
-                        return ocs_gy_send_error_cca(msg,
-                                "DIAMETER_UNABLE_TO_COMPLY",
-                                cc_request_type, cc_request_number);
-                    }
-                }
-                return ocs_gy_send_cca_outcome(msg, sid, imsi, apn,
-                        cc_request_type, cc_request_number, &outcome, NULL);
-            }
-            if (erc == OCS_GY_EXEC_CONFLICT) {
-                ogs_error("[ocs] CCR request identity reused with a "
-                          "different payload: imsi=%s session=%s",
-                        imsi[0] ? imsi : "unknown",
-                        sid ? (char *)sid : "unknown");
-                return ocs_gy_send_error_cca(msg,
-                        "DIAMETER_UNABLE_TO_COMPLY",
-                        cc_request_type, cc_request_number);
-            }
-            if (erc == OCS_GY_EXEC_UNAVAILABLE) {
-                return ocs_gy_send_cca_multi(msg, sid, imsi, apn,
-                        cc_request_type, cc_request_number, &mreq,
-                        "subscriber_or_plan_unavailable");
-            }
-            if (outcome.group_count > 0) {
-                return ocs_gy_send_cca_outcome(msg, sid, imsi, apn,
-                        cc_request_type, cc_request_number, &outcome,
-                        "execution_incomplete");
-            }
-            return ocs_gy_send_cca_multi(msg, sid, imsi, apn,
-                    cc_request_type, cc_request_number, &mreq,
-                    "execution_incomplete");
-        }
-    }
-
-    rating_group = (int)rating_group_u32;
-    service_identifier = (int)service_identifier_u32;
-
-    ogs_info("[ocs] CCR imsi=%s apn=%s session=%s "
-             "cc_request_type=%d cc_request_number=%d "
-             "rating_group=%d service_identifier=%d",
-            imsi[0] ? imsi : "unknown",
-            apn[0] ? apn : "unknown",
-            sid ? (char *)sid : "unknown",
-            cc_request_type, cc_request_number,
-            rating_group, service_identifier);
-
-    /* Prometheus counter: increment per CCR type */
-    if (cc_request_type ==
-            OGS_DIAM_GY_CC_REQUEST_TYPE_INITIAL_REQUEST)
-        ocs_metrics_inst_global_inc(OCS_METR_GLOB_CTR_CCR_INITIAL);
-    else if (cc_request_type ==
-            OGS_DIAM_GY_CC_REQUEST_TYPE_UPDATE_REQUEST)
-        ocs_metrics_inst_global_inc(OCS_METR_GLOB_CTR_CCR_UPDATE);
-    else if (cc_request_type ==
-            OGS_DIAM_GY_CC_REQUEST_TYPE_TERMINATION_REQUEST)
-        ocs_metrics_inst_global_inc(OCS_METR_GLOB_CTR_CCR_TERMINATE);
-
-    if (cc_request_type ==
-            OGS_DIAM_GY_CC_REQUEST_TYPE_INITIAL_REQUEST) {
-        /* CCR-I: query subscriber/balance/tariff, return CCA-I */
-        uint64_t requested_octets = 0;
-        uint64_t granted_octets = 0;
-        uint32_t validity_time = OCS_DEFAULT_VALIDITY_TIME;
-        int final_unit = 0;
-        int final_unit_action = 0;
-
-        ocs_db_subscriber_t subscriber;
-        ocs_db_balance_t balance;
-        ocs_db_tariff_plan_t tariff_plan;
-        ocs_db_tariff_rule_t rule;
-
-        /* Log Requested-Service-Unit from CCR-I */
-        CHECK_FCT(fd_msg_search_avp(qry,
-                ogs_diam_gy_requested_service_unit, &avpch1));
-        if (avpch1) {
-            CHECK_FCT(fd_avp_search_avp(avpch1,
-                    ogs_diam_gy_cc_total_octets, &avpch2));
-            if (avpch2) {
-                CHECK_FCT(fd_msg_avp_hdr(avpch2, &hdr));
-                requested_octets = hdr->avp_value->u64;
-            }
-        }
-        (void)requested_octets;
-
-        /* Step 1: Find subscriber by IMSI */
-        if (!imsi[0] ||
-            ocs_db_find_subscriber_by_imsi(imsi, &subscriber) != OGS_OK) {
-            ogs_warn("[ocs] CCR-I subscriber not found: imsi=%s",
-                    imsi[0] ? imsi : "unknown");
-            return ocs_gy_send_error_cca(msg,
-                    "DIAMETER_UNABLE_TO_COMPLY",
-                    cc_request_type, cc_request_number);
         }
 
-        /* Step 2: Check subscriber status (shared eligibility policy) */
-        if (!ocs_db_subscriber_is_active(&subscriber)) {
-            ogs_warn("[ocs] CCR-I subscriber not active: "
-                     "imsi=%s status=%s",
-                    imsi, subscriber.status);
-            return ocs_gy_send_error_cca(msg,
-                    "DIAMETER_UNABLE_TO_COMPLY",
-                    cc_request_type, cc_request_number);
-        }
+        memset(&outcome, 0, sizeof(outcome));
+        erc = ocs_gy_execute_multi(&mreq, imsi,
+                sid ? (char *)sid : "", exec_apn, cc_request_type,
+                cc_request_number, &outcome);
 
-        /* Step 3: Find tariff plan */
-        if (ocs_db_find_tariff_plan(subscriber.plan_id,
-                &tariff_plan) != OGS_OK) {
-            ogs_warn("[ocs] CCR-I tariff plan not found: "
-                     "imsi=%s plan_id=%s",
-                    imsi, subscriber.plan_id);
-            return ocs_gy_send_error_cca(msg,
-                    "DIAMETER_UNABLE_TO_COMPLY",
-                    cc_request_type, cc_request_number);
-        }
-
-        /* Step 4: Select the tariff rule deterministically. */
-        {
-            ocs_db_tariff_decision_t decision;
-            ocs_tariff_select_status_t sel = ocs_db_select_tariff_rule_u32(
-                    subscriber.plan_id, apn[0] ? apn : "",
-                    rating_group_u32, rating_group_present,
-                    service_identifier_u32, service_identifier_present,
-                    &rule, &decision);
-
-            if (!apn[0] || sel != OCS_TARIFF_SELECT_OK) {
-                ogs_warn("[ocs] CCR-I tariff rule not selected: "
-                         "imsi=%s plan_id=%s apn=%s "
-                         "rating_group=%d service_identifier=%d "
-                         "status=%d reason=%s eligible=%d candidates=%d",
-                        imsi, subscriber.plan_id,
-                        apn[0] ? apn : "unknown",
-                        rating_group, service_identifier,
-                        (int)sel, decision.reason,
-                        decision.candidates_eligible,
-                        decision.candidates_total);
-                return ocs_gy_send_error_cca(msg,
-                        "DIAMETER_UNABLE_TO_COMPLY",
-                        cc_request_type, cc_request_number);
-            }
-
-            ogs_info("[ocs] tariff rule matched imsi=%s rule_id=%s "
-                     "specificity=%d priority=%d charging_type=%s "
-                     "rating_group=%ld service_identifier=%ld reason=%s",
-                    imsi, rule.rule_id[0] ? rule.rule_id : "-",
-                    decision.specificity, decision.priority,
-                    rule.charging_type,
-                    (long)rule.rating_group,
-                    (long)rule.service_identifier, decision.reason);
-        }
-
-        /* Step 5: Branch on charging_type */
-        if (!strcmp(rule.charging_type, "free")) {
-            /* Free APN: grant full quota, no balance check */
-            granted_octets = (uint64_t)rule.quota_per_grant;
-            validity_time = (uint32_t)rule.validity_time;
-
-            ogs_info("[ocs] CCR-I imsi=%s apn=%s plan_id=%s "
-                     "charging_type=free granted=%lu",
-                    imsi, apn, subscriber.plan_id,
-                    (unsigned long)granted_octets);
-
-            ocs_db_insert_session(
-                    sid ? (char *)sid : "",
-                    imsi, apn,
-                    cc_request_number, granted_octets,
-                    (int)rule.rating_group,
-                    (int)rule.service_identifier,
-                    rule.rule_id);
-
-            return ocs_gy_send_cca_initial(
-                    msg, sid, imsi, apn, cc_request_number,
-                    granted_octets, validity_time, 0, 0);
-        }
-
-        if (strcmp(rule.charging_type, "data_volume") != 0) {
-            /* Unknown charging_type: reject */
-            ogs_warn("[ocs] CCR-I unsupported charging_type: "
-                     "imsi=%s apn=%s charging_type=%s",
-                    imsi, apn, rule.charging_type);
-            return ocs_gy_send_error_cca(msg,
-                    "DIAMETER_UNABLE_TO_COMPLY",
-                    cc_request_type, cc_request_number);
-        }
-
-        /*
-         * CCR-I idempotency: fast check if a reservation already exists
-         * for this session_id + apn + INITIAL + cc_request_number.
-         * If so, replay the cached CCA without re-reserving.
-         */
-        {
-            int64_t cached_granted = 0;
-            int cached_final_unit = 0;
-            int cached_final_unit_action = 0;
-            uint32_t cached_validity = 0;
-
-            if (ocs_db_find_reservation_by_grant_request(
-                    sid ? (char *)sid : "", apn,
-                    "INITIAL", (int)cc_request_number,
-                    &cached_granted, &cached_final_unit,
-                    &cached_final_unit_action,
-                    &cached_validity) == OGS_OK) {
-                ogs_info("[ocs] CCR-I imsi=%s apn=%s session=%s "
-                         "duplicate=true replay=true "
-                         "cached_granted=%ld cached_final_unit=%s",
-                        imsi, apn,
-                        sid ? (char *)sid : "unknown",
-                        (long)cached_granted,
-                        cached_final_unit ? "true" : "false");
+        if (erc == OCS_GY_EXEC_OK || erc == OCS_GY_EXEC_REPLAY) {
+            if (erc == OCS_GY_EXEC_REPLAY)
                 ocs_metrics_inst_global_inc(
                         OCS_METR_GLOB_CTR_IDEMPOTENT_REPLAY);
-                return ocs_gy_send_cca_initial(
-                        msg, sid, imsi, apn, cc_request_number,
-                        (uint64_t)cached_granted, cached_validity,
-                        cached_final_unit, cached_final_unit_action);
-            }
-        }
 
-        /* data_volume: find balance and authorize */
-        if (ocs_db_find_balance_by_imsi(imsi, &balance) != OGS_OK) {
-            ogs_warn("[ocs] CCR-I balance not found: imsi=%s", imsi);
-            return ocs_gy_send_error_cca(msg,
-                    "DIAMETER_UNABLE_TO_COMPLY",
-                    cc_request_type, cc_request_number);
-        }
-
-        if (balance.data_available <= 0) {
-            ogs_warn("[ocs] CCR-I no balance: imsi=%s "
-                     "data_available=%ld",
-                    imsi, (long)balance.data_available);
-            return ocs_gy_send_error_cca(msg,
-                    "DIAMETER_CREDIT_LIMIT_REACHED",
-                    cc_request_type, cc_request_number);
-        }
-
-        if (balance.data_available >= tariff_plan.quota_per_grant) {
-            granted_octets = tariff_plan.quota_per_grant;
-        } else {
-            granted_octets = (uint64_t)balance.data_available;
-        }
-
-        validity_time = (uint32_t)tariff_plan.validity_time;
-
-        /* Determine if FUI is needed (low balance) */
-        if (balance.data_available < tariff_plan.quota_per_grant) {
-            final_unit = 1;
-            final_unit_action = OGS_DIAM_GY_FINAL_UNIT_ACTION_TERMINATE;
-            ogs_info("[ocs] CCR-I imsi=%s apn=%s plan_id=%s "
-                     "charging_type=data_volume "
-                     "data_available=%ld quota_per_grant=%ld granted=%lu "
-                     "final_unit=true final_unit_action=TERMINATE",
-                    imsi, apn, subscriber.plan_id,
-                    (long)balance.data_available,
-                    (long)tariff_plan.quota_per_grant,
-                    (unsigned long)granted_octets);
-        } else {
-            final_unit = 0;
-            final_unit_action = 0;
-            ogs_info("[ocs] CCR-I imsi=%s apn=%s plan_id=%s "
-                     "charging_type=data_volume "
-                     "data_available=%ld quota_per_grant=%ld granted=%lu",
-                    imsi, apn, subscriber.plan_id,
-                    (long)balance.data_available,
-                    (long)tariff_plan.quota_per_grant,
-                    (unsigned long)granted_octets);
-        }
-
-        /*
-         * CCR-I session lock: serialize reserve + insert for the same
-         * session to prevent concurrent CCR-I from double-reserving.
-         * Double-check idempotency inside the lock.
-         */
-        ogs_thread_mutex_t *slock = ocs_session_lock_get(sid ? (char *)sid : "");
-        ogs_thread_mutex_lock(slock);
-
-        /* Re-check idempotency inside lock */
-        {
-            int64_t cached_granted = 0;
-            int cached_final_unit = 0;
-            int cached_final_unit_action = 0;
-            uint32_t cached_validity = 0;
-
-            if (ocs_db_find_reservation_by_grant_request(
-                    sid ? (char *)sid : "", apn,
-                    "INITIAL", (int)cc_request_number,
-                    &cached_granted, &cached_final_unit,
-                    &cached_final_unit_action,
-                    &cached_validity) == OGS_OK) {
-                ogs_info("[ocs] CCR-I imsi=%s apn=%s session=%s "
-                         "duplicate=true replay=true (inside lock)",
-                        imsi, apn,
-                        sid ? (char *)sid : "unknown");
-                ocs_metrics_inst_global_inc(
-                        OCS_METR_GLOB_CTR_IDEMPOTENT_REPLAY);
-                ogs_thread_mutex_unlock(slock);
-                return ocs_gy_send_cca_initial(
-                        msg, sid, imsi, apn, cc_request_number,
-                        (uint64_t)cached_granted, cached_validity,
-                        cached_final_unit, cached_final_unit_action);
-            }
-        }
-
-        /* Reserve quota (moves data_available → data_reserved) */
-        {
-            int64_t before_avail = 0, after_avail = 0;
-            int64_t reserved_grant = 0;
-            int reserve_rc = ocs_db_reserve_quota(
-                    sid ? (char *)sid : "", imsi, apn,
-                    "INITIAL", (int)cc_request_number,
-                    (int64_t)granted_octets, 2001,
-                    (int32_t)validity_time,
-                    final_unit, final_unit_action,
-                    &before_avail, &after_avail,
-                    (int)rule.rating_group,
-                    (int)rule.service_identifier,
-                    rule.rule_id, &reserved_grant);
-
-            /*
-             * The CCA must not advertise more than the reservation that was
-             * actually allocated under contention.
-             */
-            if (reserve_rc == OGS_OK && reserved_grant > 0 &&
-                reserved_grant < (int64_t)granted_octets)
-                granted_octets = (uint64_t)reserved_grant;
-
-            if (reserve_rc == OCS_DB_INSERT_DUPLICATE) {
+            if (cc_request_type ==
+                    OGS_DIAM_GY_CC_REQUEST_TYPE_TERMINATION_REQUEST && sid) {
                 /*
-                 * Exact duplicate reservation hit E11000 unique key.
-                 * Balance was rolled back by ocs_db_reserve_quota.
-                 * Re-read existing reservation and replay.
+                 * A termination owns the whole session: a service the peer
+                 * never mentions must still return its reserved quota, and
+                 * the release keeps the durable settlement protocol.
                  */
-                int64_t replay_granted = 0;
-                int replay_final_unit = 0;
-                int replay_final_unit_action = 0;
-                uint32_t replay_validity = 0;
-
-                ogs_warn("[ocs] CCR-I imsi=%s apn=%s session=%s "
-                         "duplicate reservation detected (balance rolled back)",
-                        imsi, apn, sid ? (char *)sid : "unknown");
-
-                if (ocs_db_find_reservation_by_grant_request(
-                        sid ? (char *)sid : "", apn,
-                        "INITIAL", (int)cc_request_number,
-                        &replay_granted, &replay_final_unit,
-                        &replay_final_unit_action,
-                        &replay_validity) == OGS_OK) {
-                    ocs_metrics_inst_global_inc(
-                            OCS_METR_GLOB_CTR_IDEMPOTENT_REPLAY);
-                    ogs_thread_mutex_unlock(slock);
-                    return ocs_gy_send_cca_initial(
-                            msg, sid, imsi, apn, cc_request_number,
-                            (uint64_t)replay_granted, replay_validity,
-                            replay_final_unit, replay_final_unit_action);
-                }
-                /* If re-read fails, fall through to error */
-                ogs_error("[ocs] CCR-I imsi=%s apn=%s "
-                         "duplicate reservation but re-read failed",
-                        imsi, apn);
-                ogs_thread_mutex_unlock(slock);
-                return ocs_gy_send_error_cca(msg,
-                        "DIAMETER_UNABLE_TO_COMPLY",
-                        cc_request_type, cc_request_number);
-            }
-
-            if (reserve_rc == OCS_DB_INSERT_ERROR) {
-                ogs_error("[ocs] CCR-I reserve failed (db error): "
-                         "imsi=%s apn=%s",
-                        imsi, apn);
-                ogs_thread_mutex_unlock(slock);
-                return ocs_gy_send_error_cca(msg,
-                        "DIAMETER_UNABLE_TO_COMPLY",
-                        cc_request_type, cc_request_number);
-            }
-
-            /* reserve_rc == OCS_DB_INSERT_OK (== OGS_OK) */
-            ocs_metrics_inst_global_inc(
-                    OCS_METR_GLOB_GAUGE_RESERVATIONS_ACTIVE);
-        }
-
-        ocs_db_insert_session(
-                sid ? (char *)sid : "",
-                imsi, apn,
-                cc_request_number, granted_octets,
-                (int)rule.rating_group,
-                (int)rule.service_identifier,
-                rule.rule_id);
-        ocs_metrics_inst_global_inc(OCS_METR_GLOB_GAUGE_SESSIONS_ACTIVE);
-
-        ogs_thread_mutex_unlock(slock);
-
-        /* FUI counter: CCR-I returned FUI */
-        if (final_unit)
-            ocs_metrics_inst_global_inc(OCS_METR_GLOB_CTR_FUI_RETURNED);
-
-        return ocs_gy_send_cca_initial(
-                msg, sid, imsi, apn, cc_request_number,
-                granted_octets, validity_time,
-                final_unit, final_unit_action);
-
-    } else if (cc_request_type ==
-            OGS_DIAM_GY_CC_REQUEST_TYPE_UPDATE_REQUEST) {
-        /*
-         * CCR-U: parse Used-Service-Unit, deduct balance,
-         * calculate next grant, return CCA-U.
-         */
-        uint64_t input_octets = 0;
-        uint64_t output_octets = 0;
-        uint64_t total_octets = 0;
-        uint64_t requested_octets = 0;
-
-        ocs_db_subscriber_t subscriber;
-        ocs_db_tariff_plan_t tariff_plan;
-        ocs_db_tariff_rule_t rule;
-        int64_t new_available = 0;
-        int exhausted = 0;
-        uint64_t granted_octets = 0;
-        uint32_t validity_time = OCS_DEFAULT_VALIDITY_TIME;
-        const char *charging_type = NULL;
-        int final_unit = 0;
-        int final_unit_action = 0;
-        int rule_selected = 0;
-
-        CHECK_FCT(fd_msg_search_avp(qry,
-                ogs_diam_gy_multiple_services_cc, &avpch1));
-        if (avpch1) {
-            /* Parse Used-Service-Unit inside MSCC */
-            CHECK_FCT(fd_avp_search_avp(avpch1,
-                    ogs_diam_gy_used_service_unit, &avpch2));
-            if (avpch2) {
-                ocs_gy_used_units_t used;
-
-                if (ocs_gy_parse_used_units(avpch2, &used) != OGS_OK ||
-                    ocs_gy_used_units_total(&used, &total_octets) != 0) {
-                    ogs_error("[ocs] CCR-U unusable used units: "
-                              "imsi=%s session=%s total=%lu input=%lu "
-                              "output=%lu",
-                            imsi[0] ? imsi : "unknown",
-                            sid ? (char *)sid : "unknown",
-                            (unsigned long)used.total,
-                            (unsigned long)used.input,
-                            (unsigned long)used.output);
-                    return ocs_gy_send_error_cca(msg,
-                            "DIAMETER_INVALID_AVP_VALUE",
-                            cc_request_type, cc_request_number);
-                }
-                input_octets = used.input;
-                output_octets = used.output;
-
-                if (!ocs_gy_octets_representable(total_octets)) {
-                    ogs_error("[ocs] CCR-U octets exceed int64: imsi=%s "
-                              "session=%s total=%lu",
-                            imsi[0] ? imsi : "unknown",
-                            sid ? (char *)sid : "unknown",
-                            (unsigned long)total_octets);
-                    return ocs_gy_send_error_cca(msg,
-                            "DIAMETER_INVALID_AVP_VALUE",
-                            cc_request_type, cc_request_number);
-                }
-            }
-
-            /* Also parse Requested-Service-Unit from MSCC */
-            avpch2 = NULL;
-            CHECK_FCT(fd_avp_search_avp(avpch1,
-                    ogs_diam_gy_requested_service_unit, &avpch2));
-            if (avpch2) {
-                struct avp *avpch3 = NULL;
-                CHECK_FCT(fd_avp_search_avp(avpch2,
-                        ogs_diam_gy_cc_total_octets, &avpch3));
-                if (avpch3) {
-                    CHECK_FCT(fd_msg_avp_hdr(avpch3, &hdr));
-                    requested_octets = hdr->avp_value->u64;
-                }
-            }
-        }
-        (void)requested_octets;
-
-        /* Step 0: Look up subscriber, tariff plan, and APN rule */
-        if (!imsi[0] ||
-            ocs_db_find_subscriber_by_imsi(imsi, &subscriber) != OGS_OK) {
-            ogs_warn("[ocs] CCR-U subscriber not found: imsi=%s",
-                    imsi[0] ? imsi : "unknown");
-            return ocs_gy_send_error_cca(msg,
-                    "DIAMETER_UNABLE_TO_COMPLY",
-                    cc_request_type, cc_request_number);
-        }
-
-        if (ocs_db_find_tariff_plan(subscriber.plan_id,
-                &tariff_plan) != OGS_OK) {
-            ogs_warn("[ocs] CCR-U tariff plan not found: imsi=%s plan_id=%s",
-                    imsi, subscriber.plan_id);
-            return ocs_gy_send_error_cca(msg,
-                    "DIAMETER_UNABLE_TO_COMPLY",
-                    cc_request_type, cc_request_number);
-        }
-
-        {
-            ocs_db_tariff_decision_t decision;
-            ocs_tariff_select_status_t sel = ocs_db_select_tariff_rule_u32(
-                    subscriber.plan_id, apn[0] ? apn : "",
-                    rating_group_u32, rating_group_present,
-                    service_identifier_u32, service_identifier_present,
-                    &rule, &decision);
-
-            rule_selected = (apn[0] && sel == OCS_TARIFF_SELECT_OK);
-            if (!rule_selected) {
-                /*
-                 * No rule for a new grant. The reported usage still belongs to
-                 * the existing reservation and is settled below; only the new
-                 * authorization is refused.
-                 */
-                ogs_warn("[ocs] CCR-U tariff rule not selected: "
-                         "imsi=%s apn=%s rating_group=%d "
-                         "service_identifier=%d status=%d reason=%s "
-                         "eligible=%d candidates=%d",
-                        imsi, apn[0] ? apn : "unknown",
-                        rating_group, service_identifier,
-                        (int)sel, decision.reason,
-                        decision.candidates_eligible,
-                        decision.candidates_total);
-                memset(&rule, 0, sizeof(rule));
-            } else {
-                ogs_info("[ocs] CCR-U tariff rule matched imsi=%s "
-                         "rule_id=%s specificity=%d priority=%d reason=%s",
-                        imsi, rule.rule_id[0] ? rule.rule_id : "-",
-                        decision.specificity, decision.priority,
-                        decision.reason);
-            }
-        }
-
-        charging_type = rule_selected ? rule.charging_type : "unknown";
-        validity_time = (uint32_t)tariff_plan.validity_time;
-
-        /*
-         * Idempotency check: if this Session-Id + CC-Request-Type +
-         * CC-Request-Number was already processed, replay cached CCA.
-         */
-        if (ocs_db_usage_exists(sid ? (char *)sid : "",
-                cc_request_type, cc_request_number) == OGS_OK) {
-            ocs_db_cached_cca_t cached;
-            if (ocs_db_find_cached_cca(sid ? (char *)sid : "",
-                    cc_request_type, cc_request_number,
-                    &cached) == OGS_OK) {
-                ogs_info("[ocs] CCR-U imsi=%s apn=%s "
-                         "request_number=%d "
-                         "duplicate=true replay=true "
-                         "cached_granted=%lu cached_result=%d "
-                         "cached_final_unit=%s charging_type=%s",
-                        imsi[0] ? imsi : "unknown",
-                        apn[0] ? apn : "unknown",
-                        cc_request_number,
-                        (unsigned long)cached.granted_octets,
-                        cached.result_code,
-                        cached.final_unit ? "true" : "false",
-                        cached.charging_type);
-                ocs_metrics_inst_global_inc(
-                        OCS_METR_GLOB_CTR_IDEMPOTENT_REPLAY);
-                return ocs_gy_send_cca_update(
-                        msg, sid, imsi, apn, cc_request_number,
-                        cached.granted_octets, cached.validity_time,
-                        cached.final_unit, cached.final_unit_action);
-            }
-            /* Cached CCA not found — legacy record without CCA fields */
-            ogs_warn("[ocs] CCR-U imsi=%s apn=%s "
-                     "request_number=%d duplicate=true "
-                     "but cached CCA not found (legacy record)",
-                    imsi[0] ? imsi : "unknown",
-                    apn[0] ? apn : "unknown",
-                    cc_request_number);
-            return ocs_gy_send_error_cca(msg,
-                    "DIAMETER_UNABLE_TO_COMPLY",
-                    cc_request_type, cc_request_number);
-        }
-
-        /*
-         * Per-session lock: serialize concurrent CCR-U/T for same session.
-         * CCR-U and CCR-T must use the same lock to prevent TOCTOU races.
-         */
-        ocs_session_lock(sid ? (char *)sid : "");
-
-        /*
-         * Re-check idempotency inside lock. Another thread may have
-         * processed the same request between our fast check and lock acquire.
-         */
-        if (ocs_db_usage_exists(sid ? (char *)sid : "",
-                cc_request_type, cc_request_number) == OGS_OK) {
-            ocs_db_cached_cca_t cached;
-            if (ocs_db_find_cached_cca(sid ? (char *)sid : "",
-                    cc_request_type, cc_request_number,
-                    &cached) == OGS_OK) {
-                ogs_debug("[ocs] CCR-U idempotency re-check: "
-                         "duplicate=true replay=true (inside lock)");
-                ocs_session_unlock(sid ? (char *)sid : "");
-                return ocs_gy_send_cca_update(
-                        msg, sid, imsi, apn, cc_request_number,
-                        cached.granted_octets, cached.validity_time,
-                        cached.final_unit, cached.final_unit_action);
-            }
-            ogs_warn("[ocs] CCR-U idempotency re-check: "
-                     "duplicate but no cached CCA (inside lock)");
-            ocs_session_unlock(sid ? (char *)sid : "");
-            return ocs_gy_send_error_cca(msg,
-                    "DIAMETER_UNABLE_TO_COMPLY",
-                    cc_request_type, cc_request_number);
-        }
-
-        /*
-         * Validate session is still active inside lock.
-         * If session was closed between fast check and lock, reject.
-         */
-        {
-            char sess_state[16] = "";
-            if (sid && ocs_db_get_session_state(
-                    (char *)sid, sess_state, sizeof(sess_state)) == OGS_OK &&
-                strcmp(sess_state, "active") != 0) {
-                ogs_warn("[ocs] CCR-U imsi=%s session=%s "
-                         "state=%s (not active, rejecting inside lock)",
-                        imsi[0] ? imsi : "unknown",
-                        sid ? (char *)sid : "unknown",
-                        sess_state);
-                ocs_session_unlock(sid ? (char *)sid : "");
-                return ocs_gy_send_error_cca(msg,
-                        "DIAMETER_UNABLE_TO_COMPLY",
-                        cc_request_type, cc_request_number);
-            }
-        }
-
-        if (!rule_selected) {
-            /*
-             * Settlement-only path: charge what the peer reports against the
-             * reservation created by CCR-I, then refuse further quota.
-             */
-            int settle_rc = ocs_db_settle_active_reservation(
-                    imsi[0] ? imsi : "",
-                    sid ? (char *)sid : "",
-                    apn[0] ? apn : "",
-                    total_octets,
-                    &new_available, &exhausted);
-
-            if (settle_rc == OCS_DB_SETTLE_ERROR) {
-                ogs_error("[ocs] CCR-U settlement failed without a selected "
-                          "rule: imsi=%s session=%s",
-                        imsi[0] ? imsi : "unknown",
-                        sid ? (char *)sid : "unknown");
-                ocs_session_unlock(sid ? (char *)sid : "");
-                return ocs_gy_send_error_cca(msg,
-                        "DIAMETER_UNABLE_TO_COMPLY",
-                        cc_request_type, cc_request_number);
-            }
-            if (settle_rc == OCS_DB_SETTLE_OK)
-                ocs_metrics_inst_global_dec(
-                        OCS_METR_GLOB_GAUGE_RESERVATIONS_ACTIVE);
-
-            granted_octets = 0;
-            final_unit = 1;
-            final_unit_action = OGS_DIAM_GY_FINAL_UNIT_ACTION_TERMINATE;
-        } else if (!strcmp(charging_type, "data_volume")) {
-            /*
-             * data_volume APN: settle previous reservation, then
-             * reserve next grant.
-             */
-            if (ocs_db_settle_active_reservation(
-                    imsi[0] ? imsi : "",
-                    sid ? (char *)sid : "",
-                    apn[0] ? apn : "",
-                    total_octets,
-                    &new_available, &exhausted) != OGS_OK) {
-                ogs_warn("[ocs] CCR-U settle failed: imsi=%s session=%s",
-                        imsi[0] ? imsi : "unknown",
-                        sid ? (char *)sid : "unknown");
-                ocs_session_unlock(sid ? (char *)sid : "");
-                return ocs_gy_send_error_cca(msg,
-                        "DIAMETER_UNABLE_TO_COMPLY",
-                        cc_request_type, cc_request_number);
-            }
-            /* Reservation settled → active count decreases */
-            ocs_metrics_inst_global_dec(
-                    OCS_METR_GLOB_GAUGE_RESERVATIONS_ACTIVE);
-        } else if (!strcmp(charging_type, "free")) {
-            /* free APN: no settlement */
-            new_available = 0;
-            exhausted = 0;
-        } else {
-            ogs_warn("[ocs] CCR-U unsupported charging_type: "
-                     "imsi=%s apn=%s charging_type=%s",
-                    imsi, apn, charging_type);
-            ocs_session_unlock(sid ? (char *)sid : "");
-            return ocs_gy_send_error_cca(msg,
-                    "DIAMETER_UNABLE_TO_COMPLY",
-                    cc_request_type, cc_request_number);
-        }
-
-        /*
-         * Calculate next grant before writing usage record,
-         * so we can save the CCA result for replay.
-         */
-        if (!rule_selected) {
-            /* Zero grant with FUI already set above. */
-        } else if (!strcmp(charging_type, "free")) {
-            /* Free APN: always grant full quota, no FUI */
-            granted_octets = (uint64_t)tariff_plan.quota_per_grant;
-            final_unit = 0;
-            final_unit_action = 0;
-        } else if (exhausted) {
-            /* Balance exhausted: grant 0, FUI TERMINATE */
-            granted_octets = 0;
-            final_unit = 1;
-            final_unit_action = OGS_DIAM_GY_FINAL_UNIT_ACTION_TERMINATE;
-        } else if (new_available >= tariff_plan.quota_per_grant) {
-            /* Sufficient balance: normal grant, no FUI */
-            granted_octets = tariff_plan.quota_per_grant;
-            final_unit = 0;
-            final_unit_action = 0;
-        } else {
-            /* Low balance: grant remaining, FUI TERMINATE */
-            granted_octets = (uint64_t)new_available;
-            final_unit = 1;
-            final_unit_action = OGS_DIAM_GY_FINAL_UNIT_ACTION_TERMINATE;
-        }
-
-        /* Reserve next grant for data_volume APN */
-        if (rule_selected && !strcmp(charging_type, "data_volume") &&
-            granted_octets > 0) {
-            int64_t before_avail = 0, after_avail = 0;
-            int64_t reserved_grant = 0;
-
-            if (ocs_db_reserve_quota(
-                    sid ? (char *)sid : "",
-                    imsi[0] ? imsi : "",
-                    apn[0] ? apn : "",
-                    "UPDATE", (int)cc_request_number,
-                    (int64_t)granted_octets, 2001,
-                    (int32_t)validity_time,
-                    final_unit, final_unit_action,
-                    &before_avail, &after_avail,
-                    (int)rule.rating_group,
-                    (int)rule.service_identifier,
-                    rule.rule_id, &reserved_grant) == OGS_OK) {
-                /*
-                 * Grant exactly what was reserved. Advertising the planned
-                 * amount after a partial allocation would hand the peer
-                 * quota the subscriber does not have.
-                 */
-                if (reserved_grant > 0)
-                    granted_octets = (uint64_t)reserved_grant;
-                else
-                    granted_octets = 0;
-                new_available = after_avail;
-                ocs_metrics_inst_global_inc(
-                        OCS_METR_GLOB_GAUGE_RESERVATIONS_ACTIVE);
-            } else {
-                /* Could not allocate: stop the session at this grant. */
-                granted_octets = 0;
-                final_unit = 1;
-                final_unit_action = OGS_DIAM_GY_FINAL_UNIT_ACTION_TERMINATE;
-            }
-        }
-
-        /*
-         * Write usage record with CCA result and update session.
-         * Use total_octets as reported by PGW-C (what it consumed).
-         */
-        ocs_db_insert_usage_with_cca(
-                sid ? (char *)sid : "",
-                imsi[0] ? imsi : "",
-                apn[0] ? apn : "",
-                cc_request_type, cc_request_number,
-                input_octets, output_octets, total_octets,
-                charging_type,
-                2001,
-                granted_octets, validity_time,
-                final_unit, final_unit_action,
-                (int)rule.rating_group,
-                (int)rule.service_identifier,
-                rule.rule_id);
-        ocs_db_update_session(
-                sid ? (char *)sid : "",
-                cc_request_number, total_octets);
-
-        if (!strcmp(charging_type, "data_volume")) {
-            ogs_info("[ocs] CCR-U imsi=%s apn=%s "
-                     "request_number=%d "
-                     "input=%lu output=%lu total=%lu "
-                     "after_available=%ld granted=%lu "
-                     "charging_type=%s exhausted=%d "
-                     "final_unit=%s final_unit_action=%s "
-                     "result_code=2001",
-                    imsi[0] ? imsi : "unknown",
-                    apn[0] ? apn : "unknown",
-                    cc_request_number,
-                    (unsigned long)input_octets,
-                    (unsigned long)output_octets,
-                    (unsigned long)total_octets,
-                    (long)new_available,
-                    (unsigned long)granted_octets,
-                    charging_type,
-                    exhausted,
-                    final_unit ? "true" : "false",
-                    final_unit ? "TERMINATE" : "-");
-        } else {
-            ogs_info("[ocs] CCR-U imsi=%s apn=%s "
-                     "request_number=%d "
-                     "input=%lu output=%lu total=%lu "
-                     "charged=false granted=%lu "
-                     "charging_type=%s result_code=2001",
-                    imsi[0] ? imsi : "unknown",
-                    apn[0] ? apn : "unknown",
-                    cc_request_number,
-                    (unsigned long)input_octets,
-                    (unsigned long)output_octets,
-                    (unsigned long)total_octets,
-                    (unsigned long)granted_octets,
-                    charging_type);
-        }
-
-        /* FUI counter: CCR-U returned FUI */
-        if (final_unit)
-            ocs_metrics_inst_global_inc(OCS_METR_GLOB_CTR_FUI_RETURNED);
-
-        ocs_session_unlock(sid ? (char *)sid : "");
-
-        return ocs_gy_send_cca_update(
-                msg, sid, imsi, apn, cc_request_number,
-                granted_octets, validity_time,
-                final_unit, final_unit_action);
-
-    } else if (cc_request_type ==
-            OGS_DIAM_GY_CC_REQUEST_TYPE_TERMINATION_REQUEST) {
-        /*
-         * CCR-T: parse final Used-Service-Unit, deduct balance,
-         * write usage record, close session.
-         *
-         * SMF sends incremental Used-Service-Unit (delta since last
-         * CCR-U or CCR-I), so we can safely deduct without
-         * double-counting.
-         */
-        uint64_t input_octets = 0;
-        uint64_t output_octets = 0;
-        uint64_t total_octets = 0;
-        int64_t new_available = 0;
-        int exhausted = 0;
-        ocs_db_subscriber_t subscriber;
-        ocs_db_tariff_rule_t rule;
-        const char *charging_type = NULL;
-        int rule_selected = 0;
-
-        CHECK_FCT(fd_msg_search_avp(qry,
-                ogs_diam_gy_multiple_services_cc, &avpch1));
-        if (avpch1) {
-            CHECK_FCT(fd_avp_search_avp(avpch1,
-                    ogs_diam_gy_used_service_unit, &avpch2));
-            if (avpch2) {
-                ocs_gy_used_units_t used;
-
-                if (ocs_gy_parse_used_units(avpch2, &used) != OGS_OK ||
-                    ocs_gy_used_units_total(&used, &total_octets) != 0) {
-                    ogs_error("[ocs] CCR-T unusable used units: "
-                              "imsi=%s session=%s total=%lu input=%lu "
-                              "output=%lu",
-                            imsi[0] ? imsi : "unknown",
-                            sid ? (char *)sid : "unknown",
-                            (unsigned long)used.total,
-                            (unsigned long)used.input,
-                            (unsigned long)used.output);
-                    return ocs_gy_send_error_cca(msg,
-                            "DIAMETER_INVALID_AVP_VALUE",
-                            cc_request_type, cc_request_number);
-                }
-                input_octets = used.input;
-                output_octets = used.output;
-
-                if (!ocs_gy_octets_representable(total_octets)) {
-                    ogs_error("[ocs] CCR-T octets exceed int64: imsi=%s "
-                              "session=%s total=%lu",
-                            imsi[0] ? imsi : "unknown",
-                            sid ? (char *)sid : "unknown",
-                            (unsigned long)total_octets);
-                    return ocs_gy_send_error_cca(msg,
-                            "DIAMETER_INVALID_AVP_VALUE",
-                            cc_request_type, cc_request_number);
-                }
-            }
-        }
-
-        /*
-         * Select the tariff rule for this request. A selection failure must
-         * never prevent settlement of usage the reservation already covers.
-         */
-        if (imsi[0] &&
-            ocs_db_find_subscriber_by_imsi(imsi, &subscriber) == OGS_OK) {
-            ocs_db_tariff_decision_t decision;
-            ocs_tariff_select_status_t sel = ocs_db_select_tariff_rule_u32(
-                    subscriber.plan_id, apn[0] ? apn : "",
-                    rating_group_u32, rating_group_present,
-                    service_identifier_u32, service_identifier_present,
-                    &rule, &decision);
-
-            rule_selected = (apn[0] && sel == OCS_TARIFF_SELECT_OK);
-            if (rule_selected) {
-                charging_type = rule.charging_type;
-                ogs_info("[ocs] CCR-T tariff rule matched imsi=%s "
-                         "rule_id=%s specificity=%d priority=%d reason=%s",
-                        imsi, rule.rule_id[0] ? rule.rule_id : "-",
-                        decision.specificity, decision.priority,
-                        decision.reason);
-            } else {
-                ogs_warn("[ocs] CCR-T tariff rule not selected: "
-                         "imsi=%s apn=%s rating_group=%d "
-                         "service_identifier=%d status=%d reason=%s; "
-                         "settling the existing reservation only",
-                        imsi, apn[0] ? apn : "unknown",
-                        rating_group, service_identifier, (int)sel,
-                        decision.reason);
-                memset(&rule, 0, sizeof(rule));
-            }
-        }
-        if (!rule_selected)
-            charging_type = "unknown";
-
-        /*
-         * Idempotency check: if this Session-Id + CC-Request-Type +
-         * CC-Request-Number was already processed, replay cached CCA.
-         */
-        if (ocs_db_usage_exists(sid ? (char *)sid : "",
-                cc_request_type, cc_request_number) == OGS_OK) {
-            ocs_db_cached_cca_t cached;
-            if (ocs_db_find_cached_cca(sid ? (char *)sid : "",
-                    cc_request_type, cc_request_number,
-                    &cached) == OGS_OK) {
-                ogs_info("[ocs] CCR-T imsi=%s apn=%s session=%s "
-                         "request_number=%d "
-                         "duplicate=true replay=true "
-                         "cached_result=%d charging_type=%s",
-                        imsi[0] ? imsi : "unknown",
-                        apn[0] ? apn : "unknown",
-                        sid ? (char *)sid : "unknown",
-                        cc_request_number,
-                        cached.result_code,
-                        cached.charging_type);
-                ocs_metrics_inst_global_inc(
-                        OCS_METR_GLOB_CTR_IDEMPOTENT_REPLAY);
-                return ocs_gy_send_cca_terminate(
-                        msg, sid, imsi, apn, cc_request_number);
-            }
-            /* Cached CCA not found — legacy record */
-            ogs_warn("[ocs] CCR-T imsi=%s apn=%s session=%s "
-                     "request_number=%d duplicate=true "
-                     "but cached CCA not found (legacy record)",
-                    imsi[0] ? imsi : "unknown",
-                    apn[0] ? apn : "unknown",
-                    sid ? (char *)sid : "unknown",
-                    cc_request_number);
-            return ocs_gy_send_error_cca(msg,
-                    "DIAMETER_UNABLE_TO_COMPLY",
-                    cc_request_type, cc_request_number);
-        }
-
-        /*
-         * Per-session lock: serialize concurrent CCR-U/T for same session.
-         * CCR-U and CCR-T must use the same lock to prevent TOCTOU races.
-         */
-        ocs_session_lock(sid ? (char *)sid : "");
-
-        /*
-         * Session state routing inside lock:
-         *
-         *   state=active   → claim (active→closing), start termination
-         *   state=closing  → if Gy owns it: resume interrupted termination
-         *                    if Lifecycle owns it: defer to Lifecycle
-         *   state=closed   → idempotent success/replay
-         *
-         * Recovery: if TERMINATION usage exists but session is not closed,
-         * we must complete the termination (close session) before returning.
-         */
-        {
-            char sess_state[16] = "";
-            int state_ok = OGS_ERROR;
-            int term_usage_exists = 0;
-
-            if (sid)
-                state_ok = ocs_db_get_session_state(
-                        (char *)sid, sess_state, sizeof(sess_state));
-
-            /* Check if TERMINATION usage already exists (for recovery) */
-            if (ocs_db_usage_exists(sid ? (char *)sid : "",
-                    cc_request_type, cc_request_number) == OGS_OK) {
-                term_usage_exists = 1;
-            }
-
-            /*
-             * Case 1: Session closed → idempotent success.
-             * This handles normal replay and completed termination.
-             */
-            if (state_ok == OGS_OK && strcmp(sess_state, "closed") == 0) {
-                ogs_debug("[ocs] CCR-T imsi=%s session=%s "
-                         "state=closed (already terminated)",
-                        imsi[0] ? imsi : "unknown",
-                        sid ? (char *)sid : "unknown");
-                ocs_session_unlock(sid ? (char *)sid : "");
-                return ocs_gy_send_cca_terminate(
-                        msg, sid, imsi, apn, cc_request_number);
-            }
-
-            /*
-             * Case 2: TERMINATION usage exists but session not closed.
-             * Interrupted after insert, before close_session.
-             * Complete the termination: close session → replay.
-             */
-            if (term_usage_exists && state_ok == OGS_OK &&
-                strcmp(sess_state, "closed") != 0) {
-                ogs_warn("[ocs] CCR-T imsi=%s session=%s "
-                         "recovery: TERMINATION usage exists but "
-                         "state=%s → closing session",
-                        imsi[0] ? imsi : "unknown",
-                        sid ? (char *)sid : "unknown",
-                        sess_state);
-                ocs_db_close_session(
-                        sid ? (char *)sid : "", total_octets);
-                ocs_metrics_inst_global_dec(
-                        OCS_METR_GLOB_GAUGE_SESSIONS_ACTIVE);
-                ocs_session_unlock(sid ? (char *)sid : "");
-                return ocs_gy_send_cca_terminate(
-                        msg, sid, imsi, apn, cc_request_number);
-            }
-
-            /*
-             * Case 3: Session closing, Gy owns it → resume termination.
-             * Skip claim (already closing), proceed with settle/close/insert.
-             */
-            if (state_ok == OGS_OK && strcmp(sess_state, "closing") == 0) {
-                if (sid && ocs_db_is_gy_closing((char *)sid) == OGS_OK) {
-                    ogs_info("[ocs] CCR-T imsi=%s session=%s "
-                             "state=closing (Gy owns) → resuming termination",
-                            imsi[0] ? imsi : "unknown",
-                            sid ? (char *)sid : "unknown");
-                    /* Fall through to settle/close/insert */
-                } else {
-                    ogs_warn("[ocs] CCR-T imsi=%s session=%s "
-                             "state=closing (Lifecycle owns) → deferred",
-                            imsi[0] ? imsi : "unknown",
-                            sid ? (char *)sid : "unknown");
-                    ocs_session_unlock(sid ? (char *)sid : "");
-                    return ocs_gy_send_cca_terminate(
-                            msg, sid, imsi, apn, cc_request_number);
-                }
-            } else if (state_ok == OGS_OK &&
-                       strcmp(sess_state, "active") == 0) {
-                /*
-                 * Case 4: Session active → claim and start termination.
-                 */
-                if (sid && ocs_db_claim_session_termination(
+                if (ocs_db_settle_remaining_session_reservations(imsi,
                             (char *)sid) != OGS_OK) {
-                    ogs_warn("[ocs] CCR-T imsi=%s session=%s "
-                             "failed to claim termination",
-                            imsi[0] ? imsi : "unknown",
-                            sid ? (char *)sid : "unknown");
-                    ocs_session_unlock(sid ? (char *)sid : "");
+                    ogs_error("[ocs] CCR-T remaining settlement failed: "
+                              "session=%s", (char *)sid);
                     return ocs_gy_send_error_cca(msg,
                             "DIAMETER_UNABLE_TO_COMPLY",
                             cc_request_type, cc_request_number);
                 }
-            } else {
-                ogs_warn("[ocs] CCR-T imsi=%s session=%s "
-                         "state=%s (unexpected)",
-                        imsi[0] ? imsi : "unknown",
-                        sid ? (char *)sid : "unknown",
-                        sess_state);
-                ocs_session_unlock(sid ? (char *)sid : "");
-                return ocs_gy_send_error_cca(msg,
-                        "DIAMETER_UNABLE_TO_COMPLY",
-                        cc_request_type, cc_request_number);
+                (void)ocs_db_close_reservations_by_session((char *)sid);
+                if (ocs_db_close_session((char *)sid, 0) ==
+                        OCS_DB_CLOSE_ERROR) {
+                    ogs_error("[ocs] unified CCR-T close_session failed: "
+                              "session=%s", (char *)sid);
+                    return ocs_gy_send_error_cca(msg,
+                            "DIAMETER_UNABLE_TO_COMPLY",
+                            cc_request_type, cc_request_number);
+                }
             }
+            return ocs_gy_send_cca_outcome(msg, sid, imsi, exec_apn,
+                    cc_request_type, cc_request_number, &outcome, NULL);
         }
-
-        /*
-         * Settle final usage from active reservation for data_volume.
-         * SMF CCR-T sends incremental delta since last CCR-U,
-         * so this is safe (no double-counting).
-         *
-         * Error semantics:
-         *   OCS_DB_SETTLE_OK            → continue
-         *   OCS_DB_SETTLE_ALREADY_SETTLED → continue (recovery)
-         *   OCS_DB_SETTLE_ERROR          → stop, keep session closing
-         */
-        if ((!strcmp(charging_type, "data_volume") || !rule_selected) &&
-            imsi[0]) {
-            int settle_rc = ocs_db_settle_active_reservation(
-                    imsi, sid ? (char *)sid : "",
-                    apn[0] ? apn : "",
-                    total_octets, &new_available, &exhausted);
-            if (settle_rc == OCS_DB_SETTLE_ERROR) {
-                ogs_error("[ocs] CCR-T imsi=%s session=%s "
-                         "settle failed (real DB error)",
-                        imsi[0] ? imsi : "unknown",
-                        sid ? (char *)sid : "unknown");
-                ocs_session_unlock(sid ? (char *)sid : "");
-                return ocs_gy_send_error_cca(msg,
-                        "DIAMETER_UNABLE_TO_COMPLY",
-                        cc_request_type, cc_request_number);
-            }
-            /* settle_rc == OK or ALREADY_SETTLED → continue */
-
-            /* Close any remaining active reservations */
-            int close_rc = ocs_db_close_reservations_by_session(
-                    sid ? (char *)sid : "");
-            if (close_rc == OCS_DB_CLOSE_ERROR) {
-                ogs_error("[ocs] CCR-T imsi=%s session=%s "
-                         "close_reservations failed (real DB error)",
-                        imsi[0] ? imsi : "unknown",
-                        sid ? (char *)sid : "unknown");
-                ocs_session_unlock(sid ? (char *)sid : "");
-                return ocs_gy_send_error_cca(msg,
-                        "DIAMETER_UNABLE_TO_COMPLY",
-                        cc_request_type, cc_request_number);
-            }
-
-            /* Reservation closed → active count decreases */
-            ocs_metrics_inst_global_dec(
-                    OCS_METR_GLOB_GAUGE_RESERVATIONS_ACTIVE);
-        }
-
-        if (!strcmp(charging_type, "data_volume")) {
-            ogs_info("[ocs] CCR-T imsi=%s apn=%s session=%s "
-                     "cc_request_number=%d "
-                     "input=%lu output=%lu total=%lu "
-                     "after_available=%ld charging_type=%s state=closed",
+        if (erc == OCS_GY_EXEC_CONFLICT) {
+            ogs_error("[ocs] CCR request identity reused with a "
+                      "different payload: imsi=%s session=%s",
                     imsi[0] ? imsi : "unknown",
-                    apn[0] ? apn : "unknown",
-                    sid ? (char *)sid : "unknown",
-                    cc_request_number,
-                    (unsigned long)input_octets,
-                    (unsigned long)output_octets,
-                    (unsigned long)total_octets,
-                    (long)new_available,
-                    charging_type);
-        } else {
-            ogs_info("[ocs] CCR-T imsi=%s apn=%s session=%s "
-                     "cc_request_number=%d "
-                     "input=%lu output=%lu total=%lu "
-                     "charged=false charging_type=%s state=closed",
-                    imsi[0] ? imsi : "unknown",
-                    apn[0] ? apn : "unknown",
-                    sid ? (char *)sid : "unknown",
-                    cc_request_number,
-                    (unsigned long)input_octets,
-                    (unsigned long)output_octets,
-                    (unsigned long)total_octets,
-                    charging_type);
+                    sid ? (char *)sid : "unknown");
+            return ocs_gy_send_error_cca(msg,
+                    "DIAMETER_UNABLE_TO_COMPLY",
+                    cc_request_type, cc_request_number);
         }
-
-        /*
-         * Write final usage record with CCA result.
-         *
-         * Error semantics:
-         *   OCS_DB_INSERT_OK       → continue
-         *   OCS_DB_INSERT_DUPLICATE → continue (idempotent)
-         *   OCS_DB_INSERT_ERROR     → stop, keep session closing
-         */
-        {
-            int insert_rc = ocs_db_insert_usage_with_cca(
-                    sid ? (char *)sid : "",
-                    imsi[0] ? imsi : "",
-                    apn[0] ? apn : "",
-                    cc_request_type, cc_request_number,
-                    input_octets, output_octets, total_octets,
-                    charging_type,
-                    2001, 0, 0, 0, 0,
-                    (int)rule.rating_group,
-                    (int)rule.service_identifier,
-                    rule.rule_id);
-            if (insert_rc == OCS_DB_INSERT_ERROR) {
-                ogs_error("[ocs] CCR-T imsi=%s session=%s "
-                         "insert TERMINATION usage failed (real DB error)",
-                        imsi[0] ? imsi : "unknown",
-                        sid ? (char *)sid : "unknown");
-                ocs_session_unlock(sid ? (char *)sid : "");
-                return ocs_gy_send_error_cca(msg,
-                        "DIAMETER_UNABLE_TO_COMPLY",
-                        cc_request_type, cc_request_number);
-            }
-            /* insert_rc == OK or DUPLICATE → continue */
+        if (erc == OCS_GY_EXEC_UNAVAILABLE) {
+            return ocs_gy_send_cca_multi(msg, sid, imsi, exec_apn,
+                    cc_request_type, cc_request_number, &mreq,
+                    "subscriber_or_plan_unavailable");
         }
-
-        /*
-         * Close session.
-         *
-         * Error semantics:
-         *   OCS_DB_CLOSE_OK    → success, return CCA-T
-         *   OCS_DB_CLOSE_ERROR → return error, session stays closing
-         *                        retry will find TERMINATION usage +
-         *                        Gy-owned closing → retry close_session
-         */
-        {
-            int close_rc = ocs_db_close_session(
-                    sid ? (char *)sid : "", total_octets);
-            if (close_rc == OCS_DB_CLOSE_ERROR) {
-                ogs_error("[ocs] CCR-T imsi=%s session=%s "
-                         "close_session failed (real DB error)",
-                        imsi[0] ? imsi : "unknown",
-                        sid ? (char *)sid : "unknown");
-                ocs_session_unlock(sid ? (char *)sid : "");
-                return ocs_gy_send_error_cca(msg,
-                        "DIAMETER_UNABLE_TO_COMPLY",
-                        cc_request_type, cc_request_number);
-            }
+        if (outcome.group_count > 0) {
+            return ocs_gy_send_cca_outcome(msg, sid, imsi, exec_apn,
+                    cc_request_type, cc_request_number, &outcome,
+                    "execution_incomplete");
         }
-
-        ocs_metrics_inst_global_dec(OCS_METR_GLOB_GAUGE_SESSIONS_ACTIVE);
-
-        ocs_session_unlock(sid ? (char *)sid : "");
-
-        return ocs_gy_send_cca_terminate(
-                msg, sid, imsi, apn, cc_request_number);
-
-    } else {
-        /*
-         * CCR-E (EVENT) not yet implemented.
-         * Return DIAMETER_UNABLE_TO_COMPLY.
-         */
-        ogs_warn("[ocs] CCR cc_request_type=%d not handled yet, "
-                 "returning DIAMETER_UNABLE_TO_COMPLY",
-                 cc_request_type);
-
-        return ocs_gy_send_error_cca(msg,
-                "DIAMETER_UNABLE_TO_COMPLY",
-                cc_request_type, cc_request_number);
+        return ocs_gy_send_cca_multi(msg, sid, imsi, exec_apn,
+                cc_request_type, cc_request_number, &mreq,
+                "execution_incomplete");
     }
 }
 

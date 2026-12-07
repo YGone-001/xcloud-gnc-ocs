@@ -1348,3 +1348,32 @@ db.ocs_repair_operations.find({state: {$in: [4, 5]}}).pretty()
 *文档生成时间：2026-07-13*
 *最后更新：2026-08-21（添加 ocs_repair_operations collection）*
 *基于源码版本：`src/ocs/ocs-db.c` / `src/ocs/repair-engine.c`*
+
+---
+
+## Unsigned32 标识与 presence 语义（2026-12）
+
+Rating-Group（431）与 Service-Identifier（443）在 Diameter 中是 Unsigned32。
+OCS 自 2026-12 起在所有 Gy 文档中按无符号 32 位处理，并显式记录"是否出现"：
+
+| 文档 | 标识字段 | presence 字段 | 说明 |
+|---|---|---|---|
+| `ocs_sessions` | `rating_group`, `service_identifier` (int64) | `rating_group_present`, `service_identifier_present` (bool) | INITIAL 请求的会话级快照 |
+| `ocs_reservations` | 同上 | 同上 | `service_key` 是权威服务身份 |
+| `ocs_usage_records` | 同上 | 同上 | U/T 用量记录 |
+| `ocs_gy_request_outcomes` | `groups[].rating_group`, `service_identifier` (int64) | `groups[].rg_present`, `si_present` (bool) | 整请求结果 |
+
+规则：
+
+```text
+1. 数值以 BSON int64 存储（0..4294967295 无损），禁止 int32 截断或回绕
+2. 缺失标识 = presence=false，数值为 0；显式编码 0 = presence=true 但属于非法计费组，整请求拒绝
+3. service_key 形如 "apn:<hex>|rg:<x|n>|si:<x|n>"，缺失记为 x0，用于区分缺失与显式 0
+4. 2026-12 之前写入的文档没有 presence 字段：读取时按"数值非 0 视为出现"解释（兼容边界），
+   不得把负数历史值当作合法 Unsigned32
+5. 结算、对账、HTTP 查询全部按 int64 数值读取，高位标识（如 2147483649）不得变成负数或不可查
+```
+
+无 MSCC 的会话级请求使用 `(APN, RG 缺失, SI 缺失)` 的身份，既不读取也不合成 RG/SI；
+用量来自报文级 Requested-/Used-Service-Unit，并与其他请求共用同一结算与 outcome 引擎。
+

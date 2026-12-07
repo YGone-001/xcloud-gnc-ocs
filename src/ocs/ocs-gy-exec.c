@@ -193,6 +193,16 @@ ocs_gy_exec_rc_t ocs_gy_execute_multi(const ocs_gy_request_t *req,
         ogs_warn("[ocs] multi-service subscriber not found: imsi=%s", imsi);
         return OCS_GY_EXEC_UNAVAILABLE;
     }
+    /*
+     * Only a new session is gated on subscriber eligibility. CCR-U/CCR-T do
+     * not re-check status: an already authorized session must still settle
+     * its usage after the subscription is suspended.
+     */
+    if (cc_request_type == 1 && !ocs_db_subscriber_is_active(&subscriber)) {
+        ogs_warn("[ocs] multi-service subscriber not active: imsi=%s "
+                 "status=%s", imsi, subscriber.status);
+        return OCS_GY_EXEC_UNAVAILABLE;
+    }
     if (ocs_db_find_tariff_plan(subscriber.plan_id, &plan) != OGS_OK) {
         /*
          * A missing plan must not block settlement of an existing grant:
@@ -338,8 +348,9 @@ ocs_gy_exec_rc_t ocs_gy_execute_multi(const ocs_gy_request_t *req,
                         (uint64_t)row->granted_octets,
                         row->validity_time, row->final_unit,
                         row->final_unit_action,
-                        (int)row->rating_group,
-                        (int)row->service_identifier,
+                        row->rating_group, row->rating_group_present,
+                        row->service_identifier,
+                        row->service_identifier_present,
                         row->rule_id) != OGS_OK)
                 all_done = 0;
             if (ocs_db_gy_outcome_store_group(request_id, order[i],
@@ -412,18 +423,25 @@ ocs_gy_exec_rc_t ocs_gy_execute_multi(const ocs_gy_request_t *req,
         row->validity_time = policy.validity_time;
 
         if (!strcmp(rule.charging_type, "free")) {
-            /* Free service: advertise the grant without reservation. */
+            /*
+             * Free service: advertise the grant without reservation. The
+             * reported usage is recorded (U/T only, INITIAL writes none, like
+             * a paid service) so the free authorization stays auditable, but
+             * it never touches the balance.
+             */
             row->granted_octets = policy.grant;
             row->final_unit = 0;
             row->final_unit_action = 0;
             row->service_state = 2;
-            if (ocs_db_insert_usage_with_cca(session_id, imsi, apn,
+            if (cc_request_type != 1 &&
+                ocs_db_insert_usage_with_cca(session_id, imsi, apn,
                         (int)cc_request_type, (int)cc_request_number,
-                        0, 0, 0, "free", 2001,
+                        0, 0, (uint64_t)row->used_octets, "free", 2001,
                         (uint64_t)row->granted_octets,
                         row->validity_time, 0, 0,
-                        (int)row->rating_group,
-                        (int)row->service_identifier,
+                        row->rating_group, row->rating_group_present,
+                        row->service_identifier,
+                        row->service_identifier_present,
                         row->rule_id) != OGS_OK)
                 all_done = 0;
             if (ocs_db_gy_outcome_store_group(request_id, order[i],
@@ -493,8 +511,10 @@ ocs_gy_exec_rc_t ocs_gy_execute_multi(const ocs_gy_request_t *req,
                     row->charging_type[0] ? row->charging_type : "unknown",
                     (int)row->result_code, (uint64_t)row->granted_octets,
                     row->validity_time, row->final_unit,
-                    row->final_unit_action, (int)row->rating_group,
-                    (int)row->service_identifier, row->rule_id) != OGS_OK)
+                    row->final_unit_action, row->rating_group,
+                    row->rating_group_present, row->service_identifier,
+                    row->service_identifier_present,
+                    row->rule_id) != OGS_OK)
             all_done = 0;
 
         if (ocs_db_gy_outcome_store_group(request_id, order[i], row) !=
@@ -511,8 +531,10 @@ ocs_gy_exec_rc_t ocs_gy_execute_multi(const ocs_gy_request_t *req,
         (void)ocs_db_insert_session(session_id, imsi, apn,
                 (int)cc_request_number,
                 (uint64_t)(total_granted > 0 ? total_granted : 0),
-                (int)pending.groups[0].rating_group,
-                (int)pending.groups[0].service_identifier,
+                pending.groups[0].rating_group,
+                pending.groups[0].rating_group_present,
+                pending.groups[0].service_identifier,
+                pending.groups[0].service_identifier_present,
                 pending.groups[0].rule_id);
     }
 

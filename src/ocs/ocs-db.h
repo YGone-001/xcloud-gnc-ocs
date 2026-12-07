@@ -461,9 +461,18 @@ int ocs_db_list_tariff_rules(const char *plan_id, const char *rule_id,
         const int64_t *rating_group, const int64_t *service_identifier,
         ocs_db_tariff_rule_full_t *out, size_t max_out, size_t *total_count);
 
+/*
+ * Rating-Group and Service-Identifier are Unsigned32 on the wire. They are
+ * passed with explicit presence flags and stored as int64 (lossless for the
+ * full unsigned range) plus the presence flags, so an absent identifier is
+ * never confused with an explicitly encoded zero and no value is narrowed
+ * through a signed int.
+ */
 int ocs_db_insert_session(const char *session_id, const char *imsi,
         const char *apn, int cc_request_number, uint64_t granted_octets,
-        int rating_group, int service_identifier, const char *tariff_rule_id);
+        uint32_t rating_group, int rating_group_present,
+        uint32_t service_identifier, int service_identifier_present,
+        const char *tariff_rule_id);
 
 int ocs_db_update_session(const char *session_id, int cc_request_number,
         uint64_t used_octets);
@@ -520,7 +529,9 @@ int ocs_db_insert_usage_with_cca(const char *session_id, const char *imsi,
         const char *charging_type,
         int result_code, uint64_t granted_octets, uint32_t validity_time,
         int final_unit, int final_unit_action,
-        int rating_group, int service_identifier, const char *tariff_rule_id);
+        uint32_t rating_group, int rating_group_present,
+        uint32_t service_identifier, int service_identifier_present,
+        const char *tariff_rule_id);
 
 /*
  * Deduct used_octets from balance for the given IMSI.
@@ -638,6 +649,27 @@ int ocs_db_find_active_reservation_by_service(const char *session_id,
         int64_t *reserved_octets, int64_t *used_octets);
 
 /*
+ * Describe the active reservations of one session.
+ *
+ * Session-level (No-MSCC) requests cannot name a service. When the session
+ * holds exactly one active reservation its recorded identity is the only
+ * unambiguous attribution; *count reports how many were found (bounded by
+ * OCS_GY_SESSION_ATTRIBUTION_MAX) and, for count == 1, *service receives the
+ * identity recorded on that reservation together with its APN.
+ *
+ * Historical documents written before presence flags existed are read with
+ * "non-zero means present"; a stored zero therefore reports an absent
+ * identifier, which is the documented compatibility boundary.
+ *
+ * Returns OGS_OK on a successful read, OGS_ERROR otherwise.
+ */
+#define OCS_GY_SESSION_ATTRIBUTION_MAX 8
+int ocs_db_session_active_reservation_identity(const char *session_id,
+        int *count, uint32_t *rating_group, int *rating_group_present,
+        uint32_t *service_identifier, int *service_identifier_present,
+        char *apn, size_t apn_len);
+
+/*
  * Get the active reservation for a session + apn.
  * Returns OGS_OK if found, OGS_ERROR if not.
  */
@@ -672,9 +704,25 @@ int ocs_db_release_active_reservation(const char *imsi,
         const char *session_id, const char *apn);
 
 /*
+ * Settle every remaining active reservation of a session with zero usage.
+ *
+ * Used by CCR-T after the services named in the request were settled: a
+ * reservation the peer never mentions must still return its reserved quota,
+ * otherwise data_reserved keeps quota that no session can ever consume. The
+ * settlement keeps the durable fence/receipt protocol, so a partially
+ * released set is always recoverable and a failure is reported instead of
+ * being hidden.
+ *
+ * Returns OGS_OK when no active reservation remains, OGS_ERROR otherwise.
+ */
+int ocs_db_settle_remaining_session_reservations(const char *imsi,
+        const char *session_id);
+
+/*
  * Close all active reservations for a session.
  * Used during CCR-T to clean up. Does not modify balance
- * (settlement should have been done first).
+ * (settlement must have been done first; see
+ * ocs_db_settle_remaining_session_reservations).
  */
 int ocs_db_close_reservations_by_session(const char *session_id);
 

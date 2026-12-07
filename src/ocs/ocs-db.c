@@ -1304,7 +1304,9 @@ int ocs_db_list_tariff_rules(const char *plan_id, const char *rule_id,
 
 int ocs_db_insert_session(const char *session_id, const char *imsi,
         const char *apn, int cc_request_number, uint64_t granted_octets,
-        int rating_group, int service_identifier, const char *tariff_rule_id)
+        uint32_t rating_group, int rating_group_present,
+        uint32_t service_identifier, int service_identifier_present,
+        const char *tariff_rule_id)
 {
     ocs_context_t *ctx = ocs_self();
     bson_t *doc = NULL;
@@ -1325,6 +1327,9 @@ int ocs_db_insert_session(const char *session_id, const char *imsi,
             "used_total", BCON_INT64(0),
             "rating_group", BCON_INT64((int64_t)rating_group),
             "service_identifier", BCON_INT64((int64_t)service_identifier),
+            "rating_group_present", BCON_BOOL(rating_group_present ? true : false),
+            "service_identifier_present",
+                BCON_BOOL(service_identifier_present ? true : false),
             "tariff_rule_id", BCON_UTF8(tariff_rule_id ? tariff_rule_id : ""),
             "started_at", BCON_UTF8(timestamp),
             "last_update_at", BCON_UTF8(timestamp));
@@ -3224,7 +3229,9 @@ int ocs_db_insert_usage_with_cca(const char *session_id, const char *imsi,
         const char *charging_type,
         int result_code, uint64_t granted_octets, uint32_t validity_time,
         int final_unit, int final_unit_action,
-        int rating_group, int service_identifier, const char *tariff_rule_id)
+        uint32_t rating_group, int rating_group_present,
+        uint32_t service_identifier, int service_identifier_present,
+        const char *tariff_rule_id)
 {
     ocs_context_t *ctx = ocs_self();
     bson_t *doc = NULL;
@@ -3256,8 +3263,11 @@ int ocs_db_insert_usage_with_cca(const char *session_id, const char *imsi,
             "validity_time", BCON_INT32((int32_t)validity_time),
             "final_unit", BCON_BOOL(final_unit ? true : false),
             "final_unit_action", BCON_INT32(final_unit_action),
-            "rating_group", BCON_INT64(rating_group),
-            "service_identifier", BCON_INT64(service_identifier),
+            "rating_group", BCON_INT64((int64_t)rating_group),
+            "service_identifier", BCON_INT64((int64_t)service_identifier),
+            "rating_group_present", BCON_BOOL(rating_group_present ? true : false),
+            "service_identifier_present",
+                BCON_BOOL(service_identifier_present ? true : false),
             "tariff_rule_id", BCON_UTF8(tariff_rule_id ? tariff_rule_id : ""),
             "created_at", BCON_UTF8(timestamp));
 
@@ -3761,8 +3771,12 @@ int ocs_db_reserve_quota_service(const char *session_id, const char *imsi,
             "validity_time", BCON_INT32(validity_time),
             "final_unit", BCON_BOOL(final_unit ? true : false),
             "final_unit_action", BCON_INT32(final_unit_action),
-            "rating_group", BCON_INT64(rating_group),
-            "service_identifier", BCON_INT64(service_identifier),
+            "rating_group", BCON_INT64((int64_t)rating_group),
+            "service_identifier", BCON_INT64((int64_t)service_identifier),
+            "rating_group_present",
+                BCON_BOOL(rating_group_present ? true : false),
+            "service_identifier_present",
+                BCON_BOOL(service_identifier_present ? true : false),
             "tariff_rule_id", BCON_UTF8(tariff_rule_id ? tariff_rule_id : ""),
             "state", BCON_UTF8("active"),
             "created_at", BCON_UTF8(timestamp),
@@ -4289,6 +4303,92 @@ int ocs_db_settle_active_reservation_by_service(const char *imsi,
     }
 }
 
+/*
+ * Settle every remaining active reservation of a session with zero usage.
+ *
+ * The reservation is addressed by its own _id, so historical documents and
+ * documents with any service identity are handled identically. Settlement
+ * returns reserved quota to availability under the durable fence/receipt
+ * protocol; a failure is reported, never silently skipped, because a closed
+ * reservation that was not settled would keep its quota reserved forever.
+ */
+int ocs_db_settle_remaining_session_reservations(const char *imsi,
+        const char *session_id)
+{
+    ocs_context_t *ctx = ocs_self();
+    int i;
+
+    if (!db_state.initialized) return OGS_ERROR;
+    if (!imsi || !session_id) return OGS_ERROR;
+
+    for (i = 0; i < 64; i++) {
+        bson_t *query = NULL;
+        bson_t *opts = NULL;
+        mongoc_cursor_t *cursor = NULL;
+        const bson_t *doc = NULL;
+        bson_iter_t iter;
+        bson_error_t error;
+        bson_oid_t oid;
+        char apn[101] = "";
+        int found = 0;
+        int rc;
+
+        query = BCON_NEW(
+                "session_id", BCON_UTF8(session_id),
+                "state", BCON_UTF8("active"));
+        opts = BCON_NEW(
+                "limit", BCON_INT64(1),
+                "sort", "{", "created_at", BCON_INT32(1), "}");
+
+        ogs_thread_mutex_lock(&ctx->db_lock);
+        cursor = mongoc_collection_find_with_opts(
+                (mongoc_collection_t *)db_state.collection.reservation,
+                query, opts, NULL);
+        if (mongoc_cursor_next(cursor, &doc)) {
+            found = 1;
+            if (bson_iter_init_find(&iter, doc, "_id") &&
+                BSON_ITER_HOLDS_OID(&iter))
+                bson_oid_copy(bson_iter_oid(&iter), &oid);
+            else
+                found = -1;
+            if (bson_iter_init_find(&iter, doc, "apn") &&
+                BSON_ITER_HOLDS_UTF8(&iter))
+                ogs_cpystrn(apn, bson_iter_utf8(&iter, NULL), sizeof(apn));
+        }
+        if (mongoc_cursor_error(cursor, &error)) {
+            ogs_error("[ocs] remaining settlement read failed: %s",
+                    error.message);
+            found = -1;
+        }
+        mongoc_cursor_destroy(cursor);
+        bson_destroy(query);
+        bson_destroy(opts);
+        ogs_thread_mutex_unlock(&ctx->db_lock);
+
+        if (found < 0)
+            return OGS_ERROR;
+        if (found == 0)
+            return OGS_OK;
+        if (!apn[0]) {
+            ogs_error("[ocs] remaining settlement: reservation without apn "
+                      "session=%s", session_id);
+            return OGS_ERROR;
+        }
+
+        rc = ocs_settle_active_reservation(imsi, session_id, apn, NULL, &oid,
+                0, NULL, NULL);
+        if (rc == OCS_DB_SETTLE_ERROR) {
+            ogs_error("[ocs] remaining settlement failed: imsi=%s "
+                      "session=%s", imsi, session_id);
+            return OGS_ERROR;
+        }
+    }
+
+    ogs_error("[ocs] remaining settlement did not converge: imsi=%s "
+              "session=%s", imsi, session_id);
+    return OGS_ERROR;
+}
+
 int ocs_db_find_active_reservation_by_service(const char *session_id,
         const char *apn,
         uint32_t rating_group, int rating_group_present,
@@ -4355,6 +4455,108 @@ int ocs_db_find_active_reservation_by_service(const char *session_id,
     bson_destroy(opts);
     ogs_thread_mutex_unlock(&ctx->db_lock);
     return found ? OGS_OK : OGS_ERROR;
+}
+
+/*
+ * Read the active reservation identities of one session.
+ *
+ * A session-level request names no service, so the only safe attribution is a
+ * session that holds exactly one active reservation: that reservation's own
+ * recorded identity is returned and used for settlement. Presence flags are
+ * read from the document; documents written before they existed report an
+ * identifier only when the stored value is non-zero.
+ */
+int ocs_db_session_active_reservation_identity(const char *session_id,
+        int *count, uint32_t *rating_group, int *rating_group_present,
+        uint32_t *service_identifier, int *service_identifier_present,
+        char *apn, size_t apn_len)
+{
+    ocs_context_t *ctx = ocs_self();
+    bson_t *query = NULL;
+    mongoc_cursor_t *cursor = NULL;
+    const bson_t *doc = NULL;
+    bson_iter_t iter;
+    bson_error_t error;
+    int found = 0;
+
+    if (!db_state.initialized || !session_id || !count)
+        return OGS_ERROR;
+
+    *count = 0;
+    if (rating_group)
+        *rating_group = 0;
+    if (rating_group_present)
+        *rating_group_present = 0;
+    if (service_identifier)
+        *service_identifier = 0;
+    if (service_identifier_present)
+        *service_identifier_present = 0;
+    if (apn && apn_len)
+        apn[0] = '\0';
+
+    query = BCON_NEW(
+            "session_id", BCON_UTF8(session_id),
+            "state", BCON_UTF8("active"));
+
+    ogs_thread_mutex_lock(&ctx->db_lock);
+    cursor = mongoc_collection_find_with_opts(
+            (mongoc_collection_t *)db_state.collection.reservation,
+            query, NULL, NULL);
+
+    while (mongoc_cursor_next(cursor, &doc)) {
+        int64_t rg = 0;
+        int64_t si = 0;
+        int rg_present = 0;
+        int si_present = 0;
+
+        found++;
+        if (found > 1)
+            continue;   /* only the single-match case is attributable */
+
+        if (bson_iter_init_find(&iter, doc, "rating_group") &&
+            BSON_ITER_HOLDS_NUMBER(&iter))
+            rg = bson_iter_as_int64(&iter);
+        if (bson_iter_init_find(&iter, doc, "service_identifier") &&
+            BSON_ITER_HOLDS_NUMBER(&iter))
+            si = bson_iter_as_int64(&iter);
+        if (bson_iter_init_find(&iter, doc, "rating_group_present") &&
+            BSON_ITER_HOLDS_BOOL(&iter))
+            rg_present = bson_iter_bool(&iter) ? 1 : 0;
+        else
+            rg_present = rg != 0;
+        if (bson_iter_init_find(&iter, doc, "service_identifier_present") &&
+            BSON_ITER_HOLDS_BOOL(&iter))
+            si_present = bson_iter_bool(&iter) ? 1 : 0;
+        else
+            si_present = si != 0;
+
+        if (apn && apn_len && bson_iter_init_find(&iter, doc, "apn") &&
+            BSON_ITER_HOLDS_UTF8(&iter))
+            ogs_cpystrn(apn, bson_iter_utf8(&iter, NULL), apn_len);
+
+        if (rating_group)
+            *rating_group = (uint32_t)rg;
+        if (rating_group_present)
+            *rating_group_present = rg_present;
+        if (service_identifier)
+            *service_identifier = (uint32_t)si;
+        if (service_identifier_present)
+            *service_identifier_present = si_present;
+    }
+    if (mongoc_cursor_error(cursor, &error)) {
+        ogs_error("[ocs] session reservation identity read failed: %s",
+                error.message);
+        mongoc_cursor_destroy(cursor);
+        bson_destroy(query);
+        ogs_thread_mutex_unlock(&ctx->db_lock);
+        return OGS_ERROR;
+    }
+    mongoc_cursor_destroy(cursor);
+    bson_destroy(query);
+    ogs_thread_mutex_unlock(&ctx->db_lock);
+
+    *count = found;
+    return OGS_OK;
 }
 
 /*
