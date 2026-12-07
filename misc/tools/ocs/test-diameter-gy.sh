@@ -1030,6 +1030,28 @@ read -r USED RES AVAIL TOTAL <<<"$(balance "$IMSI_X2")"
 assert_eq "G3: conflicting reuse charges nothing more" 100 "$USED"
 assert_eq "G3: conflicting reuse keeps both reservations" 1700 "$RES"
 
+echo ""
+echo "== G4: two services followed by three services =="
+IMSI_23=999000000002104
+seed_exec "$IMSI_23" "set-2to3;1" plan_set_2to3 "$THREE_RULES" 100000
+peer_run s23-i "$IMSI_23" "set-2to3;1" --requested 1000 \
+    --mscc "1001:1:1000:0" --mscc "1002:1:700:0" --skip-terminate \
+    --expect-groups 2
+assert_eq "G4: two services allocated" 1700 "$(resv_sum 'set-2to3;1')"
+peer_run s23-u "$IMSI_23" "set-2to3;1" --skip-initial --update-used 0 \
+    --mscc-u "1001:1:1000:100" --mscc-u "1002:1:700:50" \
+    --mscc-u "1003:1:300:0" --skip-terminate --expect-groups 3
+expect_result s23-u U 2001
+read -r USED RES AVAIL TOTAL <<<"$(balance "$IMSI_23")"
+assert_eq "G4: three services authorized after growth" 2000 "$RES"
+assert_eq "G4: only the reported services are charged" 150 "$USED"
+assert_eq "G4: the new service owns a reservation" 1 \
+    "$(mongosh_q "print(db.ocs_reservations.countDocuments({session_id:'set-2to3;1', rating_group:NumberLong('1003'), state:'active'}))" | tr -d '\r')"
+assert_eq "G4: three active reservations" 3 \
+    "$(active_resv_count 'set-2to3;1')"
+check_b1 "$IMSI_23"
+
+
 # ── 10. Unsigned32 identifier boundaries ─────────────────────────────
 echo ""
 echo "== Unsigned32 identifier boundaries =="
@@ -1203,6 +1225,49 @@ read -r USED RES AVAIL TOTAL <<<"$(balance "$IMSI_AMB")"
 assert_eq "H3: ambiguous legacy history is not charged" 0 "$USED"
 assert_eq "H3: ambiguous legacy reservations are untouched" 1000 "$RES"
 check_b1 "$IMSI_AMB"
+
+echo ""
+echo "== H4: request committed before whole-request outcomes existed =="
+IMSI_LR=999000000002403
+seed_exec "$IMSI_LR" "hist-replay;1" plan_hist_replay "$TWO_RULES" 100000
+mongosh_q "
+    db.ocs_sessions.insertOne({session_id:'hist-replay;1', imsi:'$IMSI_LR',
+        apn:'internet', state:'active', interface_type:'gy',
+        cc_request_number:NumberInt(0), granted_total:NumberLong(1000),
+        used_total:NumberLong(0), rating_group:NumberLong(1001),
+        service_identifier:NumberLong(1), started_at:'2026-01-01T00:00:00Z',
+        last_update_at:'2026-01-01T00:00:00Z'});
+    db.ocs_reservations.insertOne({session_id:'hist-replay;1',
+        imsi:'$IMSI_LR', apn:'internet', charging_type:'data_volume',
+        service_key:'apn:696e7465726e6574|rg:1001|si:1',
+        grant_cc_request_type:'INITIAL', grant_cc_request_number:NumberInt(0),
+        reserved_octets:NumberLong(1000), used_octets:NumberLong(0),
+        granted_octets:NumberLong(1000), result_code:NumberInt(2001),
+        validity_time:NumberInt(300), final_unit:false,
+        final_unit_action:NumberInt(0), rating_group:NumberLong(1001),
+        service_identifier:NumberLong(1), rating_group_present:true,
+        service_identifier_present:true, tariff_rule_id:'r1',
+        state:'active', created_at:'2026-01-01T00:00:00Z',
+        updated_at:'2026-01-01T00:00:00Z'});
+    db.ocs_balances.updateOne({imsi:'$IMSI_LR'},
+        {\$inc:{data_available:NumberLong(-1000),
+                data_reserved:NumberLong(1000)}});
+    db.ocs_usage_records.insertOne({session_id:'hist-replay;1',
+        imsi:'$IMSI_LR', apn:'internet', cc_request_type:'UPDATE',
+        cc_request_number:NumberInt(0), total_octets:NumberLong(100),
+        charging_type:'data_volume', charged:true,
+        rating_group:NumberLong(1001), service_identifier:NumberLong(1),
+        created_at:'2026-01-01T00:00:00Z'});
+" >/dev/null 2>&1
+peer_run hist-replay "$IMSI_LR" "hist-replay;1" --skip-initial \
+    --mscc "1001:1:1000:100" --skip-terminate --expect-update 5012
+read -r USED RES AVAIL TOTAL <<<"$(balance "$IMSI_LR")"
+assert_eq "H4: re-execution of a legacy-committed CCR-U is refused" 0 "$USED"
+assert_eq "H4: the refusal keeps the reservation intact" 1000 "$RES"
+assert_eq "H4: the refusal writes no new usage record" 1 \
+    "$(usage_count 'hist-replay;1')"
+check_b1 "$IMSI_LR"
+
 
 echo ""
 echo "diameter gy: passed=$PASS failed=$FAIL"
