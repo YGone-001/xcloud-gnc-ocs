@@ -5287,7 +5287,7 @@ static int gy_retire_locked(const char *imsi, const char *token)
     snprintf(receipt_path, sizeof(receipt_path), GY_RECEIPT_FIELD ".%s", token);
 
     if (!fence_present)
-        return 1;   /* nothing left in hot state */
+        return 0;   /* nothing left in hot state: no capacity was freed */
 
     /* Lossless historical evidence first. */
     get_iso8601(timestamp, sizeof(timestamp));
