@@ -31,6 +31,7 @@ static struct {
         void *tariff_plan;  /* mongoc_collection_t* for ocs_tariff_plans */
         void *reservation;  /* mongoc_collection_t* for ocs_reservations */
         void *outcome;      /* mongoc_collection_t* for ocs_gy_request_outcomes */
+        void *archive;      /* mongoc_collection_t* for ocs_gy_operation_archive */
         void *event;        /* mongoc_collection_t* for ocs_events */
         void *config;       /* mongoc_collection_t* for ocs_config */
         void *recon_anomaly; /* mongoc_collection_t* for ocs_reconciliation_anomalies */
@@ -166,6 +167,14 @@ int ocs_db_init(void)
         return OGS_ERROR;
     }
 
+    db_state.collection.archive =
+        mongoc_client_get_collection(client, ogs_mongoc()->name,
+                "ocs_gy_operation_archive");
+    if (!db_state.collection.archive) {
+        ogs_error("Failed to open ocs_gy_operation_archive collection");
+        return OGS_ERROR;
+    }
+
     db_state.collection.reservation =
         mongoc_client_get_collection(client, ogs_mongoc()->name,
                 "ocs_reservations");
@@ -238,6 +247,9 @@ void ocs_db_final(void)
     if (db_state.collection.recon_anomaly)
         mongoc_collection_destroy(
                 (mongoc_collection_t *)db_state.collection.recon_anomaly);
+    if (db_state.collection.archive)
+        mongoc_collection_destroy(
+                (mongoc_collection_t *)db_state.collection.archive);
 
     db_state.initialized = false;
 }
@@ -4732,6 +4744,13 @@ static int balance_token_present(const char *imsi, const char *token,
 #define GY_RECEIPT_FIELD      "gy_receipts"
 #define GY_RECEIPT_LIMIT      1024
 #define GY_FENCE_LIMIT        65536
+/*
+ * Effective admission capacity. A claim is the only way a receipt can appear
+ * and receipts are a subset of fence entries, so reserving the receipt capacity
+ * at admission guarantees an admitted operation can always persist its receipt.
+ * GY_FENCE_LIMIT remains the hard document ceiling.
+ */
+#define GY_ADMISSION_LIMIT    GY_RECEIPT_LIMIT
 #define GY_MUTATION_PROTOCOL  3
 
 static int gy_count_ledger_keys(const bson_t *doc, const char *field)
@@ -4937,6 +4956,9 @@ done:
  * already owns the token and its fence was adopted. A claim is never installed
  * while an applied receipt exists, so a finished mutation cannot be re-armed.
  */
+static int gy_archive_exists_locked(const char *imsi, const char *token);
+static int gy_retire_backlog_locked(const char *imsi, int max_retire);
+
 static int balance_claim_token_locked(const char *imsi, const char *token,
         int64_t *fence, int *installed)
 {
@@ -4966,6 +4988,24 @@ static int balance_claim_token_locked(const char *imsi, const char *token,
             /* Someone (possibly a crashed attempt of ours) holds the claim. */
             *installed = 0;
             return OGS_OK;
+        }
+
+        /*
+         * A retired operation keeps its exact identity in the archive. It is
+         * historical evidence, not a new operation: admitting it again would
+         * resurrect hot state for a mutation that already reached its terminal
+         * state, so the request is answered as already applied.
+         */
+        {
+            int archived = gy_archive_exists_locked(imsi, token);
+
+            if (archived < 0)
+                return OGS_ERROR;
+            if (archived > 0) {
+                ogs_info("[ocs] claim for retired operation imsi=%s token=%s",
+                        imsi, token);
+                return OCS_DB_SETTLE_ALREADY_SETTLED;
+            }
         }
 
         /*
@@ -5000,7 +5040,7 @@ static int balance_claim_token_locked(const char *imsi, const char *token,
                             "$ifNull", "[", "$" GY_FENCE_FIELD,
                                 "{", "}", "]",
                         "}", "}", "}",
-                        BCON_INT64(GY_FENCE_LIMIT),
+                        BCON_INT64(GY_ADMISSION_LIMIT),
                     "]", "}",
                     "{", "$lt", "[",
                         "{", "$size", "{", "$objectToArray", "{",
@@ -5048,14 +5088,30 @@ static int balance_claim_token_locked(const char *imsi, const char *token,
             *installed = 0;
             return OGS_OK;
         }
+        /*
+         * Capacity pressure. A full hot state is often made of terminal
+         * operations whose retirement crashed, so compact before refusing:
+         * retiring them frees the slots their receipts reserved without
+         * touching unresolved evidence.
+         */
+        {
+            int retired = gy_retire_backlog_locked(imsi, 16);
+
+            if (retired > 0) {
+                ogs_warn("[ocs] retiring %d completed operations freed fence "
+                         "capacity imsi=%s", retired, imsi);
+                continue;
+            }
+        }
         {
             int fences = -1;
             int receipts = -1;
 
             (void)gy_ledger_counts(imsi, &fences, &receipts);
             ogs_error("[ocs] fence ledger full imsi=%s fences=%d receipts=%d "
-                      "fence_limit=%d receipt_limit=%d, refusing claim",
-                    imsi, fences, receipts, GY_FENCE_LIMIT, GY_RECEIPT_LIMIT);
+                      "admission_limit=%d receipt_limit=%d, refusing claim",
+                    imsi, fences, receipts, GY_ADMISSION_LIMIT,
+                    GY_RECEIPT_LIMIT);
         }
         return OCS_DB_SETTLE_ERROR;
     }
@@ -5063,6 +5119,304 @@ static int balance_claim_token_locked(const char *imsi, const char *token,
     ogs_error("[ocs] fence claim did not converge imsi=%s token=%s",
             imsi, token);
     return OCS_DB_SETTLE_ERROR;
+}
+
+/* ------------------------------------------------------------------ */
+/* Durable operation retirement (hot fence -> lossless archive)        */
+/* ------------------------------------------------------------------ */
+
+/* 1 when a retired operation is archived for this identity. Lock held. */
+static int gy_archive_exists_locked(const char *imsi, const char *token)
+{
+    bson_t *query = NULL;
+    mongoc_cursor_t *cursor = NULL;
+    const bson_t *doc = NULL;
+    bson_error_t error;
+    int found = 0;
+
+    query = BCON_NEW("_id", BCON_UTF8(token), "imsi", BCON_UTF8(imsi));
+    cursor = mongoc_collection_find_with_opts(
+            (mongoc_collection_t *)db_state.collection.archive,
+            query, NULL, NULL);
+    if (mongoc_cursor_next(cursor, &doc))
+        found = 1;
+    if (mongoc_cursor_error(cursor, &error)) {
+        ogs_error("[ocs] archive lookup failed imsi=%s token=%s error=%s",
+                imsi, token, error.message);
+        found = -1;
+    }
+    mongoc_cursor_destroy(cursor);
+    bson_destroy(query);
+    return found;
+}
+
+/*
+ * Retire one terminal operation's hot fence entry into the archive.
+ *
+ * Returns 1 when the operation is retired (or was already retired), 0 when it
+ * is not eligible (still active, or its applied receipt still exists) and -1
+ * on a read failure. The archive document is written before the fence entry is
+ * removed, so a crash between the two steps leaves a resumable state: the
+ * fence is still there and the next retirement attempt is idempotent.
+ *
+ * Removing the fence cannot re-arm the operation: every financial application
+ * requires the reservation to still be "active", and retirement is only
+ * allowed once the reservation is terminal (irreversibly). The archive is the
+ * permanent idempotency evidence consulted by admission.
+ */
+static int gy_retire_locked(const char *imsi, const char *token)
+{
+    bson_t *query = NULL;
+    bson_t *opts = NULL;
+    bson_t *update = NULL;
+    mongoc_cursor_t *cursor = NULL;
+    const bson_t *doc = NULL;
+    bson_iter_t iter;
+    bson_error_t error;
+    bson_oid_t oid;
+    char fence_path[160];
+    char receipt_path[160];
+    char state[24] = "";
+    char settle_state[24] = "";
+    char release_state[24] = "";
+    char session_id[256] = "";
+    char apn[101] = "";
+    char service_key[161] = "";
+    char timestamp[32];
+    int64_t fence = 0;
+    int64_t debit = 0;
+    int64_t released = 0;
+    int64_t used = 0;
+    int fence_present = 0;
+    int receipt_present = 0;
+    int archived = 0;
+
+    if (!bson_oid_is_valid((const char *)token, (uint32_t)strlen(token)))
+        return -1;
+    bson_oid_init_from_string(&oid, token);
+
+    query = BCON_NEW("_id", BCON_OID(&oid));
+    opts = BCON_NEW("limit", BCON_INT64(1));
+    cursor = mongoc_collection_find_with_opts(
+            (mongoc_collection_t *)db_state.collection.reservation,
+            query, opts, NULL);
+    if (!mongoc_cursor_next(cursor, &doc)) {
+        mongoc_cursor_destroy(cursor);
+        bson_destroy(query);
+        bson_destroy(opts);
+        return 0;   /* unknown operation: retain, never guess */
+    }
+    if (bson_iter_init_find(&iter, doc, "state") && BSON_ITER_HOLDS_UTF8(&iter))
+        ogs_cpystrn(state, bson_iter_utf8(&iter, NULL), sizeof(state));
+    if (bson_iter_init_find(&iter, doc, "settle_state") &&
+        BSON_ITER_HOLDS_UTF8(&iter))
+        ogs_cpystrn(settle_state, bson_iter_utf8(&iter, NULL),
+                sizeof(settle_state));
+    if (bson_iter_init_find(&iter, doc, "release_state") &&
+        BSON_ITER_HOLDS_UTF8(&iter))
+        ogs_cpystrn(release_state, bson_iter_utf8(&iter, NULL),
+                sizeof(release_state));
+    if (bson_iter_init_find(&iter, doc, "session_id") &&
+        BSON_ITER_HOLDS_UTF8(&iter))
+        ogs_cpystrn(session_id, bson_iter_utf8(&iter, NULL),
+                sizeof(session_id));
+    if (bson_iter_init_find(&iter, doc, "apn") && BSON_ITER_HOLDS_UTF8(&iter))
+        ogs_cpystrn(apn, bson_iter_utf8(&iter, NULL), sizeof(apn));
+    if (bson_iter_init_find(&iter, doc, "service_key") &&
+        BSON_ITER_HOLDS_UTF8(&iter))
+        ogs_cpystrn(service_key, bson_iter_utf8(&iter, NULL),
+                sizeof(service_key));
+    if (bson_iter_init_find(&iter, doc, "used_octets") &&
+        BSON_ITER_HOLDS_NUMBER(&iter))
+        used = bson_iter_as_int64(&iter);
+    if (bson_iter_init_find(&iter, doc, "settle_debit") &&
+        BSON_ITER_HOLDS_NUMBER(&iter))
+        debit = bson_iter_as_int64(&iter);
+    if (bson_iter_init_find(&iter, doc, "settled_used_octets") &&
+        BSON_ITER_HOLDS_NUMBER(&iter))
+        debit = bson_iter_as_int64(&iter);
+    if (bson_iter_init_find(&iter, doc, "released_octets") &&
+        BSON_ITER_HOLDS_NUMBER(&iter))
+        released = bson_iter_as_int64(&iter);
+    if (bson_iter_init_find(&iter, doc, "settle_fence") &&
+        BSON_ITER_HOLDS_NUMBER(&iter))
+        fence = bson_iter_as_int64(&iter);
+    else if (bson_iter_init_find(&iter, doc, "release_fence") &&
+             BSON_ITER_HOLDS_NUMBER(&iter))
+        fence = bson_iter_as_int64(&iter);
+    if (mongoc_cursor_error(cursor, &error)) {
+        mongoc_cursor_destroy(cursor);
+        bson_destroy(query);
+        bson_destroy(opts);
+        ogs_error("[ocs] retirement reservation read failed: %s",
+                error.message);
+        return -1;
+    }
+    mongoc_cursor_destroy(cursor);
+    bson_destroy(query);
+    bson_destroy(opts);
+
+    /* Only a terminal operation may leave the hot state. */
+    if (strcmp(state, "settled") != 0 && strcmp(state, "released") != 0 &&
+        strcmp(state, "closed") != 0)
+        return 0;
+    if (strcmp(state, "settled") == 0 && strcmp(settle_state, "settled") != 0 &&
+        settle_state[0])
+        return 0;
+    if (strcmp(state, "released") == 0 &&
+        strcmp(release_state, "released") != 0 && release_state[0])
+        return 0;
+
+    {
+        bool fp = false;
+        bool rp = false;
+
+        if (balance_read_ledger_locked(imsi, token, NULL, &fp, NULL, 0,
+                    &rp) != OGS_OK)
+            return -1;
+        fence_present = fp ? 1 : 0;
+        receipt_present = rp ? 1 : 0;
+    }
+
+    /* An applied receipt still in the ledger means the finalisation is not
+     * durable yet; the fence must stay until the receipt is retired. */
+    if (receipt_present)
+        return 0;
+
+    snprintf(fence_path, sizeof(fence_path), GY_FENCE_FIELD ".%s", token);
+    snprintf(receipt_path, sizeof(receipt_path), GY_RECEIPT_FIELD ".%s", token);
+
+    if (!fence_present)
+        return 1;   /* nothing left in hot state */
+
+    /* Lossless historical evidence first. */
+    get_iso8601(timestamp, sizeof(timestamp));
+    query = BCON_NEW("_id", BCON_UTF8(token), "imsi", BCON_UTF8(imsi));
+    update = BCON_NEW(
+            "$setOnInsert", "{",
+                "operation_id", BCON_UTF8(token),
+                "reservation_id", BCON_UTF8(token),
+                "session_id", BCON_UTF8(session_id),
+                "apn", BCON_UTF8(apn),
+                "service_key", BCON_UTF8(service_key),
+                "kind", BCON_UTF8(strcmp(state, "released") == 0 ?
+                        "release" : "settle"),
+                "fence", BCON_INT64(fence),
+                "terminal_state", BCON_UTF8(state),
+                "used_octets", BCON_INT64(used),
+                "debit_octets", BCON_INT64(debit),
+                "released_octets", BCON_INT64(released),
+                "protocol", BCON_INT32(GY_MUTATION_PROTOCOL),
+                "archived_at", BCON_UTF8(timestamp),
+            "}",
+            "$set", "{", "last_retire_attempt_at", BCON_UTF8(timestamp), "}");
+
+    {
+        bson_t reply;
+        bson_error_t aerror;
+
+        bson_init(&reply);
+        if (!mongoc_collection_update(
+                    (mongoc_collection_t *)db_state.collection.archive,
+                    MONGOC_UPDATE_UPSERT, query, update, NULL, &aerror)) {
+            ogs_error("[ocs] archive write failed imsi=%s token=%s error=%s",
+                    imsi, token, aerror.message);
+            bson_destroy(&reply);
+            bson_destroy(query);
+            bson_destroy(update);
+            return -1;
+        }
+        bson_destroy(&reply);
+    }
+    bson_destroy(query);
+    bson_destroy(update);
+    archived = 1;
+
+    /* Then remove the hot entry, requiring no receipt appeared meanwhile. */
+    query = BCON_NEW(
+            "imsi", BCON_UTF8(imsi),
+            fence_path, "{", "$exists", BCON_BOOL(true), "}",
+            receipt_path, "{", "$exists", BCON_BOOL(false), "}");
+    update = BCON_NEW("$unset", "{", fence_path, "", "}");
+    {
+        int matched = ocs_db_update_one_count(
+                (mongoc_collection_t *)db_state.collection.balance,
+                query, update, &error);
+
+        bson_destroy(query);
+        bson_destroy(update);
+        if (matched < 0) {
+            ogs_error("[ocs] fence retirement failed imsi=%s token=%s "
+                      "error=%s", imsi, token, error.message);
+            return -1;
+        }
+        if (matched == 0) {
+            /* A receipt reappeared or another worker retired it; the archive
+             * is already durable, so either outcome is final. */
+            ogs_warn("[ocs] fence retirement raced imsi=%s token=%s "
+                     "archived=%d", imsi, token, archived);
+        }
+    }
+
+    ogs_info("[ocs] operation retired imsi=%s token=%s state=%s fence=%ld "
+             "debit=%ld released=%ld", imsi, token, state, (long)fence,
+            (long)debit, (long)released);
+    (void)token;
+    return 1;
+}
+
+/*
+ * Retire eligible terminal fences of one balance (capacity backpressure path).
+ *
+ * Candidates are found through the authoritative terminal reservation
+ * documents, not through map key order: a crashed retirement can leave a fence
+ * anywhere in the map, and unresolved claims (no terminal reservation) are
+ * never candidates.
+ */
+static int gy_retire_backlog_locked(const char *imsi, int max_retire)
+{
+    bson_t *query = NULL;
+    bson_t *opts = NULL;
+    mongoc_cursor_t *cursor = NULL;
+    const bson_t *doc = NULL;
+    bson_iter_t iter;
+    bson_error_t error;
+    char tokens[64][25];
+    int n = 0;
+    int retired = 0;
+    int i;
+
+    query = BCON_NEW(
+            "imsi", BCON_UTF8(imsi),
+            "state", "{", "$in", "[", BCON_UTF8("settled"),
+                BCON_UTF8("released"), BCON_UTF8("closed"), "]", "}");
+    opts = BCON_NEW("limit", BCON_INT64(64));
+    cursor = mongoc_collection_find_with_opts(
+            (mongoc_collection_t *)db_state.collection.reservation,
+            query, opts, NULL);
+    while (mongoc_cursor_next(cursor, &doc) && n < 64) {
+        if (bson_iter_init_find(&iter, doc, "_id") &&
+            BSON_ITER_HOLDS_OID(&iter)) {
+            bson_oid_to_string(bson_iter_oid(&iter), tokens[n]);
+            n++;
+        }
+    }
+    if (mongoc_cursor_error(cursor, &error)) {
+        ogs_error("[ocs] retire backlog read failed imsi=%s error=%s",
+                imsi, error.message);
+        n = 0;
+    }
+    mongoc_cursor_destroy(cursor);
+    bson_destroy(query);
+    bson_destroy(opts);
+
+    for (i = 0; i < n && retired < max_retire; i++) {
+        int rc = gy_retire_locked(imsi, tokens[i]);
+
+        if (rc > 0)
+            retired++;
+    }
+    return retired;
 }
 
 /*
@@ -6036,6 +6390,15 @@ finalise:
             }
         }
 
+        /*
+         * The operation is terminal and its receipt is retired: move the
+         * fence entry into the lossless archive. A failure here leaves the
+         * fence in place (safe; the capacity-pressure sweeper retires it).
+         */
+        if (gy_retire_locked(imsi, token) < 0)
+            ogs_warn("[ocs] settle_reservation: fence retirement deferred "
+                     "imsi=%s token=%s", imsi, token);
+
         ogs_thread_mutex_unlock(&ctx->db_lock);
     }
 
@@ -6555,11 +6918,10 @@ release_finalise:
     }
 
     /*
-     * Retire the applied receipt and the fence together, guarded by the
-     * receipt token. After this point any worker still holding the old fence
-     * fails its atomic predicate: the entry is gone, and a future claim for
-     * this reservation can only exist while the reservation is active, which
-     * it no longer is.
+     * Retire the applied receipt, guarded by the receipt token, then move the
+     * fence into the archive (gy_retire_locked). After both steps the hot
+     * state holds nothing for this operation; the archive keeps its exact
+     * identity and a future claim is answered as already applied.
      */
     {
         char receipt_token_path[192];
@@ -6577,6 +6939,11 @@ release_finalise:
         bson_destroy(query);
         bson_destroy(update);
     }
+
+    /* Move the terminal operation's fence into the lossless archive. */
+    if (gy_retire_locked(imsi, token) < 0)
+        ogs_warn("[ocs] release_reservation: fence retirement deferred "
+                 "imsi=%s token=%s", imsi, token);
 
     ogs_thread_mutex_unlock(&ctx->db_lock);
 
