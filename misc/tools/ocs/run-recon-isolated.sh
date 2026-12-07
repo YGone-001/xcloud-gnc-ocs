@@ -14,7 +14,19 @@ set -uo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/../../.." && pwd)"
-OCSD="${OCSD:-$ROOT/install/bin/ocsd}"
+# Isolated qualification must never run the production startup binary.
+PROD_OCSD="${PROD_OCSD:-$ROOT/install/bin/ocsd}"
+OCSD="${OCSD:-$ROOT/install-isolated/bin/ocsd}"
+if [ ! -x "$OCSD" ]; then
+    echo "ABORT: isolated ocsd not built: $OCSD" >&2
+    echo "       run ./compile-isolated.sh first (production install/ is not used)" >&2
+    exit 3
+fi
+if [ -e "$PROD_OCSD" ] &&
+   [ "$(readlink -f "$OCSD")" = "$(readlink -f "$PROD_OCSD")" ]; then
+    echo "ABORT: isolated runner resolves to the production startup binary" >&2
+    exit 3
+fi
 MONGOD_BIN="${MONGOD_BIN:-mongod}"
 TEST_DB="ocs_recon_test"
 
@@ -457,6 +469,7 @@ doc = {
     "ocs_start": ocs_start, "ocs_yaml": work + "/ocs.yaml",
     "ocs_conf": work + "/ocs.conf", "diameter_identity": identity,
     "diameter_port": fd_port, "marker_imsi": marker_imsi,
+    "exe_path": ocsd,
     "exe_sha256": h.hexdigest(),
 }
 with open(path, "w", encoding="utf-8") as f:

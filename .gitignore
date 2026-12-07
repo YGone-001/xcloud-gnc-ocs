@@ -2,3 +2,5 @@ install/
 lic_install/
 build/
 build-lic/
+build-isolated/
+install-isolated/
