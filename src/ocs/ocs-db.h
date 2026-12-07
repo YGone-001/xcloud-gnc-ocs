@@ -664,6 +664,14 @@ int ocs_db_find_active_reservation_by_service(const char *session_id,
  * Returns OGS_OK on a successful read, OGS_ERROR otherwise.
  */
 /*
+ * Durable fence admission primitive (same path as settlement and release).
+ * Returns OGS_OK with the assigned or adopted fence, OCS_DB_SETTLE_ALREADY_SETTLED
+ * when an applied receipt exists, OGS_ERROR when admission is refused.
+ */
+int ocs_db_gy_fence_admit(const char *imsi, const char *token,
+        int64_t *fence, int *installed);
+
+/*
  * Legacy replay guard.
  *
  * A request committed by the pre-unified execution path left a usage record

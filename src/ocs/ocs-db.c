@@ -4757,6 +4757,41 @@ static int gy_count_ledger_keys(const bson_t *doc, const char *field)
     return count;
 }
 
+/* Diagnostic counts of the durable ledger maps (never used for admission). */
+static int gy_ledger_counts(const char *imsi, int *fences, int *receipts)
+{
+    bson_t *query = NULL;
+    mongoc_cursor_t *cursor = NULL;
+    const bson_t *doc = NULL;
+    bson_error_t error;
+    int found = 0;
+
+    if (fences)
+        *fences = -1;
+    if (receipts)
+        *receipts = -1;
+
+    query = BCON_NEW("imsi", BCON_UTF8(imsi));
+    cursor = mongoc_collection_find_with_opts(
+            (mongoc_collection_t *)db_state.collection.balance,
+            query, NULL, NULL);
+    if (mongoc_cursor_next(cursor, &doc)) {
+        found = 1;
+        if (fences)
+            *fences = gy_count_ledger_keys(doc, GY_FENCE_FIELD);
+        if (receipts)
+            *receipts = gy_count_ledger_keys(doc, GY_RECEIPT_FIELD);
+    }
+    if (mongoc_cursor_error(cursor, &error)) {
+        ogs_error("[ocs] ledger count read failed imsi=%s error=%s",
+                imsi, error.message);
+        found = 0;
+    }
+    mongoc_cursor_destroy(cursor);
+    bson_destroy(query);
+    return found ? OGS_OK : OGS_ERROR;
+}
+
 /* Read gy_fence.<resv> and gy_receipts.<resv>. Lock must be held. */
 static int balance_read_ledger_locked(const char *imsi, const char *resv_hex,
         int64_t *fence, bool *fence_present,
@@ -4934,37 +4969,20 @@ static int balance_claim_token_locked(const char *imsi, const char *token,
         }
 
         /*
-         * Capacity guard. Outstanding entries exist only for in-flight and
-         * crashed reservations; refusing to grow further is a controlled
-         * fail-closed backpressure, never an eviction.
+         * Atomic admission.
+         *
+         * Capacity is evaluated against the authoritative ledger maps inside
+         * the same conditional update that installs the fence entry, so the
+         * capacity check and the acquisition share one linearization point.
+         * The maps are the counter: no separate field can drift from them, no
+         * eviction is possible, and an interrupted attempt leaves at most an
+         * unused monotonic sequence number.
+         *
+         * Outstanding entries exist only for in-flight and crashed
+         * reservations; refusing to grow further is fail-closed backpressure,
+         * never eviction. Recovery of an existing claim never admits anything
+         * new (the fence is adopted above), so exhaustion cannot block it.
          */
-        {
-            bson_t *q = BCON_NEW("imsi", BCON_UTF8(imsi));
-            mongoc_cursor_t *cursor = mongoc_collection_find_with_opts(
-                    (mongoc_collection_t *)db_state.collection.balance,
-                    q, NULL, NULL);
-            const bson_t *doc = NULL;
-
-            if (mongoc_cursor_next(cursor, &doc)) {
-                int fences = gy_count_ledger_keys(doc, GY_FENCE_FIELD);
-                int receipts = gy_count_ledger_keys(doc, GY_RECEIPT_FIELD);
-
-                if (receipts >= GY_RECEIPT_LIMIT ||
-                    fences >= GY_FENCE_LIMIT) {
-                    mongoc_cursor_destroy(cursor);
-                    bson_destroy(q);
-                    ogs_error("[ocs] fence ledger full imsi=%s fences=%d "
-                              "receipts=%d fence_limit=%d receipt_limit=%d, "
-                              "refusing claim",
-                            imsi, fences, receipts, GY_FENCE_LIMIT,
-                            GY_RECEIPT_LIMIT);
-                    return OCS_DB_SETTLE_ERROR;
-                }
-            }
-            mongoc_cursor_destroy(cursor);
-            bson_destroy(q);
-        }
-
         if (balance_next_fence_locked(imsi, &seq) != OGS_OK)
             return OGS_ERROR;
 
@@ -4975,41 +4993,100 @@ static int balance_claim_token_locked(const char *imsi, const char *token,
         query = BCON_NEW(
                 "imsi", BCON_UTF8(imsi),
                 fence_path, "{", "$exists", BCON_BOOL(false), "}",
-                receipt_path, "{", "$exists", BCON_BOOL(false), "}");
+                receipt_path, "{", "$exists", BCON_BOOL(false), "}",
+                "$expr", "{", "$and", "[",
+                    "{", "$lt", "[",
+                        "{", "$size", "{", "$objectToArray", "{",
+                            "$ifNull", "[", "$" GY_FENCE_FIELD,
+                                "{", "}", "]",
+                        "}", "}", "}",
+                        BCON_INT64(GY_FENCE_LIMIT),
+                    "]", "}",
+                    "{", "$lt", "[",
+                        "{", "$size", "{", "$objectToArray", "{",
+                            "$ifNull", "[", "$" GY_RECEIPT_FIELD,
+                                "{", "}", "]",
+                        "}", "}", "}",
+                        BCON_INT64(GY_RECEIPT_LIMIT),
+                    "]", "}",
+                "]", "}");
         update = BCON_NEW(
                 "$addToSet", "{", "settle_tokens", BCON_UTF8(token), "}",
                 "$set", "{", fence_path, BCON_INT64(seq), "}");
 
-        if (ocs_db_update_one_count(
+        {
+            int matched = ocs_db_update_one_count(
                     (mongoc_collection_t *)db_state.collection.balance,
-                    query, update, &error) < 0) {
-            ogs_error("[ocs] fence claim failed imsi=%s token=%s error=%s",
-                    imsi, token, error.message);
+                    query, update, &error);
+
             bson_destroy(query);
             bson_destroy(update);
-            return OGS_ERROR;
+            if (matched < 0) {
+                ogs_error("[ocs] fence claim failed imsi=%s token=%s "
+                          "error=%s", imsi, token, error.message);
+                return OGS_ERROR;
+            }
+            if (matched == 1) {
+                *fence = seq;
+                *installed = 1;
+                return OGS_OK;
+            }
         }
-        bson_destroy(query);
-        bson_destroy(update);
 
-        /* Re-read: either we won, or another claimant installed first. */
+        /*
+         * The conditional update matched nothing: another claimant installed
+         * the fence first, an applied receipt exists, or the ledger is full.
+         * A fresh read decides; when neither entry exists the capacity check
+         * is what rejected us.
+         */
         if (balance_read_ledger_locked(imsi, token, fence, &fence_present,
                     NULL, 0, &receipt_present) != OGS_OK)
             return OGS_ERROR;
         if (receipt_present)
             return OCS_DB_SETTLE_ALREADY_SETTLED;
         if (fence_present) {
-            *installed = (*fence == seq) ? 1 : 0;
+            *installed = 0;
             return OGS_OK;
         }
-        /* Claim vanished (retired by a terminal path): not ours any more. */
-        ogs_warn("[ocs] fence claim vanished imsi=%s token=%s", imsi, token);
+        {
+            int fences = -1;
+            int receipts = -1;
+
+            (void)gy_ledger_counts(imsi, &fences, &receipts);
+            ogs_error("[ocs] fence ledger full imsi=%s fences=%d receipts=%d "
+                      "fence_limit=%d receipt_limit=%d, refusing claim",
+                    imsi, fences, receipts, GY_FENCE_LIMIT, GY_RECEIPT_LIMIT);
+        }
         return OCS_DB_SETTLE_ERROR;
     }
 
     ogs_error("[ocs] fence claim did not converge imsi=%s token=%s",
             imsi, token);
     return OCS_DB_SETTLE_ERROR;
+}
+
+/*
+ * Fence admission primitive.
+ *
+ * The entry point used by qualification to drive the same admission path as
+ * settlement and release. OGS_OK means the claim is installed (installed=1)
+ * or adopted (installed=0); OCS_DB_SETTLE_ALREADY_SETTLED means an applied
+ * receipt already owns the mutation; OGS_ERROR means admission was refused or
+ * failed and the ledger was not modified.
+ */
+int ocs_db_gy_fence_admit(const char *imsi, const char *token,
+        int64_t *fence, int *installed)
+{
+    ocs_context_t *ctx = ocs_self();
+    int rc;
+
+    if (!db_state.initialized || !imsi || !token || !fence || !installed)
+        return OGS_ERROR;
+
+    ogs_thread_mutex_lock(&ctx->db_lock);
+    rc = balance_claim_token_locked(imsi, token, fence, installed);
+    ogs_thread_mutex_unlock(&ctx->db_lock);
+    return rc;
 }
 
 static ocs_db_test_hook_t db_test_hook = NULL;
