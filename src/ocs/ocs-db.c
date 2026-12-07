@@ -16,6 +16,7 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
+#include "ogs-core.h"
 #include "ogs-dbi.h"
 #include "ocs-context.h"
 #include "ocs-db.h"
@@ -32,6 +33,7 @@ static struct {
         void *reservation;  /* mongoc_collection_t* for ocs_reservations */
         void *outcome;      /* mongoc_collection_t* for ocs_gy_request_outcomes */
         void *archive;      /* mongoc_collection_t* for ocs_gy_operation_archive */
+        void *allocation;   /* mongoc_collection_t* for ocs_gy_allocations */
         void *event;        /* mongoc_collection_t* for ocs_events */
         void *config;       /* mongoc_collection_t* for ocs_config */
         void *recon_anomaly; /* mongoc_collection_t* for ocs_reconciliation_anomalies */
@@ -167,6 +169,14 @@ int ocs_db_init(void)
         return OGS_ERROR;
     }
 
+    db_state.collection.allocation =
+        mongoc_client_get_collection(client, ogs_mongoc()->name,
+                "ocs_gy_allocations");
+    if (!db_state.collection.allocation) {
+        ogs_error("Failed to open ocs_gy_allocations collection");
+        return OGS_ERROR;
+    }
+
     db_state.collection.archive =
         mongoc_client_get_collection(client, ogs_mongoc()->name,
                 "ocs_gy_operation_archive");
@@ -250,6 +260,9 @@ void ocs_db_final(void)
     if (db_state.collection.archive)
         mongoc_collection_destroy(
                 (mongoc_collection_t *)db_state.collection.archive);
+    if (db_state.collection.allocation)
+        mongoc_collection_destroy(
+                (mongoc_collection_t *)db_state.collection.allocation);
 
     db_state.initialized = false;
 }
@@ -3601,6 +3614,805 @@ int ocs_db_find_ro_reservation(const char *session_id,
  * Reserve quota: move grant_octets from data_available to data_reserved.
  * Creates a new reservation document with state=active.
  */
+
+/* ------------------------------------------------------------------ */
+/* Durable Gy allocation intent                                       */
+/* ------------------------------------------------------------------ */
+
+/*
+ * A quota grant is two durable operations: the balance moves quota from
+ * data_available to data_reserved, and the reservation document records which
+ * service owns it. Standalone MongoDB cannot make them one transaction, so the
+ * pair is made recoverable instead of pretending to be atomic:
+ *
+ *   intent            ocs_gy_allocations document, written before any money moves
+ *   pending_allocation  reservation exists, no balance change yet
+ *   allocating        one worker owns the attempt (CAS from pending)
+ *   active            balance delta applied AND reservation carries the grant
+ *
+ * The balance-side marker gy_alloc_receipts.<id> is written in the same
+ * single-document update that moves the quota, so "was the delta applied?" is
+ * answerable even when the reservation document is missing. The reservation
+ * state machine ("allocating" is a one-way CAS) makes the delta apply at most
+ * once even if a stale worker resumes after the marker was removed.
+ */
+
+#define GY_ALLOC_STATE_INTENT      "intent"
+#define GY_ALLOC_STATE_PENDING     "pending_allocation"
+#define GY_ALLOC_STATE_ALLOCATING  "allocating"
+#define GY_ALLOC_STATE_ACTIVE      "active"
+#define GY_ALLOC_STATE_ABANDONED   "abandoned"
+#define GY_ALLOC_STATE_COMMITTED   "committed"
+#define GY_ALLOC_STATE_REQUIRED    "recovery_required"
+
+typedef struct gy_alloc_params_s {
+    const char *imsi;
+    const char *session_id;
+    const char *apn;
+    const char *service_key;
+    const char *grant_type;
+    int grant_number;
+    int result_code;
+    int32_t validity_time;
+    int final_unit;
+    int final_unit_action;
+    uint32_t rating_group;
+    int rating_group_present;
+    uint32_t service_identifier;
+    int service_identifier_present;
+    const char *tariff_rule_id;
+    const char *timestamp;
+} gy_alloc_params_t;
+
+static void gy_alloc_hook(const char *point);
+
+static int gy_alloc_identity(const gy_alloc_params_t *p, char id[25],
+        bson_oid_t *oid)
+{
+    char canonical[768];
+    uint8_t digest[OGS_SHA256_DIGEST_SIZE];
+    ogs_sha256_ctx ctx;
+    int i;
+
+    snprintf(canonical, sizeof(canonical), "gy-alloc|%s|%s|%s|%s|%d",
+            p->imsi, p->session_id, p->service_key, p->grant_type,
+            p->grant_number);
+    ogs_sha256_init(&ctx);
+    ogs_sha256_update(&ctx, (const uint8_t *)canonical,
+            (uint32_t)strlen(canonical));
+    ogs_sha256_final(&ctx, digest);
+
+    memcpy(oid->bytes, digest, 12);
+    for (i = 0; i < 12; i++) {
+        snprintf(id + i * 2, 3, "%02x", digest[i]);
+    }
+    id[24] = '\0';
+    return 0;
+}
+
+static int gy_alloc_intent_upsert_locked(const char *id,
+        const gy_alloc_params_t *p, int64_t requested)
+{
+    bson_t *query = BCON_NEW("_id", BCON_UTF8(id));
+    bson_t *update = BCON_NEW(
+            "$setOnInsert", "{",
+                "imsi", BCON_UTF8(p->imsi),
+                "session_id", BCON_UTF8(p->session_id),
+                "apn", BCON_UTF8(p->apn),
+                "service_key", BCON_UTF8(p->service_key),
+                "grant_cc_request_type", BCON_UTF8(p->grant_type),
+                "grant_cc_request_number", BCON_INT32(p->grant_number),
+                "requested_octets", BCON_INT64(requested),
+                "result_code", BCON_INT32(p->result_code),
+                "validity_time", BCON_INT32(p->validity_time),
+                "final_unit", BCON_BOOL(p->final_unit ? true : false),
+                "final_unit_action", BCON_INT32(p->final_unit_action),
+                "rating_group", BCON_INT64((int64_t)p->rating_group),
+                "service_identifier",
+                    BCON_INT64((int64_t)p->service_identifier),
+                "rating_group_present",
+                    BCON_BOOL(p->rating_group_present ? true : false),
+                "service_identifier_present",
+                    BCON_BOOL(p->service_identifier_present ? true : false),
+                "tariff_rule_id",
+                    BCON_UTF8(p->tariff_rule_id ? p->tariff_rule_id : ""),
+                "state", BCON_UTF8(GY_ALLOC_STATE_INTENT),
+                "actual_octets", BCON_INT64(0),
+                "created_at", BCON_UTF8(p->timestamp),
+            "}",
+            "$set", "{", "updated_at", BCON_UTF8(p->timestamp), "}");
+    bson_t reply;
+    bson_error_t error;
+    bool ok;
+
+    bson_init(&reply);
+    ok = mongoc_collection_update(
+            (mongoc_collection_t *)db_state.collection.allocation,
+            MONGOC_UPDATE_UPSERT, query, update, NULL, &error);
+    bson_destroy(&reply);
+    bson_destroy(query);
+    bson_destroy(update);
+    if (!ok) {
+        ogs_error("[ocs] allocation intent write failed id=%s error=%s",
+                id, error.message);
+        return OGS_ERROR;
+    }
+    return OGS_OK;
+}
+
+static int gy_alloc_set_intent_state_locked(const char *id, const char *state,
+        int64_t actual, const char *timestamp)
+{
+    bson_t *query = BCON_NEW("_id", BCON_UTF8(id));
+    bson_t *update = BCON_NEW(
+            "$set", "{",
+                "state", BCON_UTF8(state),
+                "actual_octets", BCON_INT64(actual),
+                "updated_at", BCON_UTF8(timestamp),
+            "}");
+    bson_error_t error;
+    int matched = ocs_db_update_one_count(
+            (mongoc_collection_t *)db_state.collection.allocation,
+            query, update, &error);
+
+    bson_destroy(query);
+    bson_destroy(update);
+    if (matched < 0) {
+        ogs_error("[ocs] allocation intent state update failed id=%s "
+                  "state=%s error=%s", id, state, error.message);
+        return OGS_ERROR;
+    }
+    return OGS_OK;
+}
+
+/* Balance-side marker: present means the delta was applied. Lock held. */
+static int gy_alloc_marker_locked(const char *imsi, const char *id,
+        int *present, int64_t *amount)
+{
+    bson_t *query = BCON_NEW("imsi", BCON_UTF8(imsi));
+    mongoc_cursor_t *cursor = NULL;
+    const bson_t *doc = NULL;
+    bson_iter_t iter;
+    bson_iter_t map;
+    bson_t nested;
+    bson_error_t error;
+    int found = 0;
+
+    *present = 0;
+    *amount = 0;
+
+    cursor = mongoc_collection_find_with_opts(
+            (mongoc_collection_t *)db_state.collection.balance,
+            query, NULL, NULL);
+    if (mongoc_cursor_next(cursor, &doc)) {
+        found = 1;
+        if (bson_iter_init_find(&iter, doc, "gy_alloc_receipts") &&
+            BSON_ITER_HOLDS_DOCUMENT(&iter)) {
+            const uint8_t *buf = NULL;
+            uint32_t len = 0;
+
+            bson_iter_document(&iter, &len, &buf);
+            bson_init_static(&nested, buf, len);
+            if (bson_iter_init(&map, &nested)) {
+                while (bson_iter_next(&map)) {
+                    if (!strcmp(bson_iter_key(&map), id)) {
+                        *present = 1;
+                        if (BSON_ITER_HOLDS_NUMBER(&map))
+                            *amount = bson_iter_as_int64(&map);
+                        break;
+                    }
+                }
+            }
+            bson_destroy(&nested);
+        }
+    }
+    if (mongoc_cursor_error(cursor, &error)) {
+        ogs_error("[ocs] allocation marker read failed imsi=%s id=%s "
+                  "error=%s", imsi, id, error.message);
+        found = -1;
+    }
+    mongoc_cursor_destroy(cursor);
+    bson_destroy(query);
+    return found < 0 ? OGS_ERROR : OGS_OK;
+}
+
+static int gy_alloc_marker_remove_locked(const char *imsi, const char *id)
+{
+    char path[64];
+    bson_t *query = NULL;
+    bson_t *update = NULL;
+    bson_error_t error;
+    int matched;
+
+    snprintf(path, sizeof(path), "gy_alloc_receipts.%s", id);
+    query = BCON_NEW("imsi", BCON_UTF8(imsi));
+    update = BCON_NEW("$unset", "{", path, "", "}");
+    matched = ocs_db_update_one_count(
+            (mongoc_collection_t *)db_state.collection.balance,
+            query, update, &error);
+    bson_destroy(query);
+    bson_destroy(update);
+    if (matched < 0) {
+        ogs_error("[ocs] allocation marker remove failed imsi=%s id=%s "
+                  "error=%s", imsi, id, error.message);
+        return OGS_ERROR;
+    }
+    return OGS_OK;
+}
+
+/* Read a reservation by the deterministic _id. 1 found, 0 absent, -1 error. */
+static int gy_alloc_read_reservation_locked(const bson_oid_t *oid,
+        char *state, size_t state_len, int64_t *reserved)
+{
+    bson_t *query = BCON_NEW("_id", BCON_OID(oid));
+    mongoc_cursor_t *cursor = NULL;
+    const bson_t *doc = NULL;
+    bson_iter_t iter;
+    bson_error_t error;
+    int found = 0;
+
+    cursor = mongoc_collection_find_with_opts(
+            (mongoc_collection_t *)db_state.collection.reservation,
+            query, NULL, NULL);
+    if (mongoc_cursor_next(cursor, &doc)) {
+        found = 1;
+        if (state && state_len) {
+            state[0] = '\0';
+            if (bson_iter_init_find(&iter, doc, "state") &&
+                BSON_ITER_HOLDS_UTF8(&iter))
+                ogs_cpystrn(state, bson_iter_utf8(&iter, NULL), state_len);
+        }
+        if (reserved) {
+            *reserved = 0;
+            if (bson_iter_init_find(&iter, doc, "reserved_octets") &&
+                BSON_ITER_HOLDS_NUMBER(&iter))
+                *reserved = bson_iter_as_int64(&iter);
+        }
+    }
+    if (mongoc_cursor_error(cursor, &error)) {
+        ogs_error("[ocs] allocation reservation read failed: %s",
+                error.message);
+        found = -1;
+    }
+    mongoc_cursor_destroy(cursor);
+    bson_destroy(query);
+    return found;
+}
+
+static int gy_alloc_reservation_doc(const bson_oid_t *oid,
+        const gy_alloc_params_t *p, const char *state, int64_t reserved,
+        bson_t **out)
+{
+
+    *out = BCON_NEW(
+            "_id", BCON_OID(oid),
+            "session_id", BCON_UTF8(p->session_id),
+            "imsi", BCON_UTF8(p->imsi),
+            "apn", BCON_UTF8(p->apn),
+            "service_key", BCON_UTF8(p->service_key),
+            "charging_type", BCON_UTF8("data_volume"),
+            "grant_cc_request_type", BCON_UTF8(p->grant_type),
+            "grant_cc_request_number", BCON_INT32(p->grant_number),
+            "reserved_octets", BCON_INT64(reserved),
+            "used_octets", BCON_INT64(0),
+            "released_octets", BCON_INT64(0),
+            "overuse_octets", BCON_INT64(0),
+            "result_code", BCON_INT32(p->result_code),
+            "granted_octets", BCON_INT64(reserved),
+            "validity_time", BCON_INT32(p->validity_time),
+            "final_unit", BCON_BOOL(p->final_unit ? true : false),
+            "final_unit_action", BCON_INT32(p->final_unit_action),
+            "rating_group", BCON_INT64((int64_t)p->rating_group),
+            "service_identifier", BCON_INT64((int64_t)p->service_identifier),
+            "rating_group_present",
+                BCON_BOOL(p->rating_group_present ? true : false),
+            "service_identifier_present",
+                BCON_BOOL(p->service_identifier_present ? true : false),
+            "tariff_rule_id",
+                BCON_UTF8(p->tariff_rule_id ? p->tariff_rule_id : ""),
+            "state", BCON_UTF8(state),
+            "created_at", BCON_UTF8(p->timestamp),
+            "updated_at", BCON_UTF8(p->timestamp),
+            "settled_at", BCON_NULL,
+            "closed_at", BCON_NULL);
+    return OGS_OK;
+}
+
+static int gy_alloc_insert_reservation_locked(const bson_oid_t *oid,
+        const gy_alloc_params_t *p, const char *state, int64_t reserved)
+{
+    bson_t *doc = NULL;
+    bson_error_t error;
+    bool ok;
+
+    if (gy_alloc_reservation_doc(oid, p, state, reserved, &doc) != OGS_OK)
+        return OGS_ERROR;
+    ok = mongoc_collection_insert(
+            (mongoc_collection_t *)db_state.collection.reservation,
+            MONGOC_INSERT_NONE, doc, NULL, &error);
+    bson_destroy(doc);
+    if (!ok) {
+        if (error.code == MONGOC_ERROR_DUPLICATE_KEY)
+            return OCS_DB_INSERT_DUPLICATE;
+        ogs_error("[ocs] allocation reservation insert failed: %s",
+                error.message);
+        return OGS_ERROR;
+    }
+    return OGS_OK;
+}
+
+static int gy_alloc_cas_reservation_state_locked(const bson_oid_t *oid,
+        const char *from, const char *to)
+{
+    bson_t *query = BCON_NEW("_id", BCON_OID(oid), "state", BCON_UTF8(from));
+    bson_t *update = BCON_NEW("$set", "{", "state", BCON_UTF8(to), "}");
+    bson_error_t error;
+    int matched = ocs_db_update_one_count(
+            (mongoc_collection_t *)db_state.collection.reservation,
+            query, update, &error);
+
+    bson_destroy(query);
+    bson_destroy(update);
+    if (matched < 0) {
+        ogs_error("[ocs] allocation reservation state CAS failed: %s",
+                error.message);
+        return -1;
+    }
+    return matched;
+}
+
+static int gy_alloc_activate_locked(const bson_oid_t *oid, int64_t actual,
+        const char *timestamp)
+{
+    bson_t *query = BCON_NEW("_id", BCON_OID(oid),
+            "state", BCON_UTF8(GY_ALLOC_STATE_ALLOCATING));
+    bson_t *update = BCON_NEW(
+            "$set", "{",
+                "state", BCON_UTF8(GY_ALLOC_STATE_ACTIVE),
+                "reserved_octets", BCON_INT64(actual),
+                "granted_octets", BCON_INT64(actual),
+                "allocated_at", BCON_UTF8(timestamp),
+                "updated_at", BCON_UTF8(timestamp),
+            "}");
+    bson_error_t error;
+    int matched = ocs_db_update_one_count(
+            (mongoc_collection_t *)db_state.collection.reservation,
+            query, update, &error);
+
+    bson_destroy(query);
+    bson_destroy(update);
+    if (matched < 0) {
+        ogs_error("[ocs] allocation activation failed: %s", error.message);
+        return -1;
+    }
+    return matched;
+}
+
+/*
+ * Drive one allocation to a terminal state. Every step is idempotent and the
+ * balance delta is guarded by the marker predicate, so running this from the
+ * request path, a retry or the recovery sweep converges on the same result.
+ *
+ * Returns OCS_DB_INSERT_OK with *actual set, OCS_DB_INSERT_ERROR when the
+ * allocation cannot be backed (insufficient quota), or OGS_ERROR on a write
+ * failure. It never reverses an already applied delta.
+ */
+/* Read data_available under the db lock. 0 on success, -1 on error. */
+static int gy_alloc_available_locked(const char *imsi, int64_t *available)
+{
+    bson_t *query = BCON_NEW("imsi", BCON_UTF8(imsi));
+    mongoc_cursor_t *cursor = NULL;
+    const bson_t *doc = NULL;
+    bson_iter_t iter;
+    bson_error_t error;
+    int found = 0;
+
+    *available = 0;
+    cursor = mongoc_collection_find_with_opts(
+            (mongoc_collection_t *)db_state.collection.balance,
+            query, NULL, NULL);
+    if (mongoc_cursor_next(cursor, &doc)) {
+        found = 1;
+        if (bson_iter_init_find(&iter, doc, "data_available") &&
+            BSON_ITER_HOLDS_NUMBER(&iter))
+            *available = bson_iter_as_int64(&iter);
+    }
+    if (mongoc_cursor_error(cursor, &error)) {
+        ogs_error("[ocs] allocation balance read failed imsi=%s error=%s",
+                imsi, error.message);
+        found = -1;
+    }
+    mongoc_cursor_destroy(cursor);
+    bson_destroy(query);
+    return found < 0 ? -1 : 0;
+}
+
+static int gy_alloc_drive_locked(const char *id, const bson_oid_t *oid,
+        const gy_alloc_params_t *p, int64_t requested, int64_t *actual)
+{
+    int i;
+
+    for (i = 0; i < 16; i++) {
+        char state[32] = "";
+        int64_t reserved = 0;
+        int have = gy_alloc_read_reservation_locked(oid, state, sizeof(state),
+                &reserved);
+        int marker = 0;
+        int64_t marker_amount = 0;
+
+        if (have < 0)
+            return OGS_ERROR;
+
+        if (have > 0) {
+            if (!strcmp(state, GY_ALLOC_STATE_ACTIVE) ||
+                !strcmp(state, "settled") || !strcmp(state, "released") ||
+                !strcmp(state, "closed")) {
+                (void)gy_alloc_marker_remove_locked(p->imsi, id);
+                (void)gy_alloc_set_intent_state_locked(id,
+                        GY_ALLOC_STATE_COMMITTED, reserved, p->timestamp);
+                *actual = reserved;
+                /*
+                 * Same identity with a different amount is a conflicting
+                 * grant, not a retry: report it instead of silently handing
+                 * back the older quota.
+                 */
+                if (!strcmp(state, GY_ALLOC_STATE_ACTIVE) &&
+                    reserved != requested) {
+                    ogs_warn("[ocs] allocation identity reused with a "
+                             "different grant id=%s existing=%ld requested=%ld",
+                            id, (long)reserved, (long)requested);
+                    return OCS_DB_INSERT_DUPLICATE;
+                }
+                return OCS_DB_INSERT_OK;
+            }
+            if (!strcmp(state, GY_ALLOC_STATE_ABANDONED)) {
+                (void)gy_alloc_set_intent_state_locked(id,
+                        GY_ALLOC_STATE_ABANDONED, 0, p->timestamp);
+                return OCS_DB_INSERT_ERROR;
+            }
+            if (!strcmp(state, GY_ALLOC_STATE_REQUIRED)) {
+                return OGS_ERROR;
+            }
+            if (!strcmp(state, GY_ALLOC_STATE_PENDING)) {
+                int m = gy_alloc_cas_reservation_state_locked(oid,
+                        GY_ALLOC_STATE_PENDING, GY_ALLOC_STATE_ALLOCATING);
+
+                if (m < 0)
+                    return OGS_ERROR;
+                if (m == 0)
+                    continue;   /* another worker moved it */
+            }
+            /* state == allocating: finish it. */
+            if (gy_alloc_marker_locked(p->imsi, id, &marker,
+                        &marker_amount) != OGS_OK)
+                return OGS_ERROR;
+
+            if (!marker) {
+                bson_t *bq = BCON_NEW("imsi", BCON_UTF8(p->imsi));
+                mongoc_cursor_t *cursor = NULL;
+                const bson_t *bdoc = NULL;
+                bson_iter_t iter;
+                bson_error_t error;
+                int64_t available = 0;
+                int64_t amount;
+                char path[64];
+                bson_t *query = NULL;
+                bson_t *update = NULL;
+                int matched;
+
+                cursor = mongoc_collection_find_with_opts(
+                        (mongoc_collection_t *)db_state.collection.balance,
+                        bq, NULL, NULL);
+                if (mongoc_cursor_next(cursor, &bdoc) &&
+                    bson_iter_init_find(&iter, bdoc, "data_available") &&
+                    BSON_ITER_HOLDS_NUMBER(&iter))
+                    available = bson_iter_as_int64(&iter);
+                if (mongoc_cursor_error(cursor, &error)) {
+                    mongoc_cursor_destroy(cursor);
+                    bson_destroy(bq);
+                    return OGS_ERROR;
+                }
+                mongoc_cursor_destroy(cursor);
+                bson_destroy(bq);
+
+                if (available <= 0) {
+                    (void)gy_alloc_cas_reservation_state_locked(oid,
+                            GY_ALLOC_STATE_ALLOCATING,
+                            GY_ALLOC_STATE_ABANDONED);
+                    (void)gy_alloc_set_intent_state_locked(id,
+                            GY_ALLOC_STATE_ABANDONED, 0, p->timestamp);
+                    ogs_warn("[ocs] allocation abandoned, no available quota "
+                             "imsi=%s id=%s", p->imsi, id);
+                    return OCS_DB_INSERT_ERROR;
+                }
+
+                amount = requested > available ? available : requested;
+                if (amount <= 0)
+                    return OCS_DB_INSERT_ERROR;
+
+                snprintf(path, sizeof(path), "gy_alloc_receipts.%s", id);
+                query = BCON_NEW(
+                        "imsi", BCON_UTF8(p->imsi),
+                        "data_available", "{", "$gte", BCON_INT64(amount), "}",
+                        path, "{", "$exists", BCON_BOOL(false), "}");
+                update = BCON_NEW(
+                        "$inc", "{",
+                            "data_reserved", BCON_INT64(amount),
+                            "data_available", BCON_INT64(-amount),
+                            "version", BCON_INT64(1),
+                        "}",
+                        "$set", "{",
+                            path, BCON_INT64(amount),
+                            "updated_at", BCON_UTF8(p->timestamp),
+                        "}");
+                matched = ocs_db_update_one_count(
+                        (mongoc_collection_t *)db_state.collection.balance,
+                        query, update, &error);
+                bson_destroy(query);
+                bson_destroy(update);
+                if (matched < 0)
+                    return OGS_ERROR;
+                if (matched == 0)
+                    continue;   /* raced: re-read marker/available */
+                marker_amount = amount;
+                gy_alloc_hook("after-alloc-balance");
+            }
+
+            gy_alloc_hook("before-alloc-activate");
+            {
+                int m = gy_alloc_activate_locked(oid, marker_amount,
+                        p->timestamp);
+
+                if (m < 0)
+                    return OGS_ERROR;
+                if (m == 0)
+                    continue;
+            }
+            gy_alloc_hook("after-alloc-activate");
+
+            (void)gy_alloc_marker_remove_locked(p->imsi, id);
+            (void)gy_alloc_set_intent_state_locked(id,
+                    GY_ALLOC_STATE_COMMITTED, marker_amount, p->timestamp);
+            *actual = marker_amount;
+            ogs_info("[ocs] allocation committed id=%s imsi=%s session=%s "
+                     "granted=%ld requested=%ld", id, p->imsi, p->session_id,
+                    (long)marker_amount, (long)requested);
+            return OCS_DB_INSERT_OK;
+        }
+
+        /* No reservation document. */
+        if (gy_alloc_marker_locked(p->imsi, id, &marker, &marker_amount)
+                != OGS_OK)
+            return OGS_ERROR;
+        if (marker) {
+            /* Delta applied, reservation missing: recreate it from the intent
+             * and finish. The amount comes from the balance marker, never from
+             * a recomputation. */
+            int rc = gy_alloc_insert_reservation_locked(oid, p,
+                    GY_ALLOC_STATE_ACTIVE, marker_amount);
+
+            if (rc == OCS_DB_INSERT_DUPLICATE)
+                continue;
+            if (rc != OCS_DB_INSERT_OK)
+                return OGS_ERROR;
+            (void)gy_alloc_marker_remove_locked(p->imsi, id);
+            (void)gy_alloc_set_intent_state_locked(id,
+                    GY_ALLOC_STATE_COMMITTED, marker_amount, p->timestamp);
+            ogs_warn("[ocs] allocation recovered without reservation: id=%s "
+                     "imsi=%s granted=%ld", id, p->imsi,
+                    (long)marker_amount);
+            *actual = marker_amount;
+            return OCS_DB_INSERT_OK;
+        }
+
+        {
+            int rc = gy_alloc_insert_reservation_locked(oid, p,
+                    GY_ALLOC_STATE_PENDING, 0);
+
+            if (rc == OCS_DB_INSERT_DUPLICATE)
+                continue;
+            if (rc != OCS_DB_INSERT_OK)
+                return OGS_ERROR;
+        }
+    }
+
+    ogs_error("[ocs] allocation did not converge id=%s imsi=%s",
+            id, p->imsi);
+    (void)gy_alloc_set_intent_state_locked(id, GY_ALLOC_STATE_REQUIRED, 0,
+            p->timestamp);
+    return OGS_ERROR;
+}
+
+/*
+ * Read one string/int field from an intent document.
+ */
+static void gy_intent_str(const bson_t *doc, const char *field,
+        char *out, size_t len)
+{
+    bson_iter_t iter;
+
+    if (!out || !len)
+        return;
+    out[0] = '\0';
+    if (bson_iter_init_find(&iter, doc, field) && BSON_ITER_HOLDS_UTF8(&iter))
+        ogs_cpystrn(out, bson_iter_utf8(&iter, NULL), len);
+}
+
+static int64_t gy_intent_i64(const bson_t *doc, const char *field)
+{
+    bson_iter_t iter;
+
+    if (bson_iter_init_find(&iter, doc, field) && BSON_ITER_HOLDS_NUMBER(&iter))
+        return bson_iter_as_int64(&iter);
+    return 0;
+}
+
+static int gy_intent_bool(const bson_t *doc, const char *field)
+{
+    bson_iter_t iter;
+
+    if (bson_iter_init_find(&iter, doc, field) && BSON_ITER_HOLDS_BOOL(&iter))
+        return bson_iter_bool(&iter) ? 1 : 0;
+    return 0;
+}
+
+/*
+ * Recovery sweep. Drives every intent that has not reached a terminal state
+ * for one subscriber (or all subscribers when imsi is NULL). The intent
+ * document carries everything needed to finish or abandon the allocation, so
+ * recovery never depends on adopting an existing reservation.
+ *
+ * Returns the number of driven intents, or -1 on a read error.
+ */
+int ocs_db_gy_recover_allocations(const char *imsi)
+{
+    ocs_context_t *ctx = ocs_self();
+    bson_t *query = NULL;
+    bson_t *opts = NULL;
+    mongoc_cursor_t *cursor = NULL;
+    const bson_t *doc = NULL;
+    bson_error_t error;
+    char ids[32][25];
+    int n = 0;
+    int i;
+    int driven = 0;
+
+    if (!db_state.initialized)
+        return -1;
+
+    if (imsi && imsi[0]) {
+        query = BCON_NEW(
+                "imsi", BCON_UTF8(imsi),
+                "state", "{", "$nin", "[",
+                    BCON_UTF8(GY_ALLOC_STATE_COMMITTED),
+                    BCON_UTF8(GY_ALLOC_STATE_ABANDONED),
+                    BCON_UTF8(GY_ALLOC_STATE_REQUIRED), "]", "}");
+    } else {
+        query = BCON_NEW(
+                "state", "{", "$nin", "[",
+                    BCON_UTF8(GY_ALLOC_STATE_COMMITTED),
+                    BCON_UTF8(GY_ALLOC_STATE_ABANDONED),
+                    BCON_UTF8(GY_ALLOC_STATE_REQUIRED), "]", "}");
+    }
+    opts = BCON_NEW("limit", BCON_INT64(32));
+
+    ogs_thread_mutex_lock(&ctx->db_lock);
+    cursor = mongoc_collection_find_with_opts(
+            (mongoc_collection_t *)db_state.collection.allocation,
+            query, opts, NULL);
+    while (mongoc_cursor_next(cursor, &doc) && n < 32) {
+        bson_iter_t iter;
+
+        if (bson_iter_init_find(&iter, doc, "_id") &&
+            BSON_ITER_HOLDS_UTF8(&iter))
+            ogs_cpystrn(ids[n++], bson_iter_utf8(&iter, NULL),
+                    sizeof(ids[n]));
+    }
+    if (mongoc_cursor_error(cursor, &error)) {
+        ogs_error("[ocs] allocation recovery scan failed: %s", error.message);
+        n = 0;
+        driven = -1;
+    }
+    mongoc_cursor_destroy(cursor);
+    bson_destroy(query);
+    bson_destroy(opts);
+
+    for (i = 0; i < n; i++) {
+        bson_t *q = BCON_NEW("_id", BCON_UTF8(ids[i]));
+        char imsi_buf[16] = "";
+        char sess_buf[256] = "";
+        char apn_buf[101] = "";
+        char sk_buf[201] = "";
+        char gt_buf[16] = "";
+        char tr_buf[65] = "";
+        char state_buf[32] = "";
+        gy_alloc_params_t p;
+        bson_oid_t oid;
+        int64_t requested = 0;
+        int64_t actual = 0;
+
+        mongoc_cursor_t *one = mongoc_collection_find_with_opts(
+                (mongoc_collection_t *)db_state.collection.allocation,
+                q, NULL, NULL);
+
+        if (!mongoc_cursor_next(one, &doc)) {
+            if (mongoc_cursor_error(one, &error)) {
+                ogs_error("[ocs] allocation recovery read failed id=%s "
+                          "error=%s", ids[i], error.message);
+            }
+            mongoc_cursor_destroy(one);
+            bson_destroy(q);
+            continue;
+        }
+
+        gy_intent_str(doc, "imsi", imsi_buf, sizeof(imsi_buf));
+        gy_intent_str(doc, "session_id", sess_buf, sizeof(sess_buf));
+        gy_intent_str(doc, "apn", apn_buf, sizeof(apn_buf));
+        gy_intent_str(doc, "service_key", sk_buf, sizeof(sk_buf));
+        gy_intent_str(doc, "grant_cc_request_type", gt_buf, sizeof(gt_buf));
+        gy_intent_str(doc, "tariff_rule_id", tr_buf, sizeof(tr_buf));
+        gy_intent_str(doc, "state", state_buf, sizeof(state_buf));
+        requested = gy_intent_i64(doc, "requested_octets");
+
+        memset(&p, 0, sizeof(p));
+        p.imsi = imsi_buf;
+        p.session_id = sess_buf;
+        p.apn = apn_buf;
+        p.service_key = sk_buf;
+        p.grant_type = gt_buf;
+        p.grant_number = (int)gy_intent_i64(doc, "grant_cc_request_number");
+        p.result_code = (int)gy_intent_i64(doc, "result_code");
+        p.validity_time = (int32_t)gy_intent_i64(doc, "validity_time");
+        p.final_unit = gy_intent_bool(doc, "final_unit");
+        p.final_unit_action = (int)gy_intent_i64(doc, "final_unit_action");
+        p.rating_group = (uint32_t)gy_intent_i64(doc, "rating_group");
+        p.rating_group_present = gy_intent_bool(doc, "rating_group_present");
+        p.service_identifier =
+                (uint32_t)gy_intent_i64(doc, "service_identifier");
+        p.service_identifier_present =
+                gy_intent_bool(doc, "service_identifier_present");
+        p.tariff_rule_id = tr_buf;
+        p.timestamp = "recovery";
+        mongoc_cursor_destroy(one);
+        bson_destroy(q);
+
+        if (!imsi_buf[0] || !sess_buf[0] || !apn_buf[0]) {
+            ogs_error("[ocs] allocation recovery: intent %s is missing its "
+                      "identity, quarantining", ids[i]);
+            (void)gy_alloc_set_intent_state_locked(ids[i],
+                    GY_ALLOC_STATE_REQUIRED, 0, "recovery");
+            continue;
+        }
+        if (strcmp(state_buf, GY_ALLOC_STATE_ALLOCATING) != 0 &&
+            strcmp(state_buf, GY_ALLOC_STATE_PENDING) != 0 &&
+            strcmp(state_buf, GY_ALLOC_STATE_INTENT) != 0) {
+            (void)gy_alloc_set_intent_state_locked(ids[i],
+                    GY_ALLOC_STATE_REQUIRED, 0, "recovery");
+            continue;
+        }
+
+        if (bson_oid_is_valid(ids[i], 24))
+            bson_oid_init_from_string(&oid, ids[i]);
+        else
+            continue;
+
+        if (gy_alloc_drive_locked(ids[i], &oid, &p, requested, &actual)
+                == OCS_DB_INSERT_OK) {
+            driven++;
+            ogs_info("[ocs] allocation recovery completed id=%s imsi=%s "
+                     "granted=%ld", ids[i], imsi_buf, (long)actual);
+        } else {
+            /* Not backed and abandoned, or a write failure: leave the intent
+             * visible for the next sweep instead of claiming success. */
+            ogs_warn("[ocs] allocation recovery incomplete id=%s imsi=%s",
+                    ids[i], imsi_buf);
+        }
+    }
+
+    ogs_thread_mutex_unlock(&ctx->db_lock);
+    return driven;
+}
+
 int ocs_db_reserve_quota_service(const char *session_id, const char *imsi,
         const char *apn,
         uint32_t rating_group, int rating_group_present,
@@ -3611,137 +4423,26 @@ int ocs_db_reserve_quota_service(const char *session_id, const char *imsi,
         int64_t *before_available, int64_t *after_available,
         const char *tariff_rule_id, int64_t *reserved_out)
 {
-    ocs_gy_service_id_t service;
-    char service_key[OCS_GY_SERVICE_KEY_LEN];
-
     ocs_context_t *ctx = ocs_self();
-    bson_t *query = NULL;
-    bson_t *update = NULL;
-    bson_t *opts = NULL;
-    bson_t *doc = NULL;
-    mongoc_cursor_t *cursor = NULL;
-    const bson_t *rdoc = NULL;
-    bson_iter_t iter;
-    bson_error_t error;
+    ocs_gy_service_id_t service;
+    gy_alloc_params_t p;
+    char service_key[OCS_GY_SERVICE_KEY_LEN];
+    char alloc_id[25];
     char timestamp[32];
-
-    int64_t current_available = 0;
-    int64_t actual_grant = 0;
-    int64_t new_available = 0;
-    int attempt = 0;
-    int matched = 0;
+    bson_oid_t oid;
+    int64_t before = 0;
+    int64_t after = 0;
+    int64_t actual = 0;
+    int rc;
 
     if (!db_state.initialized) return OGS_ERROR;
-    if (!session_id || !imsi || !apn || !grant_cc_request_type) return OGS_ERROR;
+    if (!session_id || !imsi || !apn || !grant_cc_request_type)
+        return OGS_ERROR;
     if (before_available) *before_available = 0;
     if (after_available) *after_available = 0;
     if (reserved_out) *reserved_out = 0;
 
-    /* If grant is 0, nothing to reserve */
     if (grant_octets <= 0) return OGS_OK;
-
-    get_iso8601(timestamp, sizeof(timestamp));
-
-    /*
-     * Allocate the reservation with a conditional update.
-     *
-     * Every attempt reads the live availability, caps the grant by it, and
-     * only writes while the balance still satisfies that amount. A concurrent
-     * reservation therefore loses the update and retries instead of letting
-     * two writers spend the same quota; the previous read-compute-write
-     * sequence could reserve more than the subscriber owned.
-     */
-    ogs_thread_mutex_lock(&ctx->db_lock);
-
-    for (attempt = 0; attempt < 8; attempt++) {
-        query = BCON_NEW("imsi", BCON_UTF8(imsi));
-        opts = BCON_NEW("limit", BCON_INT64(1));
-        cursor = mongoc_collection_find_with_opts(
-                (mongoc_collection_t *)db_state.collection.balance,
-                query, opts, NULL);
-
-        current_available = 0;
-        if (mongoc_cursor_next(cursor, &rdoc)) {
-            if (bson_iter_init_find(&iter, rdoc, "data_available") &&
-                BSON_ITER_HOLDS_INT64(&iter))
-                current_available = bson_iter_int64(&iter);
-        }
-        if (mongoc_cursor_error(cursor, &error)) {
-            mongoc_cursor_destroy(cursor);
-            bson_destroy(query);
-            bson_destroy(opts);
-            ogs_error("[ocs] reserve_quota balance read failed: %s",
-                    error.message);
-            ogs_thread_mutex_unlock(&ctx->db_lock);
-            return OGS_ERROR;
-        }
-        mongoc_cursor_destroy(cursor);
-        bson_destroy(query);
-        bson_destroy(opts);
-
-        if (attempt == 0 && before_available)
-            *before_available = current_available;
-
-        if (current_available <= 0) {
-            ogs_warn("[ocs] reserve_quota imsi=%s session=%s "
-                     "no available balance (available=%ld)",
-                    imsi, session_id, (long)current_available);
-            ogs_thread_mutex_unlock(&ctx->db_lock);
-            return OGS_ERROR;
-        }
-
-        actual_grant = grant_octets > current_available ?
-                current_available : grant_octets;
-        if (actual_grant <= 0) {
-            ogs_thread_mutex_unlock(&ctx->db_lock);
-            return OGS_ERROR;
-        }
-
-        query = BCON_NEW(
-                "imsi", BCON_UTF8(imsi),
-                "data_available", "{", "$gte", BCON_INT64(actual_grant), "}");
-        update = BCON_NEW(
-                "$inc", "{",
-                    "data_reserved", BCON_INT64(actual_grant),
-                    "data_available", BCON_INT64(-actual_grant),
-                    "version", BCON_INT64(1),
-                "}",
-                "$set", "{",
-                    "updated_at", BCON_UTF8(timestamp),
-                "}");
-
-        matched = ocs_db_update_one_count(
-                (mongoc_collection_t *)db_state.collection.balance,
-                query, update, &error);
-        bson_destroy(query);
-        bson_destroy(update);
-
-        if (matched < 0) {
-            ogs_error("[ocs] reserve_quota balance update failed: %s",
-                    error.message);
-            ogs_thread_mutex_unlock(&ctx->db_lock);
-            return OGS_ERROR;
-        }
-        if (matched == 1)
-            break;
-        ogs_warn("[ocs] reserve_quota contention imsi=%s session=%s "
-                 "attempt=%d requested=%ld", imsi, session_id, attempt + 1,
-                (long)grant_octets);
-    }
-
-    if (matched != 1) {
-        ogs_error("[ocs] reserve_quota could not allocate imsi=%s session=%s "
-                  "requested=%ld after retries", imsi, session_id,
-                (long)grant_octets);
-        ogs_thread_mutex_unlock(&ctx->db_lock);
-        return OGS_ERROR;
-    }
-
-    /* Availability after our own write (the CAS proved it was >= grant). */
-    new_available = current_available - actual_grant;
-
-    /* NOTE: db_lock held across balance update + reservation insert
-     * to prevent concurrent CCR-I from double-reserving. */
 
     ocs_gy_service_id_set(&service, apn, rating_group,
             rating_group_present ? true : false, service_identifier,
@@ -3750,131 +4451,79 @@ int ocs_db_reserve_quota_service(const char *session_id, const char *imsi,
                 sizeof(service_key)) != 0) {
         ogs_error("[ocs] reserve_quota: service identity too long "
                   "session=%s", session_id);
-        /* Roll the balance reservation back before failing. */
-        query = BCON_NEW("imsi", BCON_UTF8(imsi));
-        update = BCON_NEW("$inc", "{",
-                "data_reserved", BCON_INT64(-actual_grant),
-                "data_available", BCON_INT64(actual_grant),
-                "version", BCON_INT64(1), "}");
-        (void)ocs_db_update_one_count(
-                (mongoc_collection_t *)db_state.collection.balance,
-                query, update, &error);
-        bson_destroy(query);
-        bson_destroy(update);
+        return OGS_ERROR;
+    }
+
+    get_iso8601(timestamp, sizeof(timestamp));
+
+    memset(&p, 0, sizeof(p));
+    p.imsi = imsi;
+    p.session_id = session_id;
+    p.apn = apn;
+    p.service_key = service_key;
+    p.grant_type = grant_cc_request_type;
+    p.grant_number = grant_cc_request_number;
+    p.result_code = result_code;
+    p.validity_time = validity_time;
+    p.final_unit = final_unit;
+    p.final_unit_action = final_unit_action;
+    p.rating_group = rating_group;
+    p.rating_group_present = rating_group_present;
+    p.service_identifier = service_identifier;
+    p.service_identifier_present = service_identifier_present;
+    p.tariff_rule_id = tariff_rule_id;
+    p.timestamp = timestamp;
+
+    if (gy_alloc_identity(&p, alloc_id, &oid) != 0)
+        return OGS_ERROR;
+
+    /*
+     * Durable allocation: the intent is written first, the balance delta is
+     * guarded by a marker written in the same update, and the reservation is
+     * driven to an active state under its own CAS. A crash between any two
+     * steps is completed by ocs_db_gy_recover_allocations() from the intent,
+     * never by guessing from the balance alone.
+     */
+    ogs_thread_mutex_lock(&ctx->db_lock);
+
+    if (gy_alloc_available_locked(imsi, &before) != 0) {
         ogs_thread_mutex_unlock(&ctx->db_lock);
         return OGS_ERROR;
     }
 
-    /* Insert reservation document */
-    doc = BCON_NEW(
-            "session_id", BCON_UTF8(session_id),
-            "imsi", BCON_UTF8(imsi),
-            "apn", BCON_UTF8(apn),
-            "service_key", BCON_UTF8(service_key),
-            "charging_type", BCON_UTF8("data_volume"),
-            "grant_cc_request_type", BCON_UTF8(grant_cc_request_type),
-            "grant_cc_request_number", BCON_INT32(grant_cc_request_number),
-            "reserved_octets", BCON_INT64(actual_grant),
-            "used_octets", BCON_INT64(0),
-            "released_octets", BCON_INT64(0),
-            "overuse_octets", BCON_INT64(0),
-            "result_code", BCON_INT32(result_code),
-            "granted_octets", BCON_INT64(actual_grant),
-            "validity_time", BCON_INT32(validity_time),
-            "final_unit", BCON_BOOL(final_unit ? true : false),
-            "final_unit_action", BCON_INT32(final_unit_action),
-            "rating_group", BCON_INT64((int64_t)rating_group),
-            "service_identifier", BCON_INT64((int64_t)service_identifier),
-            "rating_group_present",
-                BCON_BOOL(rating_group_present ? true : false),
-            "service_identifier_present",
-                BCON_BOOL(service_identifier_present ? true : false),
-            "tariff_rule_id", BCON_UTF8(tariff_rule_id ? tariff_rule_id : ""),
-            "state", BCON_UTF8("active"),
-            "created_at", BCON_UTF8(timestamp),
-            "updated_at", BCON_UTF8(timestamp),
-            "settled_at", BCON_NULL,
-            "closed_at", BCON_NULL);
+    rc = gy_alloc_intent_upsert_locked(alloc_id, &p, grant_octets);
+    if (rc == OGS_OK) {
+        int64_t available_after = 0;
 
-    if (!mongoc_collection_insert(
-            (mongoc_collection_t *)db_state.collection.reservation,
-            MONGOC_INSERT_NONE, doc, NULL, &error)) {
-        /*
-         * Reservation insert failed. Two cases:
-         *
-         * 1. E11000 duplicate key: exact duplicate reservation exists.
-         *    Rollback balance reservation, then caller can replay.
-         *
-         * 2. Real DB error: rollback balance reservation, return error.
-         */
-        if (error.code == MONGOC_ERROR_DUPLICATE_KEY) {
-            ogs_warn("[ocs] reserve_quota duplicate reservation: "
-                     "session=%s apn=%s type=%s req_num=%d — rolling back balance",
-                    session_id, apn, grant_cc_request_type,
-                    grant_cc_request_number);
-            /* Rollback: data_reserved -= actual_grant, data_available += actual_grant */
-            bson_t *rb_query = BCON_NEW("imsi", BCON_UTF8(imsi));
-            bson_t *rb_update = BCON_NEW(
-                    "$inc",
-                    "{",
-                        "data_reserved", BCON_INT64(-actual_grant),
-                        "data_available", BCON_INT64(actual_grant),
-                        "version", BCON_INT64(1),
-                    "}");
-            bson_error_t rb_error;
-            if (!mongoc_collection_update(
-                    (mongoc_collection_t *)db_state.collection.balance,
-                    MONGOC_UPDATE_NONE, rb_query, rb_update, NULL, &rb_error)) {
-                ogs_error("[ocs] reserve_quota balance rollback failed: %s "
-                         "BALANCE/RESERVATION INCONSISTENCY POSSIBLE",
-                        rb_error.message);
-            }
-            bson_destroy(rb_query);
-            bson_destroy(rb_update);
-            ogs_thread_mutex_unlock(&ctx->db_lock);
-            bson_destroy(doc);
-            return OCS_DB_INSERT_DUPLICATE;
-        } else {
-            ogs_error("[ocs] reserve_quota insert failed: %s — rolling back balance",
-                    error.message);
-            /* Rollback: data_reserved -= actual_grant, data_available += actual_grant */
-            bson_t *rb_query = BCON_NEW("imsi", BCON_UTF8(imsi));
-            bson_t *rb_update = BCON_NEW(
-                    "$inc",
-                    "{",
-                        "data_reserved", BCON_INT64(-actual_grant),
-                        "data_available", BCON_INT64(actual_grant),
-                        "version", BCON_INT64(1),
-                    "}");
-            bson_error_t rb_error;
-            if (!mongoc_collection_update(
-                    (mongoc_collection_t *)db_state.collection.balance,
-                    MONGOC_UPDATE_NONE, rb_query, rb_update, NULL, &rb_error)) {
-                ogs_error("[ocs] reserve_quota balance rollback failed: %s "
-                         "BALANCE/RESERVATION INCONSISTENCY POSSIBLE",
-                        rb_error.message);
-            }
-            bson_destroy(rb_query);
-            bson_destroy(rb_update);
-            ogs_thread_mutex_unlock(&ctx->db_lock);
-            bson_destroy(doc);
-            return OCS_DB_INSERT_ERROR;
-        }
+        gy_alloc_hook("after-alloc-intent");
+        rc = gy_alloc_drive_locked(alloc_id, &oid, &p, grant_octets, &actual);
+        if (rc == OCS_DB_INSERT_OK &&
+            gy_alloc_available_locked(imsi, &available_after) == 0)
+            after = available_after;
+        else
+            after = before - actual;
     }
+
     ogs_thread_mutex_unlock(&ctx->db_lock);
 
-    bson_destroy(doc);
+    if (rc != OCS_DB_INSERT_OK) {
+        ogs_error("[ocs] reserve_quota failed imsi=%s session=%s apn=%s "
+                  "requested=%ld rc=%d", imsi, session_id, apn,
+                (long)grant_octets, rc);
+        return OGS_ERROR;
+    }
 
-    if (after_available) *after_available = new_available;
-    if (reserved_out) *reserved_out = actual_grant;
+    if (before_available) *before_available = before;
+    if (after_available) *after_available = after;
+    if (reserved_out) *reserved_out = actual;
 
     ogs_info("[ocs] reserve_quota imsi=%s session=%s apn=%s "
              "grant=%ld before_available=%ld after_available=%ld "
-             "final_unit=%s",
+             "final_unit=%s allocation=%s",
             imsi, session_id, apn,
-            (long)actual_grant,
-            (long)current_available, (long)new_available,
-            final_unit ? "true" : "false");
+            (long)actual,
+            (long)before, (long)after,
+            final_unit ? "true" : "false", alloc_id);
 
     return OCS_DB_INSERT_OK;
 }
@@ -4313,6 +4962,116 @@ int ocs_db_settle_active_reservation_by_service(const char *imsi,
                     exhausted);
         }
     }
+}
+
+/*
+ * Settle every active reservation of a session with zero usage, then leave the
+ * rows closed by the caller.
+ *
+ * Abnormal cleanup used to release only the newest reservation (one APN) and
+ * then close the remaining rows, which stranded reserved quota for every other
+ * service of the session. Each reservation is addressed by its own _id, so
+ * multi-service and multi-APN sessions are handled identically and historical
+ * documents (no service_key) are covered too.
+ *
+ * Returns OGS_OK when no active reservation remains. Any settlement failure is
+ * reported: closing financially significant rows without settling them would
+ * hide the loss instead of recovering it.
+ */
+int ocs_db_settle_all_session_reservations(const char *imsi,
+        const char *session_id, int *settled, int *failed)
+{
+    ocs_context_t *ctx = ocs_self();
+    int done = 0;
+    int bad = 0;
+    int i;
+
+    if (!db_state.initialized || !imsi || !session_id)
+        return OGS_ERROR;
+    if (settled) *settled = 0;
+    if (failed) *failed = 0;
+
+    for (i = 0; i < 128; i++) {
+        bson_t *query = NULL;
+        bson_t *opts = NULL;
+        mongoc_cursor_t *cursor = NULL;
+        const bson_t *doc = NULL;
+        bson_iter_t iter;
+        bson_error_t error;
+        bson_oid_t oid;
+        char apn[101] = "";
+        int found = 0;
+        int rc;
+
+        query = BCON_NEW(
+                "session_id", BCON_UTF8(session_id),
+                "state", BCON_UTF8("active"));
+        opts = BCON_NEW("limit", BCON_INT64(1),
+                "projection", "{", "_id", BCON_INT32(1),
+                    "apn", BCON_INT32(1), "}");
+
+        ogs_thread_mutex_lock(&ctx->db_lock);
+        cursor = mongoc_collection_find_with_opts(
+                (mongoc_collection_t *)db_state.collection.reservation,
+                query, opts, NULL);
+        if (mongoc_cursor_next(cursor, &doc)) {
+            found = 1;
+            if (bson_iter_init_find(&iter, doc, "_id") &&
+                BSON_ITER_HOLDS_OID(&iter))
+                bson_oid_copy(bson_iter_oid(&iter), &oid);
+            else
+                found = -1;
+            if (bson_iter_init_find(&iter, doc, "apn") &&
+                BSON_ITER_HOLDS_UTF8(&iter))
+                ogs_cpystrn(apn, bson_iter_utf8(&iter, NULL), sizeof(apn));
+        }
+        if (mongoc_cursor_error(cursor, &error)) {
+            ogs_error("[ocs] settlement sweep read failed: session=%s error=%s",
+                    session_id, error.message);
+            found = -1;
+        }
+        mongoc_cursor_destroy(cursor);
+        bson_destroy(query);
+        bson_destroy(opts);
+        ogs_thread_mutex_unlock(&ctx->db_lock);
+
+        if (found < 0) {
+            bad++;
+            break;
+        }
+        if (found == 0)
+            break;
+        if (!apn[0]) {
+            ogs_error("[ocs] settlement sweep: reservation without apn "
+                    "session=%s", session_id);
+            bad++;
+            break;
+        }
+
+        rc = ocs_settle_active_reservation(imsi, session_id, apn, NULL, &oid,
+                0, NULL, NULL);
+        if (rc == OCS_DB_SETTLE_ALREADY_SETTLED)
+            continue;   /* raced with another settlement; re-read */
+        if (rc != OCS_DB_SETTLE_OK) {
+            ogs_error("[ocs] settlement sweep failed: imsi=%s session=%s "
+                    "apn=%s rc=%d", imsi, session_id, apn, rc);
+            bad++;
+            break;
+        }
+        done++;
+    }
+
+    if (settled) *settled = done;
+    if (failed) *failed = bad;
+
+    if (bad)
+        return OGS_ERROR;
+    if (i == 128) {
+        ogs_error("[ocs] settlement sweep did not converge: session=%s",
+                session_id);
+        return OGS_ERROR;
+    }
+    return OGS_OK;
 }
 
 /*
@@ -4957,6 +5716,7 @@ done:
  * while an applied receipt exists, so a finished mutation cannot be re-armed.
  */
 static int gy_archive_exists_locked(const char *imsi, const char *token);
+static int gy_retire_locked(const char *imsi, const char *token);
 static int gy_retire_backlog_locked(const char *imsi, int max_retire);
 
 static int balance_claim_token_locked(const char *imsi, const char *token,
@@ -4987,6 +5747,9 @@ static int balance_claim_token_locked(const char *imsi, const char *token,
         if (fence_present) {
             /* Someone (possibly a crashed attempt of ours) holds the claim. */
             *installed = 0;
+            /* A terminal operation must not keep adopted hot state either. */
+            if (gy_retire_locked(imsi, token) > 0)
+                return OCS_DB_SETTLE_ALREADY_SETTLED;
             return OGS_OK;
         }
 
@@ -5069,6 +5832,18 @@ static int balance_claim_token_locked(const char *imsi, const char *token,
             if (matched == 1) {
                 *fence = seq;
                 *installed = 1;
+                /*
+                 * Close the claim/retirement race. Another worker may have
+                 * retired this operation after the archive lookup above; the
+                 * reservation is then terminal and an installed fence must
+                 * not outlive it. Retirement is idempotent and financial-
+                 * neutral, and the caller still learns the operation is
+                 * already applied.
+                 */
+                if (gy_retire_locked(imsi, token) > 0) {
+                    *installed = 0;
+                    return OCS_DB_SETTLE_ALREADY_SETTLED;
+                }
                 return OGS_OK;
             }
         }
@@ -5448,6 +6223,13 @@ static ocs_db_test_hook_t db_test_hook = NULL;
 void ocs_db_set_test_hook(ocs_db_test_hook_t hook)
 {
     db_test_hook = hook;
+}
+
+/* Allocation test points are installed only through the C API above. */
+static void gy_alloc_hook(const char *point)
+{
+    if (db_test_hook)
+        db_test_hook(point);
 }
 
 static int ocs_settle_active_reservation(const char *imsi,

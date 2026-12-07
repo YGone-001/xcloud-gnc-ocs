@@ -664,6 +664,18 @@ int ocs_db_find_active_reservation_by_service(const char *session_id,
  * Returns OGS_OK on a successful read, OGS_ERROR otherwise.
  */
 /*
+ * Durable allocation recovery.
+ *
+ * Drives every allocation intent that has not reached a terminal state for
+ * one subscriber (all subscribers when imsi is NULL): an intent with a balance
+ * marker is completed forward (the delta is authoritative, the reservation is
+ * recreated if missing); an intent without a marker is applied once or
+ * abandoned when no quota is available. Returns the number of intents driven,
+ * or -1 on a read error.
+ */
+int ocs_db_gy_recover_allocations(const char *imsi);
+
+/*
  * Durable fence admission primitive (same path as settlement and release).
  * Returns OGS_OK with the assigned or adopted fence, OCS_DB_SETTLE_ALREADY_SETTLED
  * when an applied receipt exists, OGS_ERROR when admission is refused.
@@ -735,6 +747,17 @@ int ocs_db_release_active_reservation(const char *imsi,
  *
  * Returns OGS_OK when no active reservation remains, OGS_ERROR otherwise.
  */
+/*
+ * Settle every active reservation of a session with zero usage.
+ *
+ * Abnormal cleanup must not close a reservation that still holds quota: doing
+ * so strands data_reserved forever. The sweep addresses every row by its own
+ * _id, so multi-service and multi-APN sessions are covered, and any settlement
+ * failure is returned rather than hidden.
+ */
+int ocs_db_settle_all_session_reservations(const char *imsi,
+        const char *session_id, int *settled, int *failed);
+
 int ocs_db_settle_remaining_session_reservations(const char *imsi,
         const char *session_id);
 

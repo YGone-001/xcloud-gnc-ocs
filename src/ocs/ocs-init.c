@@ -106,6 +106,21 @@ int ocs_initialize(void)
         ogs_warn("No db_uri configured, MongoDB disabled");
     }
 
+    /*
+     * Finish allocations interrupted by a crash before serving new work.
+     * Runs after the database is open and before Diameter starts, so no
+     * request can race the sweep.
+     */
+    if (ogs_mongoc()->client) {
+        int recovered = ocs_db_gy_recover_allocations(NULL);
+
+        if (recovered > 0)
+            ogs_warn("[ocs] startup recovery completed %d interrupted "
+                     "allocation(s)", recovered);
+        else if (recovered < 0)
+            ogs_error("[ocs] startup allocation recovery scan failed");
+    }
+
     ogs_metrics_context_open(ogs_metrics_self());
 
     /* custom endpoint /ocs-info */

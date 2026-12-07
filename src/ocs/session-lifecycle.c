@@ -1438,32 +1438,58 @@ static bool execute_cleanup_plan(const ocs_cleanup_plan_t *plan, bool dry_run,
              * Downgrade to SESSION_ONLY — skip reservation release. */
             ogs_warn("[ocs] lifecycle: reservation disappeared for session=%s, "
                      "downgrading to SESSION_ONLY", plan->session_id);
-        } else if (res_count == 1) {
-            /* Release reservation (returns unused to balance) */
-            ocs_db_release_active_reservation(
-                    plan->imsi, plan->session_id, plan->apn);
+        } else {
+            /*
+             * Settle every reservation of the session before closing it.
+             * Releasing only the newest row stranded the quota of every
+             * other service; the sweep addresses each row by its own _id.
+             */
+            int settled = 0;
+            int sweep_failed = 0;
+
+            if (ocs_db_settle_all_session_reservations(plan->imsi,
+                        plan->session_id, &settled, &sweep_failed) != OGS_OK) {
+                ogs_error("[ocs] lifecycle: settlement sweep failed: "
+                          "imsi=%s session=%s settled=%d failed=%d",
+                        plan->imsi, plan->session_id, settled, sweep_failed);
+                ocs_db_update_cleanup_stage(plan->session_id, token,
+                        "RECOVERY_BLOCKED");
+                return false;
+            }
+            /*
+             * A grant authorized concurrently with the cleanup would be
+             * active again; closing it now would strand its quota. Refuse
+             * the close and let a later scan retry.
+             */
+            {
+                int still_active = 0;
+                int64_t still_bytes = 0;
+
+                ocs_db_count_active_reservations_for_session(
+                        plan->session_id, &still_active, &still_bytes);
+                if (still_active > 0) {
+                    ogs_warn("[ocs] lifecycle: %d reservation(s) reappeared "
+                             "during cleanup session=%s, deferring close",
+                            still_active, plan->session_id);
+                    ocs_db_update_cleanup_stage(plan->session_id, token,
+                            "RECOVERY_BLOCKED");
+                    return false;
+                }
+            }
             ocs_db_close_reservations_by_session(plan->session_id);
             ocs_db_update_cleanup_stage(plan->session_id, token,
                     "RESERVATION_CLOSED");
 
-            /* Update balance: read current, apply return */
             if (ocs_db_find_balance_by_imsi(plan->imsi, &bal) == OGS_OK) {
-                return_amount = res_bytes; /* For stale sessions, used_octets ≈ 0 */
-                /* Balance update is handled by ocs_db_release_active_reservation
-                 * which already moved data_reserved → data_available */
+                return_amount = res_bytes;
                 (void)return_amount;
             }
             ocs_db_update_cleanup_stage(plan->session_id, token,
                     "BALANCE_UPDATED");
 
-            /* Increment released bytes metric */
             ocs_metrics_inst_global_add(
                     OCS_METR_GLOB_CTR_LIFECYCLE_RELEASED_BYTES,
                     (int)res_bytes);
-        } else {
-            /* Multiple reservations — should have been BLOCKED */
-            ogs_warn("[ocs] lifecycle: unexpected res_count=%d for SAFE session=%s",
-                    res_count, plan->session_id);
         }
     }
 
@@ -2628,8 +2654,37 @@ static void recover_closing_sessions(void)
                     /* SESSION_ONLY / SAFE path */
                     if (res_count > 0 &&
                         strcmp(recovery_decision, "SESSION_ONLY") != 0) {
-                        ocs_db_release_active_reservation(
-                                s->imsi, s->session_id, s->apn);
+                        int settled = 0;
+                        int sweep_failed = 0;
+
+                        if (ocs_db_settle_all_session_reservations(s->imsi,
+                                    s->session_id, &settled,
+                                    &sweep_failed) != OGS_OK) {
+                            ogs_error("[ocs] lifecycle recovery: settlement "
+                                      "sweep failed session=%s settled=%d "
+                                      "failed=%d", s->session_id, settled,
+                                    sweep_failed);
+                            ocs_db_update_cleanup_stage(s->session_id,
+                                    cleanup_token, "RECOVERY_BLOCKED");
+                            continue;
+                        }
+                        {
+                            int still_active = 0;
+                            int64_t still_bytes = 0;
+
+                            ocs_db_count_active_reservations_for_session(
+                                    s->session_id, &still_active,
+                                    &still_bytes);
+                            if (still_active > 0) {
+                                ogs_warn("[ocs] lifecycle recovery: %d "
+                                         "reservation(s) reappeared "
+                                         "session=%s, deferring close",
+                                        still_active, s->session_id);
+                                ocs_db_update_cleanup_stage(s->session_id,
+                                        cleanup_token, "RECOVERY_BLOCKED");
+                                continue;
+                            }
+                        }
                         ocs_db_close_reservations_by_session(s->session_id);
                     }
                     ocs_db_update_cleanup_stage(s->session_id, cleanup_token,
