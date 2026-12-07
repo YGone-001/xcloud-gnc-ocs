@@ -1355,6 +1355,38 @@ static int usage(void)
     return 2;
 }
 
+
+/* ── fence admission primitive (cross-process capacity qualification) ── */
+
+static void scenario_fence_admit(const char *imsi, const char *token)
+{
+    int64_t fence = 0;
+    int installed = 0;
+    int rc;
+
+    if (!imsi || !token) {
+        fprintf(stderr, "harness: fence-admit requires <imsi> <token>\n");
+        exit(2);
+    }
+
+    rc = ocs_db_gy_fence_admit(imsi, token, &fence, &installed);
+    printf("ADMIT rc=%d fence=%lld installed=%d token=%s\n",
+            rc, (long long)fence, installed, token);
+    if (rc == OCS_DB_SETTLE_ALREADY_SETTLED) {
+        printf("ADMIT state=already-applied\n");
+        fflush(stdout);
+        exit(0);
+    }
+    if (rc != OGS_OK) {
+        printf("ADMIT state=refused\n");
+        fflush(stdout);
+        exit(3);
+    }
+    printf("ADMIT state=admitted\n");
+    fflush(stdout);
+    exit(0);
+}
+
 int main(int argc, char **argv)
 {
     const char *scenario;
@@ -1410,6 +1442,7 @@ int main(int argc, char **argv)
                !strcmp(scenario, "release-delta-a") ||
                !strcmp(scenario, "release-delta-b") ||
                !strcmp(scenario, "settle-mutex") ||
+               !strcmp(scenario, "fence-admit") ||
                !strcmp(scenario, "release-mutex")) {
         if (!uri || !uri[0]) {
             fprintf(stderr, "harness: OCS_TEST_MONGODB_URI is required\n");
@@ -1434,7 +1467,10 @@ int main(int argc, char **argv)
         const char *db = ogs_mongoc()->name;
         printf("scenario=%s db=%s (isolation verified)\n", scenario, db);
 
-        if (!strcmp(scenario, "history-db")) {
+        if (!strcmp(scenario, "fence-admit")) {
+            scenario_fence_admit(argc > 2 ? argv[2] : NULL,
+                    argc > 3 ? argv[3] : NULL);
+        } else if (!strcmp(scenario, "history-db")) {
             scenario_history_db();
         } else if (!strcmp(scenario, "repair-cas")) {
             scenario_repair_cas();
