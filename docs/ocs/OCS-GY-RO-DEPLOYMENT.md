@@ -1281,3 +1281,29 @@ curl -s "http://127.0.0.17:9090/reconciliation" | jq .
 | Single ocsd process | 支持的并发模型 |
 | Multiple ocsd sharing same MongoDB | NOT SUPPORTED / NOT PROVEN |
 | `ccri_lock` / `db_lock` | 可能序列化跨 subscriber 路径（性能限制，非正确性问题） |
+
+## 10. 受控部署与精确 SHA CI 流程（2026-12 修订）
+
+```text
+1. 候选构建：./compile-isolated.sh 生成 build-isolated/ 与 install-isolated/，用于回归；
+   生产安装树 install/ 只在确定部署时由 ./compile.sh 写入
+2. 本地回归：完整矩阵（含 Diameter 报文级、fence、allocation、cleanup）全绿；
+   缺失 harness 必须显式失败，禁止回退到旧构建
+3. 提交并 push origin/develop；核对远端 HEAD 等于候选 SHA
+4. 查询该精确 SHA 的 CI run，逐 job/step 核对；QUEUED/IN_PROGRESS/CANCELLED/SKIPPED 均不算通过
+5. 部署前 preflight：记录当前 PID、/proc/<pid>/exe 路径与 SHA-256、启动命令、配置、
+   活跃会话/预留、未完成分配意图、索引、Diameter 对端；备份回滚可执行文件
+6. 安装：保留旧二进制副本，复制候选到 install/bin/ocsd，校验 SHA-256 与源 SHA 对应
+7. 重启：screen -x ocs 内 Ctrl+C 退出，在同一会话执行原启动命令；禁止 killall/pkill、禁止另开会话
+8. 校验：新 PID、exe 哈希、3892/9090 监听、MongoDB 连通、Diameter 对端、单实例、日志无新错误
+9. 回滚边界：若候选已写入旧构建无法解释的持久状态（未完成分配意图），先禁止回滚，
+   由新构建完成恢复后再评估；回滚后必须重新走 CI 与真机验证
+```
+
+### 绝对禁止
+
+```text
+- 未通过精确 SHA CI 的候选不得部署
+- 不得删除会话、清余额或删除预留证据来让部署“看起来干净”
+- 不得把隔离构建产物当作生产安装产物，除非显式复制并记录哈希
+```

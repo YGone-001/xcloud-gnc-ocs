@@ -441,3 +441,27 @@ The003→002 voice call terminated normally at16:34:24 (callee hangup). An abnor
 ## Evidence Files
 
 - OCS log: `/usr/local/src/xcloud/install/var/log/xcloud/ocs.log`
+
+## Live Qualification Matrix (mandatory, 2026-12)
+
+Every development iteration must run this matrix against the exact CI-verified candidate on
+the owner's core network. Synthetic peers and disposable databases cannot substitute.
+
+| ID | Action | Evidence |
+|---|---|---|
+| L01 | LTE detach/attach of the test handset | EPS Attach, authentication, default bearer, CCA result |
+| L02 | IMS registration | SIP REGISTER and IMS registration success |
+| L03 | Bounded packet data | Gy CCR-I/U/T, GSU/USU, balance, reservation and usage rows |
+| L04 | VoLTE originating call | SIP establishment, two-way audio, Ro authorization/settlement |
+| L05 | VoLTE terminating call | reverse direction, originating/terminating policy match |
+| L06 | SMS between test phones | delivery, MO/MT path, SMS usage record, balance change |
+| L07 | Accounting verification | balance/reserved/usage/receipt/archive/outcome before vs after |
+| L08 | Stability | no crash, no new severe errors, peers stable, restart recovery |
+
+```text
+1. Only the authorized test subscribers may be used; do not create replacements
+2. Correlation key: imsi + session_id + timestamps + request identifiers
+3. A synthetic CCR or mongosh mutation is not handset evidence
+4. If the owner has not performed the handset action, the item is PENDING_OWNER_ACTION
+5. Compare against the pre-test baseline; pre-existing network faults are not candidate regressions
+```

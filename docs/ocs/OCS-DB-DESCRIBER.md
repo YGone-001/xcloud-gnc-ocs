@@ -1407,3 +1407,26 @@ OCS 自 2026-12 起在所有 Gy 文档中按无符号 32 位处理，并显式�
 4. 准入查询到归档身份直接返回 ALREADY_SETTLED，禁止重建热态
 5. 本集合只增不删；生产删除/归档策略未授权，需要单独批准
 ```
+
+### ocs_gy_allocations
+
+配额分配意图与恢复台账。余额 CAS 与预留插入是两次持久写，本集合使两者可恢复。
+
+| 字段 | BSON 类型 | 含义 |
+|---|---|---|
+| ```_id``` | string | 分配身份 = sha256(imsi|session|service_key|type|number)[0:24]，同时是预留 _id |
+| ```imsi```, ```session_id```, ```apn```, ```service_key``` | string | 归属 |
+| ```grant_cc_request_type```, ```grant_cc_request_number``` | string / int32 | 授权请求身份 |
+| ```requested_octets``` | int64 | 请求额度 |
+| ```actual_octets``` | int64 | 实际授予（可被可用额度截断） |
+| ```state``` | string | ```intent``` / ```pending_allocation``` / ```allocating``` / ```committed``` / ```abandoned``` / ```recovery_required``` |
+| 其余 | — | 重建预留所需的计费字段快照（规则、单位、有效期、RG/SI、FUI） |
+
+```text
+1. 意图先于任何余额变更写入；_id 确定性，重试不会产生第二个意图
+2. 余额文档 gy_alloc_receipts.<id> = 实际增量，与 $inc 同一条更新写入；标记存在 = 增量已应用
+3. 预留状态 pending_allocation → allocating（CAS）→ active；active 即“已应用且可计费”
+4. 恢复：有标记按标记金额完成/重建；无标记无额度 → abandoned；缺身份 → recovery_required
+5. 已 committed/abandoned/recovery_required 的意图不再自动改写；不允许删除证据
+6. 启动扫描 ocs_db_gy_recover_allocations(NULL)；本集合随分配增长，保留策略未授权
+```
