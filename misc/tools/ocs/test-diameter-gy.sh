@@ -82,8 +82,12 @@ peer_run() { # name imsi sid [peer args...]
     local rc=$?
     PEER_RC=$rc
     PEER_OUT="$(cat "$log")"
-    [ "$rc" = "0" ] && pass "$name: peer exited 0" \
-                    || fail "$name: peer exit $rc"
+    if [ "$rc" = "0" ]; then
+        pass "$name: peer exited 0"
+    else
+        fail "$name: peer exit $rc"
+        echo "$PEER_OUT" | grep -E '^(RESULT|GROUP)' | sed 's/^/    /' >&2
+    fi
     return $rc
 }
 
@@ -690,10 +694,19 @@ peer_run bad-zero "$IMSI_X" "exec-bad;1" --requested 1000 \
     --mscc "0:1:1000:0" --mscc "1002:1:700:0" \
     --expect-initial 5012 --expect-groups 2 --skip-terminate
 assert_eq "E9: explicit zero RG refused" 0 "$(resv_count 'exec-bad;1')"
+# UINT32_MAX is a valid Unsigned32 identifier: the group is rated like any
+# other, and only an unknown service is refused (per group, not truncated).
 peer_run bad-uint "$IMSI_X" "exec-bad;1" --requested 1000 \
     --mscc "4294967295:1:1000:0" --mscc "1002:1:700:0" \
     --expect-initial 5012 --expect-groups 2 --skip-terminate
-assert_eq "E9: UINT32_MAX refused without truncation" 0 "$(resv_count 'exec-bad;1')"
+assert_eq "E9: unknown UINT32_MAX service is refused at group level" 1 \
+    "$(echo "$PEER_OUT" | grep -cE '^GROUP idx=[01] rg=4294967295 .*result=5012')"
+assert_eq "E9: the known service is still authorized" 1 \
+    "$(echo "$PEER_OUT" | grep -cE '^GROUP idx=[01] rg=1002 .*result=2001')"
+assert_eq "E9: only the known service holds a reservation" 1 \
+    "$(resv_count 'exec-bad;1')"
+assert_eq "E9: the high identifier is persisted exactly" 4294967295 \
+    "$(mongosh_q "var o=db.ocs_gy_request_outcomes.findOne({session_id:'exec-bad;1'}); var g=(o?o.groups:[]).filter(function(x){return String(x.rating_group)==='4294967295'}); print(g.length ? String(g[0].rating_group) : 'missing');" | tr -d '\r')"
 
 # ── 7. unified execution: changing service sets ─────────────────────
 echo ""
@@ -738,6 +751,458 @@ peer_run shrink-t2 "$IMSI_C2" "set-shrink;1" --skip-initial \
 read -r USED RES AVAIL TOTAL <<<"$(balance "$IMSI_C2")"
 assert_eq "C2: explicit termination closes every reservation" 0 "$RES"
 check_b1 "$IMSI_C2"
+
+echo ""
+
+# ── 8. session-level (No-MSCC) requests ──────────────────────────────
+echo ""
+echo "== session-level (No-MSCC) requests =="
+
+resv_field() { # session rg si field
+    mongosh_q "
+        var r = db.ocs_reservations.find({session_id:'$1',
+            rating_group:NumberLong('$2'),
+            service_identifier:NumberLong('$3')})
+            .sort({created_at:-1}).limit(1).toArray();
+        print(r.length ? String(r[0]['$4']) : 'missing');
+    " | tr -d '\r'
+}
+
+usage_used_rg() { # session rg
+    mongosh_q "
+        var r = db.ocs_usage_records.aggregate([
+            {\$match:{session_id:'$1', rating_group:NumberLong('$2')}},
+            {\$group:{_id:null,t:{\$sum:'\$total_octets'}}}]).toArray();
+        print(r.length ? r[0].t.toString() : '0');
+    " | tr -d '\r'
+}
+
+GENERIC_RULE='[{rule_id:"generic",apn:"internet",
+    rating_group:NumberLong(0),service_identifier:NumberLong(0),
+    unit:"octets",quota_per_grant:NumberLong(500),
+    validity_time:NumberInt(300),charging_type:"data_volume"}]'
+
+echo ""
+echo "== F1: No-MSCC lifecycle on the session-level identity =="
+IMSI_N=999000000002001
+seed_exec "$IMSI_N" "nomscc;1" plan_nomscc "$GENERIC_RULE" 100000
+peer_run nomscc "$IMSI_N" "nomscc;1" --requested 500 --no-mscc \
+    --update-used 200 --terminate-used 100
+expect_result nomscc I 2001
+expect_result nomscc U 2001
+expect_result nomscc T 2001
+read -r USED RES AVAIL TOTAL <<<"$(balance "$IMSI_N")"
+assert_eq "F1: session-level usage is charged exactly" 300 "$USED"
+assert_eq "F1: session-level reservation retired" 0 "$RES"
+assert_eq "F1: session closed" closed "$(session_state 'nomscc;1')"
+assert_eq "F1: reservation carries the absent-identity key" \
+    "apn:696e7465726e6574|rg:x0|si:x0" \
+    "$(resv_field 'nomscc;1' 0 0 service_key)"
+assert_eq "F1: no Rating-Group presence flag is invented" false \
+    "$(resv_field 'nomscc;1' 0 0 rating_group_present)"
+assert_eq "F1: no Service-Identifier presence flag is invented" false \
+    "$(resv_field 'nomscc;1' 0 0 service_identifier_present)"
+assert_eq "F1: two usage records (U and T)" 2 "$(usage_count 'nomscc;1')"
+check_b1 "$IMSI_N"
+check_b2 "$IMSI_N"
+
+echo ""
+echo "== F2: No-MSCC CCR-U is attributed to the only active reservation =="
+IMSI_A=999000000002002
+seed_exec "$IMSI_A" "nomscc-att;1" plan_nomscc_att "$TWO_RULES" 100000
+peer_run att-i "$IMSI_A" "nomscc-att;1" --requested 1000 \
+    --mscc "1001:1:1000:0" --skip-terminate --expect-groups 1
+peer_run att-u "$IMSI_A" "nomscc-att;1" --skip-initial --no-mscc-u \
+    --update-used 300 --skip-terminate
+expect_result att-u U 2001
+read -r USED RES AVAIL TOTAL <<<"$(balance "$IMSI_A")"
+assert_eq "F2: usage settled against the recorded identity" 300 "$USED"
+assert_eq "F2: the same service is re-authorized" 1000 "$RES"
+assert_eq "F2: exactly one active reservation remains" 1 \
+    "$(active_resv_count 'nomscc-att;1')"
+assert_eq "F2: the settled row keeps its real Rating-Group" 1001 \
+    "$(resv_field 'nomscc-att;1' 1001 1 rating_group)"
+check_b1 "$IMSI_A"
+
+echo ""
+echo "== F3: No-MSCC CCR-U on a multi-service session is refused =="
+IMSI_M=999000000002003
+seed_exec "$IMSI_M" "nomscc-multi;1" plan_nomscc_multi "$TWO_RULES" 100000
+peer_run nm-i "$IMSI_M" "nomscc-multi;1" --requested 1000 \
+    --mscc "1001:1:1000:0" --mscc "1002:1:700:0" --skip-terminate \
+    --expect-groups 2
+peer_run nm-u "$IMSI_M" "nomscc-multi;1" --skip-initial --no-mscc-u \
+    --update-used 100 --skip-terminate --expect-update 5012
+read -r USED RES AVAIL TOTAL <<<"$(balance "$IMSI_M")"
+assert_eq "F3: refused usage charges nothing" 0 "$USED"
+assert_eq "F3: both service reservations remain" 1700 "$RES"
+assert_eq "F3: no reservation was closed by the refusal" 2 \
+    "$(active_resv_count 'nomscc-multi;1')"
+check_b1 "$IMSI_M"
+
+echo ""
+echo "== F4: No-MSCC termination releases a multi-service session =="
+peer_run nm-t "$IMSI_M" "nomscc-multi;1" --skip-initial --no-mscc-t \
+    --terminate-used 0
+expect_result nm-t T 2001
+read -r USED RES AVAIL TOTAL <<<"$(balance "$IMSI_M")"
+assert_eq "F4: termination releases every reservation" 0 "$RES"
+assert_eq "F4: no active reservation remains" 0 \
+    "$(active_resv_count 'nomscc-multi;1')"
+assert_eq "F4: termination without usage charges nothing" 0 "$USED"
+assert_eq "F4: session closed by the session-level termination" closed \
+    "$(session_state 'nomscc-multi;1')"
+check_b1 "$IMSI_M"
+check_b2 "$IMSI_M"
+
+echo ""
+echo "== F5: No-MSCC termination reporting usage on several services is refused =="
+IMSI_R=999000000002004
+seed_exec "$IMSI_R" "nomscc-refuse;1" plan_nomscc_refuse "$TWO_RULES" 100000
+peer_run nr-i "$IMSI_R" "nomscc-refuse;1" --requested 1000 \
+    --mscc "1001:1:1000:0" --mscc "1002:1:700:0" --skip-terminate \
+    --expect-groups 2
+peer_run nr-t "$IMSI_R" "nomscc-refuse;1" --skip-initial --no-mscc-t \
+    --terminate-used 50 --expect-terminate 5012
+read -r USED RES AVAIL TOTAL <<<"$(balance "$IMSI_R")"
+assert_eq "F5: unattributable usage is not charged" 0 "$USED"
+assert_eq "F5: reservations are untouched by the refusal" 1700 "$RES"
+check_b1 "$IMSI_R"
+peer_run nr-close "$IMSI_R" "nomscc-refuse;1" --skip-initial \
+    --mscc-t "1001:1:0:0" --mscc-t "1002:1:0:0" --terminate-used 0
+expect_result nr-close T 2001
+read -r USED RES AVAIL TOTAL <<<"$(balance "$IMSI_R")"
+assert_eq "F5: explicit termination releases both" 0 "$RES"
+
+echo ""
+echo "== F6: termination listing one service releases the others =="
+IMSI_S=999000000002005
+THREE_RULES='[{rule_id:"r1",apn:"internet",rating_group:NumberLong(1001),service_identifier:NumberLong(1),unit:"octets",quota_per_grant:NumberLong(1000),charging_type:"data_volume"},
+   {rule_id:"r2",apn:"internet",rating_group:NumberLong(1002),service_identifier:NumberLong(1),unit:"octets",quota_per_grant:NumberLong(700),charging_type:"data_volume"},
+   {rule_id:"r3",apn:"internet",rating_group:NumberLong(1003),service_identifier:NumberLong(1),unit:"octets",quota_per_grant:NumberLong(300),charging_type:"data_volume"}]'
+seed_exec "$IMSI_S" "nomscc-subset;1" plan_nomscc_subset "$THREE_RULES" 100000
+peer_run ns-i "$IMSI_S" "nomscc-subset;1" --requested 1000 \
+    --mscc "1001:1:1000:0" --mscc "1002:1:700:0" --mscc "1003:1:300:0" \
+    --skip-terminate --expect-groups 3
+assert_eq "F6: three reservations allocated" 2000 "$(resv_sum 'nomscc-subset;1')"
+peer_run ns-t "$IMSI_S" "nomscc-subset;1" --skip-initial \
+    --mscc-t "1001:1:0:0" --terminate-used 0
+expect_result ns-t T 2001
+read -r USED RES AVAIL TOTAL <<<"$(balance "$IMSI_S")"
+assert_eq "F6: unlisted services release their quota" 0 "$RES"
+assert_eq "F6: no stranded active reservation" 0 \
+    "$(active_resv_count 'nomscc-subset;1')"
+assert_eq "F6: availability equals the whole balance" 100000 "$AVAIL"
+check_b1 "$IMSI_S"
+check_b2 "$IMSI_S"
+
+echo ""
+echo "== F7: committed CCR-U replays after the session closed =="
+IMSI_L=999000000002006
+seed_exec "$IMSI_L" "nomscc-late;1" plan_nomscc_late "$TWO_RULES" 100000
+peer_run late "$IMSI_L" "nomscc-late;1" --requested 1000 \
+    --update-used 200 --terminate-used 100 \
+    --replay-update-after-terminate
+expect_result late U 2001
+expect_result late U-late 2001
+assert_eq "F7: the late duplicate is answered from the outcome" 1 \
+    "$(echo "$PEER_OUT" | grep -c '^RESULT U-late result=2001')"
+read -r USED RES AVAIL TOTAL <<<"$(balance "$IMSI_L")"
+assert_eq "F7: the late duplicate does not charge again" 300 "$USED"
+assert_eq "F7: the late duplicate writes no usage record" 2 \
+    "$(usage_count 'nomscc-late;1')"
+assert_eq "F7: session stays closed" closed "$(session_state 'nomscc-late;1')"
+check_b1 "$IMSI_L"
+
+
+echo ""
+echo "== F8: free service authorization basis =="
+IMSI_F=999000000002007
+FREE_RULE='[{rule_id:"free1",apn:"internet",
+    rating_group:NumberLong(1001),service_identifier:NumberLong(1),
+    unit:"octets",quota_per_grant:NumberLong(5000),
+    validity_time:NumberInt(300),charging_type:"free"}]'
+seed_exec "$IMSI_F" "free;1" plan_free "$FREE_RULE" 100000
+peer_run free "$IMSI_F" "free;1" --requested 5000 \
+    --update-used 200 --terminate-used 100 --expect-groups 1
+expect_result free I 2001
+assert_eq "F8: free service advertises the rule grant" 1 \
+    "$(echo "$PEER_OUT" | grep -c '^RESULT I result=2001 granted=5000 gsu=1')"
+assert_eq "F8: free service carries its validity time" 300 \
+    "$(mongosh_q "var o=db.ocs_gy_request_outcomes.findOne({session_id:'free;1', cc_request_type:1}); print(o ? o.groups[0].validity_time : 'missing');" | tr -d '\r')"
+assert_eq "F8: free service takes no reservation" 0 \
+    "$(mongosh_q "print(db.ocs_reservations.countDocuments({session_id:'free;1'}))" | tr -d '\r')"
+read -r USED RES AVAIL TOTAL <<<"$(balance "$IMSI_F")"
+assert_eq "F8: free usage is never charged" 0 "$USED"
+assert_eq "F8: free usage leaves the balance intact" 100000 "$AVAIL"
+assert_eq "F8: reported usage is recorded, not charged" 300 \
+    "$(usage_used_rg 'free;1' 1001)"
+assert_eq "F8: no free usage record is marked charged" 0 \
+    "$(mongosh_q "print(db.ocs_usage_records.countDocuments({session_id:'free;1', charged:true}))" | tr -d '\r')"
+assert_eq "F8: two usage records (U and T)" 2 "$(usage_count 'free;1')"
+assert_eq "F8: session closed" closed "$(session_state 'free;1')"
+check_b1 "$IMSI_F"
+
+# Identical retransmission of the committed CCR-I replays the free grant.
+peer_run free-replay "$IMSI_F" "free;1" --requested 5000 --skip-terminate \
+    --expect-groups 1
+assert_eq "F8: free retransmission replays the committed grant" 1 \
+    "$(echo "$PEER_OUT" | grep -c '^RESULT I result=2001 granted=5000 gsu=1')"
+assert_eq "F8: free replay writes no extra usage record" 2 \
+    "$(usage_count 'free;1')"
+
+# A missing tariff must never silently become a free service.
+mongosh_q "db.ocs_tariff_plans.deleteMany({plan_id:'plan_free'});" \
+    >/dev/null 2>&1
+peer_run free-missing "$IMSI_F" "free-missing;1" --requested 500 \
+    --expect-initial 5012 --skip-terminate
+assert_eq "F8: missing tariff is refused, never free" 1 \
+    "$(echo "$PEER_OUT" | grep -c '^RESULT I result=5012 ')"
+assert_eq "F8: missing tariff creates no reservation" 0 \
+    "$(mongosh_q "print(db.ocs_reservations.countDocuments({session_id:'free-missing;1'}))" | tr -d '\r')"
+read -r USED RES AVAIL TOTAL <<<"$(balance "$IMSI_F")"
+assert_eq "F8: missing tariff charges nothing" 0 "$USED"
+
+
+# ── 9. changing service sets on the wire ─────────────────────────────
+echo ""
+echo "== reordered, reintroduced and retransmitted service sets =="
+
+IMSI_O=999000000002101
+seed_exec "$IMSI_O" "set-order;1" plan_set_order "$TWO_RULES" 100000
+peer_run order-i "$IMSI_O" "set-order;1" --requested 1000 \
+    --mscc "1001:1:1000:0" --mscc "1002:1:700:0" --skip-terminate \
+    --expect-groups 2
+peer_run order-u "$IMSI_O" "set-order;1" --skip-initial --update-used 0 \
+    --mscc-u "1002:1:700:50" --mscc-u "1001:1:1000:100" \
+    --skip-terminate --expect-groups 2
+expect_result order-u U 2001
+read -r USED RES AVAIL TOTAL <<<"$(balance "$IMSI_O")"
+assert_eq "G1: both services settle in canonical order" 150 "$USED"
+assert_eq "G1: per-service settlement uses its own units" 100 \
+    "$(usage_used_rg 'set-order;1' 1001)"
+assert_eq "G1: the reordered service keeps its own usage" 50 \
+    "$(usage_used_rg 'set-order;1' 1002)"
+assert_eq "G1: both services re-authorized" 1700 "$RES"
+
+echo ""
+echo "== G2: omission, retransmission and reintroduction =="
+IMSI_T=999000000002102
+seed_exec "$IMSI_T" "set-reintro;1" plan_set_reintro "$THREE_RULES" 100000
+peer_run ri-i "$IMSI_T" "set-reintro;1" --requested 1000 \
+    --mscc "1001:1:1000:0" --mscc "1002:1:700:0" --mscc "1003:1:300:0" \
+    --skip-terminate --expect-groups 3
+peer_run ri-u1 "$IMSI_T" "set-reintro;1" --skip-initial --update-used 0 \
+    --mscc-u "1001:1:1000:100" --skip-terminate \
+    --expect-groups 1 --duplicate-update
+expect_result ri-u1 U 2001
+expect_result ri-u1 U-dup 2001
+read -r USED RES AVAIL TOTAL <<<"$(balance "$IMSI_T")"
+assert_eq "G2: one service settled, duplicate replayed once" 100 "$USED"
+assert_eq "G2: omitted services keep their reservations" 2000 "$RES"
+assert_eq "G2: duplicate created no extra usage record" 1 \
+    "$(usage_count 'set-reintro;1')"
+peer_run ri-u2 "$IMSI_T" "set-reintro;1" --skip-initial --start-number 1 \
+    --update-used 0 \
+    --mscc-u "1001:1:1000:100" --mscc-u "1002:1:700:0" --mscc-u "1003:1:300:0" \
+    --skip-terminate --expect-groups 3
+expect_result ri-u2 U 2001
+read -r USED RES AVAIL TOTAL <<<"$(balance "$IMSI_T")"
+assert_eq "G2: reintroduced services settle their own usage" 200 "$USED"
+assert_eq "G2: reintroduced service keeps one reservation" 1 \
+    "$(mongosh_q "print(db.ocs_reservations.countDocuments({session_id:'set-reintro;1', rating_group:NumberLong('1003'), state:'active'}))" | tr -d '\r')"
+assert_eq "G2: all three services re-authorized" 2000 "$RES"
+check_b1 "$IMSI_T"
+
+echo ""
+echo "== G3: conflicting reuse of a committed CCR-U after a set change =="
+IMSI_X2=999000000002103
+seed_exec "$IMSI_X2" "set-conflict;1" plan_set_conflict "$TWO_RULES" 100000
+peer_run sc-i "$IMSI_X2" "set-conflict;1" --requested 1000 \
+    --mscc "1001:1:1000:0" --mscc "1002:1:700:0" --skip-terminate \
+    --expect-groups 2
+peer_run sc-u "$IMSI_X2" "set-conflict;1" --skip-initial --update-used 0 \
+    --mscc-u "1001:1:1000:100" --skip-terminate --expect-groups 1
+expect_result sc-u U 2001
+peer_run sc-bad "$IMSI_X2" "set-conflict;1" --skip-initial --update-used 0 \
+    --mscc-u "1001:1:1000:999" --skip-terminate --expect-update 5012
+read -r USED RES AVAIL TOTAL <<<"$(balance "$IMSI_X2")"
+assert_eq "G3: conflicting reuse charges nothing more" 100 "$USED"
+assert_eq "G3: conflicting reuse keeps both reservations" 1700 "$RES"
+
+# ── 10. Unsigned32 identifier boundaries ─────────────────────────────
+echo ""
+echo "== Unsigned32 identifier boundaries =="
+
+uint32_case() { # name rg suffix
+    local name="$1" rg="$2"
+    local imsi="9990000000022$3" sid="u32-$name;1" plan="plan_u32_$3"
+    local rules
+    rules="[{rule_id:'u32',apn:'internet',rating_group:NumberLong('$rg'),
+        service_identifier:NumberLong(1),unit:'octets',
+        quota_per_grant:NumberLong(600),validity_time:NumberInt(300),
+        charging_type:'data_volume'}]"
+    seed_exec "$imsi" "$sid" "$plan" "$rules" 100000
+    peer_run "u32-$name" "$imsi" "$sid" --requested 600 \
+        --mscc "$rg:1:600:0" --skip-terminate --expect-groups 1
+    assert_eq "U32 $name: CCR-I grants the rule quota" 1 \
+        "$(echo "$PEER_OUT" | grep -cE '^RESULT I result=2001 granted=600 .*groups=1')"
+    assert_eq "U32 $name: identifier is echoed unchanged" 1 \
+        "$(echo "$PEER_OUT" | grep -cE "^GROUP idx=0 rg=$rg si=1 result=2001 granted=600 gsu=1")"
+    assert_eq "U32 $name: reservation stores the exact value" "$rg" \
+        "$(resv_field "$sid" "$rg" 1 rating_group)"
+    assert_eq "U32 $name: service key carries the exact value" 1 \
+        "$(mongosh_q "print(db.ocs_reservations.countDocuments({session_id:'$sid', service_key:/rg:$rg\|/}))" | tr -d '\r')"
+    peer_run "u32-$name-u" "$imsi" "$sid" --skip-initial \
+        --mscc "$rg:1:600:100" --skip-terminate --expect-groups 1
+    expect_result "u32-$name-u" U 2001
+    read -r used res avail total <<<"$(balance "$imsi")"
+    assert_eq "U32 $name: reported usage settled" 100 "$used"
+    assert_eq "U32 $name: quota re-authorized at the same identity" 600 "$res"
+    peer_run "u32-$name-t" "$imsi" "$sid" --skip-initial \
+        --mscc-t "$rg:1:0:100" --terminate-used 100
+    expect_result "u32-$name-t" T 2001
+    read -r used res avail total <<<"$(balance "$imsi")"
+    assert_eq "U32 $name: final usage charged exactly" 200 "$used"
+    assert_eq "U32 $name: reservation closed" 0 "$res"
+    check_b1 "$imsi"
+    check_b2 "$imsi"
+}
+
+uint32_case int32max_plus_one 2147483648 01
+uint32_case uint32max_minus_one 4294967294 02
+uint32_case uint32max 4294967295 03
+
+echo ""
+echo "== high-bit identifiers cannot collide with low ones =="
+IMSI_H=999000000002301
+HIGH_RULES='[{rule_id:"low",apn:"internet",rating_group:NumberLong(1),service_identifier:NumberLong(1),unit:"octets",quota_per_grant:NumberLong(300),charging_type:"data_volume"},
+   {rule_id:"high",apn:"internet",rating_group:NumberLong(2147483649),service_identifier:NumberLong(1),unit:"octets",quota_per_grant:NumberLong(400),charging_type:"data_volume"}]'
+seed_exec "$IMSI_H" "u32-collide;1" plan_u32_collide "$HIGH_RULES" 100000
+peer_run u32-collide "$IMSI_H" "u32-collide;1" --requested 700 \
+    --mscc "1:1:300:0" --mscc "2147483649:1:400:0" --skip-terminate \
+    --expect-groups 2
+assert_eq "H1: the low identifier keeps its own grant" 1 \
+    "$(echo "$PEER_OUT" | grep -cE '^GROUP idx=[01] rg=1 si=1 result=2001 granted=300 gsu=1')"
+assert_eq "H1: the high identifier keeps its own grant" 1 \
+    "$(echo "$PEER_OUT" | grep -cE '^GROUP idx=[01] rg=2147483649 si=1 result=2001 granted=400 gsu=1')"
+assert_eq "H1: two distinct service keys, no collision" 2 \
+    "$(mongosh_q "print(db.ocs_reservations.countDocuments({session_id:'u32-collide;1'}))" | tr -d '\r')"
+assert_eq "H1: reserved total equals both grants" 700 "$(resv_sum 'u32-collide;1')"
+check_b1 "$IMSI_H"
+
+echo ""
+echo "== absent identifiers remain distinct from explicit zero =="
+IMSI_AB=999000000002302
+seed_exec "$IMSI_AB" "u32-absent;1" plan_u32_absent "$GENERIC_RULE" 100000
+peer_run u32-absent "$IMSI_AB" "u32-absent;1" --requested 500 \
+    --mscc "x:x:500:0" --skip-terminate --expect-groups 1
+expect_result u32-absent I 2001
+assert_eq "A1: absent identifiers match the generic rule" 500 \
+    "$(resv_sum 'u32-absent;1')"
+assert_eq "A1: the key records both identifiers as absent" \
+    "apn:696e7465726e6574|rg:x0|si:x0" \
+    "$(resv_field 'u32-absent;1' 0 0 service_key)"
+peer_run u32-zero "$IMSI_AB" "u32-absent;1" --requested 500 \
+    --mscc "0:1:500:0" --expect-initial 5012 --skip-terminate \
+    --expect-groups 1
+assert_eq "A2: explicit zero Rating-Group is refused" 1 \
+    "$(echo "$PEER_OUT" | grep -c '^RESULT I result=5012 ')"
+assert_eq "A2: the refusal creates no extra reservation" 1 \
+    "$(mongosh_q "print(db.ocs_reservations.countDocuments({session_id:'u32-absent;1'}))" | tr -d '\r')"
+
+echo ""
+echo "== invalid configuration never becomes a silent default =="
+IMSI_CFG=999000000002303
+for pair in "negative:-1:2147483649" "overflow:4294967296:4294967295"; do
+    label="$(echo "$pair" | cut -d: -f1)"
+    rg_cfg="$(echo "$pair" | cut -d: -f2)"
+    rg_req="$(echo "$pair" | cut -d: -f3)"
+    seed_exec "$IMSI_CFG" "u32-cfg-$label;1" "plan_cfg_$label" \
+        "[{rule_id:'bad',apn:'internet',rating_group:NumberLong($rg_cfg),
+           service_identifier:NumberLong(1),unit:'octets',
+           quota_per_grant:NumberLong(500),charging_type:'data_volume'}]" \
+        100000
+    peer_run "u32-cfg-$label" "$IMSI_CFG" "u32-cfg-$label;1" \
+        --requested 500 --mscc "$rg_req:1:500:0" \
+        --expect-initial 5012 --skip-terminate --expect-groups 1
+    assert_eq "C-$label: invalid configuration is refused" 1 \
+        "$(echo "$PEER_OUT" | grep -c '^RESULT I result=5012 ')"
+    read -r used res avail total <<<"$(balance "$IMSI_CFG")"
+    assert_eq "C-$label: refusal mutates nothing" "0 0 100000" "$used $res $avail"
+done
+
+# ── 11. historical reservations without service keys ─────────────────
+echo ""
+echo "== historical reservation compatibility =="
+
+IMSI_HIST=999000000002401
+seed_exec "$IMSI_HIST" "hist;1" plan_hist "$TWO_RULES" 100000
+mongosh_q "
+    db.ocs_sessions.insertOne({session_id:'hist;1', imsi:'$IMSI_HIST',
+        apn:'internet', state:'active', interface_type:'gy',
+        cc_request_number:NumberInt(0), granted_total:NumberLong(1000),
+        used_total:NumberLong(0), rating_group:NumberLong(1001),
+        service_identifier:NumberLong(1), started_at:'2026-01-01T00:00:00Z',
+        last_update_at:'2026-01-01T00:00:00Z'});
+    db.ocs_reservations.insertOne({session_id:'hist;1', imsi:'$IMSI_HIST',
+        apn:'internet', charging_type:'data_volume',
+        grant_cc_request_type:'INITIAL',
+        grant_cc_request_number:NumberInt(0),
+        reserved_octets:NumberLong(1000), used_octets:NumberLong(0),
+        released_octets:NumberLong(0), overuse_octets:NumberLong(0),
+        granted_octets:NumberLong(1000), result_code:NumberInt(2001),
+        validity_time:NumberInt(300), final_unit:false,
+        final_unit_action:NumberInt(0), rating_group:NumberLong(1001),
+        service_identifier:NumberLong(1), tariff_rule_id:'r1',
+        state:'active', created_at:'2026-01-01T00:00:00Z',
+        updated_at:'2026-01-01T00:00:00Z'});
+    db.ocs_balances.updateOne({imsi:'$IMSI_HIST'},
+        {\$inc:{data_available:NumberLong(-1000),
+                data_reserved:NumberLong(1000)}});
+" >/dev/null 2>&1
+peer_run hist-u "$IMSI_HIST" "hist;1" --skip-initial \
+    --mscc "1001:1:1000:300" --skip-terminate --expect-groups 1
+expect_result hist-u U 2001
+read -r USED RES AVAIL TOTAL <<<"$(balance "$IMSI_HIST")"
+assert_eq "H2: usage settled through the legacy exact match" 300 "$USED"
+assert_eq "H2: the legacy row was settled by its _id" settled \
+    "$(mongosh_q "var r=db.ocs_reservations.find({session_id:'hist;1'}).sort({created_at:1}).limit(1).toArray(); print(r.length ? r[0].state : 'missing');" | tr -d '\r')"
+check_b1 "$IMSI_HIST"
+
+IMSI_AMB=999000000002402
+seed_exec "$IMSI_AMB" "hist-amb;1" plan_hist_amb "$TWO_RULES" 100000
+mongosh_q "
+    db.ocs_sessions.insertOne({session_id:'hist-amb;1', imsi:'$IMSI_AMB',
+        apn:'internet', state:'active', interface_type:'gy',
+        cc_request_number:NumberInt(0), granted_total:NumberLong(1000),
+        used_total:NumberLong(0), rating_group:NumberLong(1001),
+        service_identifier:NumberLong(1), started_at:'2026-01-01T00:00:00Z',
+        last_update_at:'2026-01-01T00:00:00Z'});
+    for (var i = 0; i < 2; i++) {
+        db.ocs_reservations.insertOne({session_id:'hist-amb;1',
+            imsi:'$IMSI_AMB', apn:'internet', charging_type:'data_volume',
+            grant_cc_request_type:'INITIAL',
+            grant_cc_request_number:NumberInt(i),
+            reserved_octets:NumberLong(500), used_octets:NumberLong(0),
+            granted_octets:NumberLong(500), result_code:NumberInt(2001),
+            validity_time:NumberInt(300), final_unit:false,
+            final_unit_action:NumberInt(0), rating_group:NumberLong(1001),
+            service_identifier:NumberLong(1), tariff_rule_id:'r1',
+            state:'active', created_at:'2026-01-01T00:00:0' + i + 'Z',
+            updated_at:'2026-01-01T00:00:0' + i + 'Z'});
+    }
+    db.ocs_balances.updateOne({imsi:'$IMSI_AMB'},
+        {\$inc:{data_available:NumberLong(-1000),
+                data_reserved:NumberLong(1000)}});
+" >/dev/null 2>&1
+peer_run hist-amb "$IMSI_AMB" "hist-amb;1" --skip-initial \
+    --mscc "1001:1:1000:300" --skip-terminate --expect-update 5012 \
+    --expect-groups 1
+read -r USED RES AVAIL TOTAL <<<"$(balance "$IMSI_AMB")"
+assert_eq "H3: ambiguous legacy history is not charged" 0 "$USED"
+assert_eq "H3: ambiguous legacy reservations are untouched" 1000 "$RES"
+check_b1 "$IMSI_AMB"
 
 echo ""
 echo "diameter gy: passed=$PASS failed=$FAIL"

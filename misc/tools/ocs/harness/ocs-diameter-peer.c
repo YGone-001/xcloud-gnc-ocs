@@ -27,6 +27,7 @@
 
 #define MAX_UPDATES 16
 #define MAX_MSCC 16
+#define MAX_MSCC_LISTS 8
 #define SEND_TIMEOUT_SEC 30
 
 typedef struct {
@@ -78,6 +79,17 @@ typedef struct {
     int omit_service_identifier;
     mscc_spec_t mscc[MAX_MSCC];
     int mscc_count;
+    mscc_spec_t mscc_u[MAX_MSCC_LISTS][MAX_MSCC];
+    int mscc_u_count[MAX_MSCC_LISTS];
+    int mscc_u_lists;
+    mscc_spec_t mscc_t[MAX_MSCC];
+    int mscc_t_count;
+    int no_mscc;
+    int no_mscc_u;
+    int no_mscc_t;
+    int replay_update_after_terminate;
+    int start_number;
+    int start_number_set;
     int expect_groups;
 } opts_t;
 
@@ -328,7 +340,8 @@ static void answer_cb(void *data, struct msg **msg)
 }
 
 static int send_ccr(const char *step, int type, int number, uint64_t value,
-        enum used_form form, uint32_t expect)
+        enum used_form form, uint32_t expect,
+        const mscc_spec_t *specs, int spec_count, int no_mscc)
 {
     struct msg *msg = NULL;
     struct msg_hdr *mh = NULL;
@@ -394,17 +407,48 @@ static int send_ccr(const char *step, int type, int number, uint64_t value,
         return -1;
     }
 
-    {
-        int groups = opt.mscc_count > 0 ? opt.mscc_count : 1;
+    if (no_mscc) {
+        /*
+         * Session-level request: the unit AVPs live directly in the CCR and
+         * no Multiple-Services-Credit-Control group is emitted.
+         */
+        struct avp *unit = NULL;
+
+        if (fd_msg_avp_new(dict_avp(type == 1 ? "Requested-Service-Unit" :
+                        "Used-Service-Unit"), 0, &unit) != 0) {
+            fprintf(stderr, "%s: cannot build message-level unit\n", step);
+            fd_msg_free(msg);
+            return -1;
+        }
+        if (type == 1) {
+            if (avp_add_u64(NULL, unit, "CC-Total-Octets",
+                        opt.requested) != 0) {
+                fprintf(stderr, "%s: cannot add requested octets\n", step);
+                fd_msg_free(msg);
+                return -1;
+            }
+        } else if (used_unit_add(unit, value, form) != 0) {
+            fprintf(stderr, "%s: cannot add used units\n", step);
+            fd_msg_free(msg);
+            return -1;
+        }
+        if (fd_msg_avp_add(msg, MSG_BRW_LAST_CHILD, unit) != 0) {
+            fprintf(stderr, "%s: cannot attach message-level unit\n", step);
+            fd_msg_free(msg);
+            return -1;
+        }
+    } else {
+        int groups = spec_count > 0 ? spec_count : 1;
         int g;
 
         for (g = 0; g < groups; g++) {
             mscc_spec_t spec;
             struct avp *mscc = NULL, *unit = NULL;
 
-            if (opt.mscc_count > 0) {
-                spec = opt.mscc[g];
+            if (spec_count > 0) {
+                spec = specs[g];
             } else {
+                memset(&spec, 0, sizeof(spec));
                 spec.rg_present = !opt.omit_rating_group;
                 spec.rg = opt.rating_group;
                 spec.si_present = !opt.omit_service_identifier;
@@ -585,6 +629,48 @@ static uint64_t parse_u64(const char *s, const char *what)
     return (uint64_t)v;
 }
 
+/* Parse "rg:si:requested:used"; "x" means the identifier is absent. */
+static void parse_mscc_spec(const char *arg, mscc_spec_t *m)
+{
+    char *copy = strdup(arg);
+    char *parts[4] = { NULL, NULL, NULL, NULL };
+    char *p = copy;
+    int n = 0;
+
+    if (!copy) {
+        fprintf(stderr, "out of memory\n");
+        exit(64);
+    }
+    memset(m, 0, sizeof(*m));
+    while (n < 4) {
+        parts[n++] = p;
+        p = strchr(p, ':');
+        if (!p)
+            break;
+        *p++ = 0;
+    }
+    if (n != 4) {
+        fprintf(stderr, "invalid mscc spec '%s'\n", arg);
+        free(copy);
+        exit(64);
+    }
+    if (!strcmp(parts[0], "x"))
+        m->rg_present = 0;
+    else {
+        m->rg_present = 1;
+        m->rg = (uint32_t)parse_u64(parts[0], "mscc rg");
+    }
+    if (!strcmp(parts[1], "x"))
+        m->si_present = 0;
+    else {
+        m->si_present = 1;
+        m->si = (uint32_t)parse_u64(parts[1], "mscc si");
+    }
+    m->requested = parse_u64(parts[2], "mscc requested");
+    m->used = parse_u64(parts[3], "mscc used");
+    free(copy);
+}
+
 static void usage(const char *argv0)
 {
     fprintf(stderr,
@@ -593,7 +679,11 @@ static void usage(const char *argv0)
         "          [--update-used N]... [--terminate-used N]\n"
         "          [--used-form total|input|output|both|total+input]\n"
         "          [--duplicate-update] [--duplicate-terminate]\n"
-        "          [--skip-initial] [--debug]\n", argv0);
+        "          [--skip-initial] [--debug]\n"
+        "          [--mscc rg:si:requested:used]... [--mscc-u ...]...\n"
+        "          [--mscc-t ...]... [--mscc-u-list]\n"
+        "          [--no-mscc] [--no-mscc-u] [--no-mscc-t]\n"
+        "          [--start-number N] [--replay-update-after-terminate]\n", argv0);
 }
 
 int main(int argc, char **argv)
@@ -612,12 +702,20 @@ int main(int argc, char **argv)
         { "terminate-form",  required_argument, NULL, 'F' },
         { "duplicate-update",  no_argument, NULL, 'U' },
         { "duplicate-terminate", no_argument, NULL, 'T' },
+        { "replay-update-after-terminate", no_argument, NULL, 1005 },
+        { "start-number",    required_argument, NULL, 1007 },
         { "skip-initial",    no_argument, NULL, 'S' },
         { "skip-terminate",  no_argument, NULL, 'X' },
         { "expect-initial",  required_argument, NULL, 'I' },
         { "expect-update",   required_argument, NULL, 'P' },
         { "expect-terminate", required_argument, NULL, 'Q' },
         { "mscc",            required_argument, NULL, 'M' },
+        { "mscc-u",          required_argument, NULL, 1000 },
+        { "mscc-t",          required_argument, NULL, 1001 },
+        { "no-mscc",         no_argument,       NULL, 1002 },
+        { "no-mscc-u",       no_argument,       NULL, 1003 },
+        { "no-mscc-t",       no_argument,       NULL, 1004 },
+        { "mscc-u-list",     no_argument,       NULL, 1006 },
         { "expect-groups",   required_argument, NULL, 'K' },
         { "rating-group",    required_argument, NULL, 'g' },
         { "service-identifier", required_argument, NULL, 'n' },
@@ -631,6 +729,11 @@ int main(int argc, char **argv)
     int rc = 0;
     int number = 0;
     int i;
+    int last_u_number = -1;
+    uint64_t last_u_value = 0;
+    const mscc_spec_t *last_u_specs = NULL;
+    int last_u_count = 0;
+    int last_u_no_mscc = 0;
 
     memset(&opt, 0, sizeof(opt));
     opt.apn = "internet";
@@ -724,49 +827,51 @@ int main(int argc, char **argv)
         case 'G': opt.omit_rating_group = 1; break;
         case 'N': opt.omit_service_identifier = 1; break;
         case 'M': {
-            /* rg:si:requested:used — "x" means the identifier is absent. */
-            char *copy = strdup(optarg);
-            char *parts[4] = { NULL, NULL, NULL, NULL };
-            char *p = copy;
-            int n = 0;
-
-            if (!copy) {
-                fprintf(stderr, "out of memory\n");
+            if (opt.mscc_count >= MAX_MSCC) {
+                fprintf(stderr, "too many --mscc groups\n");
                 return 64;
             }
-            while (n < 4) {
-                parts[n++] = p;
-                p = strchr(p, ':');
-                if (!p)
-                    break;
-                *p++ = 0;
-            }
-            if (n != 4 || opt.mscc_count >= MAX_MSCC) {
-                fprintf(stderr, "invalid --mscc '%s'\n", optarg);
-                free(copy);
-                return 64;
-            }
-            {
-                mscc_spec_t *m = &opt.mscc[opt.mscc_count++];
-
-                if (!strcmp(parts[0], "x")) {
-                    m->rg_present = 0;
-                } else {
-                    m->rg_present = 1;
-                    m->rg = (uint32_t)parse_u64(parts[0], "mscc rg");
-                }
-                if (!strcmp(parts[1], "x")) {
-                    m->si_present = 0;
-                } else {
-                    m->si_present = 1;
-                    m->si = (uint32_t)parse_u64(parts[1], "mscc si");
-                }
-                m->requested = parse_u64(parts[2], "mscc requested");
-                m->used = parse_u64(parts[3], "mscc used");
-            }
-            free(copy);
+            parse_mscc_spec(optarg, &opt.mscc[opt.mscc_count++]);
             break;
         }
+        case 1000: {
+            /* Appends a group to the current CCR-U service set. */
+            int list = opt.mscc_u_lists > 0 ? opt.mscc_u_lists - 1 : 0;
+
+            if (opt.mscc_u_lists == 0)
+                opt.mscc_u_lists = 1;
+            if (opt.mscc_u_count[list] >= MAX_MSCC) {
+                fprintf(stderr, "too many --mscc-u groups\n");
+                return 64;
+            }
+            parse_mscc_spec(optarg, &opt.mscc_u[list]
+                    [opt.mscc_u_count[list]++]);
+            break;
+        }
+        case 1006: {
+            /* Starts the service set of the next CCR-U in this lifecycle. */
+            if (opt.mscc_u_lists >= MAX_MSCC_LISTS) {
+                fprintf(stderr, "too many --mscc-u lists\n");
+                return 64;
+            }
+            opt.mscc_u_lists++;
+            break;
+        }
+        case 1001:
+            if (opt.mscc_t_count >= MAX_MSCC) {
+                fprintf(stderr, "too many --mscc-t groups\n");
+                return 64;
+            }
+            parse_mscc_spec(optarg, &opt.mscc_t[opt.mscc_t_count++]);
+            break;
+        case 1002: opt.no_mscc = 1; break;
+        case 1003: opt.no_mscc_u = 1; break;
+        case 1004: opt.no_mscc_t = 1; break;
+        case 1005: opt.replay_update_after_terminate = 1; break;
+        case 1007:
+            opt.start_number = (int)parse_u64(optarg, "start-number");
+            opt.start_number_set = 1;
+            break;
         case 'K': opt.expect_groups = (int)parse_u64(optarg,
                           "expect-groups"); break;
         case 'd': opt.debug = 1; break;
@@ -780,6 +885,9 @@ int main(int argc, char **argv)
         usage(argv[0]);
         return 64;
     }
+
+    if (opt.start_number_set)
+        number = opt.start_number;
 
     expected_ocs_id = opt.ocs_id;
 
@@ -827,7 +935,9 @@ int main(int argc, char **argv)
     fflush(stdout);
 
     if (!opt.skip_initial) {
-        rc |= send_ccr("I", 1, number++, 0, opt.form, opt.expect_initial);
+        rc |= send_ccr("I", 1, number++, 0, opt.form, opt.expect_initial,
+                opt.mscc_count > 0 ? opt.mscc : NULL, opt.mscc_count,
+                opt.no_mscc);
         if (rc != 0) {
             fprintf(stderr, "CCR-I failed; not continuing the lifecycle\n");
             goto done;
@@ -838,7 +948,9 @@ int main(int argc, char **argv)
      * CCR-U, using the per-group used units from the --mscc specs. */
     if (opt.mscc_count > 0 && opt.update_count == 0 && opt.skip_initial &&
         opt.skip_terminate) {
-        int r = send_ccr("U", 2, number++, 0, opt.form, opt.expect_update);
+        int r = send_ccr("U", 2, number++, 0, opt.form, opt.expect_update,
+                opt.mscc, opt.mscc_count,
+                opt.no_mscc_u || (opt.no_mscc && opt.mscc_u_lists == 0));
 
         rc |= r;
         if (r != 0) {
@@ -848,8 +960,31 @@ int main(int argc, char **argv)
     }
 
     for (i = 0; i < opt.update_count; i++) {
-        int r = send_ccr("U", 2, number++, opt.updates[i], opt.form,
-                opt.expect_update);
+        /* Each CCR-U may carry its own service set; the last list is reused. */
+        const mscc_spec_t *specs = NULL;
+        int count = 0;
+        int list = -1;
+        int r;
+
+        if (opt.mscc_u_lists > 0)
+            list = i < opt.mscc_u_lists ? i : opt.mscc_u_lists - 1;
+        if (list >= 0) {
+            specs = opt.mscc_u[list];
+            count = opt.mscc_u_count[list];
+        } else if (opt.mscc_count > 0) {
+            specs = opt.mscc;
+            count = opt.mscc_count;
+        }
+
+        r = send_ccr("U", 2, number++, opt.updates[i], opt.form,
+                opt.expect_update, specs, count,
+                opt.no_mscc_u || (opt.no_mscc && list < 0));
+
+        last_u_number = number - 1;
+        last_u_value = opt.updates[i];
+        last_u_specs = specs;
+        last_u_count = count;
+        last_u_no_mscc = opt.no_mscc_u || (opt.no_mscc && list < 0);
 
         rc |= r;
         if (r != 0) {
@@ -858,7 +993,8 @@ int main(int argc, char **argv)
         }
         if (opt.duplicate_update) {
             r = send_ccr("U-dup", 2, number - 1, opt.updates[i], opt.form,
-                    opt.expect_update);
+                    opt.expect_update, specs, count,
+                    opt.no_mscc_u || (opt.no_mscc && list < 0));
             rc |= r;
             if (r != 0)
                 goto done;
@@ -868,14 +1004,29 @@ int main(int argc, char **argv)
     if (!opt.skip_terminate) {
         enum used_form tform = opt.terminate_form_set
                 ? opt.terminate_form : opt.form;
+        const mscc_spec_t *specs = opt.mscc_t_count > 0 ? opt.mscc_t :
+                (opt.mscc_count > 0 ? opt.mscc : NULL);
+        int count = opt.mscc_t_count > 0 ? opt.mscc_t_count : opt.mscc_count;
+        int no = opt.no_mscc_t ||
+                (opt.no_mscc && opt.mscc_t_count == 0);
 
         rc |= send_ccr("T", 3, number++, opt.terminate_used, tform,
-                opt.expect_terminate);
+                opt.expect_terminate, specs, count, no);
         if (opt.duplicate_terminate) {
             rc |= send_ccr("T-dup", 3, number - 1, opt.terminate_used,
-                    tform, opt.expect_terminate);
+                    tform, opt.expect_terminate, specs, count, no);
         }
     }
+
+    /*
+     * Delayed duplicate of an already committed CCR-U, sent after the session
+     * has been closed: it must replay the committed answer instead of being
+     * refused by the active-session gate.
+     */
+    if (opt.replay_update_after_terminate && last_u_number >= 0)
+        rc |= send_ccr("U-late", 2, last_u_number, last_u_value, opt.form,
+                opt.expect_update, last_u_specs, last_u_count,
+                last_u_no_mscc);
 
 done:
     fd_core_shutdown();
