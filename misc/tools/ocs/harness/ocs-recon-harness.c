@@ -1213,6 +1213,45 @@ static void scenario_grant_policy(int64_t plan_quota, int64_t plan_validity,
     fflush(stdout);
 }
 
+static void scenario_gy_sweep(const char *imsi, const char *session)
+{
+    int settled = 0, failed = 0;
+    int rc = ocs_db_settle_all_session_reservations(imsi, session,
+            &settled, &failed);
+
+    printf("SWEEP rc=%d settled=%d failed=%d\n", rc, settled, failed);
+    fflush(stdout);
+}
+
+static void scenario_gy_alloc(const char *imsi, const char *session,
+        const char *apn, uint32_t rg, uint32_t si, int64_t grant,
+        const char *hook)
+{
+    int64_t before = 0, after = 0, reserved = 0;
+    int rc;
+
+    if (hook && hook[0]) {
+        blocking_point = hook;
+        ocs_db_set_test_hook(blocking_hook);
+    }
+    rc = ocs_db_reserve_quota_service(session, imsi, apn,
+            rg, rg > 0, si, si > 0, "INITIAL", 0,
+            grant, 2001, 300, 0, 0, &before, &after,
+            "alloc-rule", &reserved);
+    printf("ALLOC rc=%d granted=%lld before=%lld after=%lld\n",
+            rc, (long long)reserved, (long long)before, (long long)after);
+    fflush(stdout);
+}
+
+static void scenario_gy_alloc_recover(const char *imsi)
+{
+    int n = ocs_db_gy_recover_allocations(
+            imsi && imsi[0] ? imsi : NULL);
+
+    printf("RECOVER driven=%d\n", n);
+    fflush(stdout);
+}
+
 static void scenario_reserve_service(const char *imsi, const char *session,
         const char *apn, uint32_t rg, uint32_t si, int64_t grant)
 {
@@ -1436,6 +1475,9 @@ int main(int argc, char **argv)
                !strcmp(scenario, "service-identity") ||
                !strcmp(scenario, "grant-policy") ||
                !strcmp(scenario, "reserve-service") ||
+               !strcmp(scenario, "gy-alloc") ||
+               !strcmp(scenario, "gy-alloc-recover") ||
+               !strcmp(scenario, "gy-sweep") ||
                !strcmp(scenario, "find-service") ||
                !strcmp(scenario, "service-ids") ||
                !strcmp(scenario, "gy-exec-multi") ||
@@ -1540,6 +1582,19 @@ int main(int argc, char **argv)
                     argc > 5 ? atoi(argv[5]) : 0,
                     argc > 6 ? strtoll(argv[6], NULL, 10) : 0,
                     argc > 7 ? atoi(argv[7]) : 0);
+        } else if (!strcmp(scenario, "gy-alloc")) {
+            scenario_gy_alloc(argc > 2 ? argv[2] : "999000000000991",
+                    argc > 3 ? argv[3] : "alloc;1",
+                    argc > 4 ? argv[4] : "internet",
+                    argc > 5 ? (uint32_t)strtoul(argv[5], NULL, 10) : 1001,
+                    argc > 6 ? (uint32_t)strtoul(argv[6], NULL, 10) : 1,
+                    argc > 7 ? strtoll(argv[7], NULL, 10) : 100,
+                    argc > 8 ? argv[8] : NULL);
+        } else if (!strcmp(scenario, "gy-sweep")) {
+            scenario_gy_sweep(argc > 2 ? argv[2] : "999000000000992",
+                    argc > 3 ? argv[3] : "sweep;1");
+        } else if (!strcmp(scenario, "gy-alloc-recover")) {
+            scenario_gy_alloc_recover(argc > 2 ? argv[2] : NULL);
         } else if (!strcmp(scenario, "reserve-service")) {
             scenario_reserve_service(argc > 2 ? argv[2] : "999000000000991",
                     argc > 3 ? argv[3] : "svc;1",

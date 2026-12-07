@@ -246,6 +246,29 @@ settle "$IMSI" "$SID" 500 > "$WORKR/b6.out" 2>&1
 eq "$(balance_of "$IMSI")" "$BEFORE" "B6: a late worker cannot reapply the mutation"
 eq "$(archive_field "$IMSI" "$RID" debit_octets)" 100 "B6: the historical debit is unchanged"
 
+
+echo ""
+echo "== B7: a fence re-installed after retirement is retired again =="
+# Reproduces the documented claim/retirement race deterministically: the
+# archive lookup sees nothing (archive removed), the fence is re-installed for
+# an operation that is already terminal. Admission must not leave hot state.
+IMSI=999000000003105
+SID="retire-race;1"
+seed_case "$IMSI" "$SID" 1000
+RID="$(resv_id "$SID")"
+settle "$IMSI" "$SID" 100 > /dev/null 2>&1
+eq "$(fence_count "$IMSI")" 0 "B7: baseline has no hot fence"
+eq "$(archive_count "$IMSI")" 1 "B7: baseline archive present"
+m "db.ocs_gy_operation_archive.deleteMany({imsi:'$IMSI'});" >/dev/null 2>&1
+m "var f={}; f['$RID']=NumberLong(99);
+   db.ocs_balances.updateOne({imsi:'$IMSI'}, {\$set:{gy_fence:f}});" >/dev/null 2>&1
+eq "$(fence_count "$IMSI")" 1 "B7: fence re-installed for a terminal operation"
+OUT="$(admit "$IMSI" "$RID")"
+eq "$(echo "$OUT" | grep -c 'state=already-applied')" 1 \
+    "B7: the terminal operation is answered as already applied"
+eq "$(fence_count "$IMSI")" 0 "B7: the reinstalled fence was retired"
+eq "$(archive_count "$IMSI")" 1 "B7: historical evidence restored, not lost"
+eq "$(balance_of "$IMSI")" "100 0 99900" "B7: no financial effect"
 echo ""
 echo "fence retirement: passed=$PASS failed=$FAIL"
 [ "$FAIL" = "0" ] || exit 1
