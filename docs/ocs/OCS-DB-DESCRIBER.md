@@ -1377,3 +1377,33 @@ OCS 自 2026-12 起在所有 Gy 文档中按无符号 32 位处理，并显式�
 无 MSCC 的会话级请求使用 `(APN, RG 缺失, SI 缺失)` 的身份，既不读取也不合成 RG/SI；
 用量来自报文级 Requested-/Used-Service-Unit，并与其他请求共用同一结算与 outcome 引擎。
 
+
+
+### ocs_gy_operation_archive
+
+已退休财务操作的**无损历史证据**。gy_fence / gy_receipts 是热态（只保留在途操作），
+终态操作在收据退役后由 gy_retire_locked 先写入本集合，再从余额文档删除栅栏键。
+
+| 字段 | BSON 类型 | 含义 |
+|---|---|---|
+| `_id` | string | 操作身份 = 预留 `_id` 的十六进制（唯一） |
+| `imsi` | string | 订阅者 |
+| `operation_id` / `reservation_id` | string | 同上，便于按语义查询 |
+| `session_id` / `apn` / `service_key` | string | 操作归属 |
+| `kind` | string | `settle` / `release` |
+| `fence` | int64 | 退休前余额文档中的栅栏号 |
+| `terminal_state` | string | `settled` / `released` |
+| `used_octets`, `debit_octets`, `released_octets` | int64 | 该操作的精确财务结果 |
+| `protocol` | int32 | 变更协议版本（3） |
+| `archived_at` | string | 首次归档时间（$setOnInsert，不覆盖） |
+| `last_retire_attempt_at` | string | 最近一次退休尝试（幂等重试） |
+
+约束与运维：
+
+```text
+1. _id 唯一（MongoDB 默认索引）；按 imsi 查询建议建立 {imsi:1, archived_at:1} 索引
+2. 写入使用 upsert + $setOnInsert，重复退休不会改写历史结果
+3. 归档先于热态删除；归档失败绝不删除 fence（宁可保留热态）
+4. 准入查询到归档身份直接返回 ALREADY_SETTLED，禁止重建热态
+5. 本集合只增不删；生产删除/归档策略未授权，需要单独批准
+```
