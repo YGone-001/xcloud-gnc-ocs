@@ -84,17 +84,19 @@ jobs:
           mongod --version
           mongosh --version
 
-      - name: Build
-        run: ./compile.sh
+      # Isolation: the production startup tree (install/) is never written in
+      # CI. compile-isolated.sh builds build-isolated/ and install-isolated/,
+      # including the harnesses and the synthetic peer, and the test suites
+      # resolve their binaries from that tree.
+      - name: Build (isolated prefix)
+        run: ./compile-isolated.sh
 
-      - name: Build charging integrity harness
-        run: ninja -C build src/ocs/ocs-charging-harness
-
-      - name: Build reconciliation harness
-        run: ninja -C build src/ocs/ocs-recon-harness
-
-      - name: Build synthetic Diameter peer (test-only, not installed)
-        run: ninja -C build src/ocs/ocs-diameter-peer
+      - name: Verify isolated binaries
+        run: |
+          test -x build-isolated/src/ocs/ocs-charging-harness
+          test -x build-isolated/src/ocs/ocs-recon-harness
+          test -x build-isolated/src/ocs/ocs-diameter-peer
+          test -x install-isolated/bin/ocsd
 
       - name: Charging integrity suite (isolated disposable MongoDB)
         run: ./misc/tools/ocs/test-charging-integrity.sh
@@ -149,6 +151,12 @@ jobs:
       - name: Gy multi-service execution, recovery and replay
         run: ./misc/tools/ocs/run-recon-isolated.sh misc/tools/ocs/test-gy-multi-exec.sh
 
+      - name: Gy fence admission capacity (cross-process)
+        run: ./misc/tools/ocs/run-recon-isolated.sh misc/tools/ocs/test-gy-fence-capacity.sh
+
+      - name: Gy operation retirement and historical evidence
+        run: ./misc/tools/ocs/run-recon-isolated.sh misc/tools/ocs/test-gy-fence-retirement.sh
+
       - name: Diameter Gy integration (transport, lifecycle, 64-bit matrix)
         run: ./misc/tools/ocs/test-diameter-gy.sh
 
@@ -168,4 +176,4 @@ jobs:
       - name: Show build metadata
         if: always()
         run: |
-          ./build/src/ocs/ocsd -v || true
+          ./install-isolated/bin/ocsd -v || true
