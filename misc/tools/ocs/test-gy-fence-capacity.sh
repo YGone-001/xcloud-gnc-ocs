@@ -116,7 +116,9 @@ assert_one "$(count_refused same)" 0 "A1: the other processes adopted it"
 assert_one "$(fence_count "$IMSI")" 1 "A1: one identity occupies one slot"
 fences="$(grep -h '^ADMIT rc=0' "$WORKF"/same*.out | sed 's/.*fence=\([0-9]*\).*/\1/' | sort -u)"
 assert_one "$(echo "$fences" | wc -l | tr -d ' ')" 1 "A1: every process observed the same fence"
-assert_one "$(echo "$fences" | head -1)" 1 "A1: the adopted fence is the installed one"
+assert_one "$(echo "$fences" | head -1)" \
+    "$(m "var b=db.ocs_balances.findOne({imsi:'$IMSI'}); var f=b.gy_fence||{}; var k=Object.keys(f)[0]; print(String(f[k]));")" \
+    "A1: the adopted fence is the installed one"
 
 echo ""
 echo "== A2: distinct identities below capacity =="
@@ -132,19 +134,19 @@ echo ""
 echo "== A3: final-slot contention at the exact capacity =="
 IMSI=999000000003003
 seed "$IMSI"
-seed_ledger "$IMSI" 65534
-assert_one "$(fence_count "$IMSI")" 65534 "A3: ledger pre-seeded below the limit"
+seed_ledger "$IMSI" 1022
+assert_one "$(fence_count "$IMSI")" 1022 "A3: ledger pre-seeded below the limit"
 race "$IMSI" "last" 4
 assert_one "$(count_installed last)" 2 "A3: only the two remaining slots are granted"
 assert_one "$(count_refused last)" 2 "A3: the extra processes are refused"
-assert_one "$(fence_count "$IMSI")" 65536 "A3: the configured limit is never exceeded"
+assert_one "$(fence_count "$IMSI")" 1024 "A3: the admission limit is never exceeded"
 assert_one "$(m "print(db.ocs_balances.findOne({imsi:'$IMSI'}).gy_fence ? 1 : 0)")" 1 "A3: the ledger document is still readable"
 
 echo ""
 echo "== A4: exhaustion does not block recovery of an existing claim =="
 EXISTING="$(grep -l 'installed=1' "$WORKF"/last*.out | head -1 | sed 's/.*last\([0-9]*\)\.out/\1/')"
 assert_one "$(admit "$IMSI" "last$EXISTING" | grep -c 'installed=0')" 1 "A4: the existing claim is adopted while full"
-assert_one "$(fence_count "$IMSI")" 65536 "A4: adoption allocates no new capacity"
+assert_one "$(fence_count "$IMSI")" 1024 "A4: adoption allocates no new capacity"
 
 echo ""
 echo "== A5: new admission is refused at capacity =="
@@ -153,7 +155,7 @@ assert_one "$?" 3 "A5: the new claim is refused"
 grep -q 'state=refused' "$WORKF/extra.out" \
     && pass "A5: refusal is explicit" \
     || fail "A5: refusal is not explicit"
-assert_one "$(fence_count "$IMSI")" 65536 "A5: refusal adds no entry"
+assert_one "$(fence_count "$IMSI")" 1024 "A5: refusal adds no entry"
 assert_one "$(balance_state "$IMSI")" "0 0 100000" "A5: refusal mutates no balance field"
 assert_one "$(m "print(db.ocs_usage_records.countDocuments({imsi:'$IMSI'}) + db.ocs_gy_request_outcomes.countDocuments({imsi:'$IMSI'}))")" 0 "A5: refusal writes no usage or outcome"
 
@@ -169,14 +171,14 @@ echo "== A7: full ledger with an applied receipt =="
 # A receipt marks an applied mutation; admission must report it and add nothing.
 IMSI=999000000003004
 seed "$IMSI"
-seed_ledger "$IMSI" 65536
+seed_ledger "$IMSI" 1024
 m "
     db.ocs_balances.updateOne({imsi:'$IMSI'}, {\$set:{
         'gy_receipts.r000000000000000000000001': {token:'r000000000000000000000001'}}});
 " >/dev/null 2>&1
 out="$(admit "$IMSI" "r000000000000000000000001")"
 assert_one "$(echo "$out" | grep -c 'state=already-applied')" 1 "A7: an applied receipt is reported, not re-armed"
-assert_one "$(fence_count "$IMSI")" 65536 "A7: no fence entry is added for an applied mutation"
+assert_one "$(fence_count "$IMSI")" 1024 "A7: no fence entry is added for an applied mutation"
 
 echo ""
 echo "== A8: repeated contention trials are stable =="
@@ -184,13 +186,13 @@ IMSI=999000000003005
 seed "$IMSI"
 for trial in 1 2 3; do
     seed "$IMSI"
-    seed_ledger "$IMSI" 65535
+    seed_ledger "$IMSI" 1023
     race "$IMSI" "t$trial-" 3
     assert_one "$(count_installed "t$trial-")" 1 \
         "A8/$trial: exactly one final slot is granted"
     assert_one "$(count_refused "t$trial-")" 2 \
         "A8/$trial: the other two are refused"
-    assert_one "$(fence_count "$IMSI")" 65536 \
+    assert_one "$(fence_count "$IMSI")" 1024 \
         "A8/$trial: the bound holds under contention"
 done
 
