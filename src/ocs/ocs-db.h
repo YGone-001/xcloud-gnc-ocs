@@ -663,6 +663,18 @@ int ocs_db_find_active_reservation_by_service(const char *session_id,
  *
  * Returns OGS_OK on a successful read, OGS_ERROR otherwise.
  */
+/*
+ * Legacy replay guard.
+ *
+ * A request committed by the pre-unified execution path left a usage record
+ * but no whole-request outcome, so its answer cannot be reconstructed. Returns
+ * 1 when such a record exists for the request identity, 0 when it does not and
+ * -1 on a read error. Callers refuse the request instead of re-executing an
+ * operation that was already committed.
+ */
+int ocs_db_gy_request_usage_exists(const char *session_id,
+        uint32_t cc_request_type, uint32_t cc_request_number);
+
 #define OCS_GY_SESSION_ATTRIBUTION_MAX 8
 int ocs_db_session_active_reservation_identity(const char *session_id,
         int *count, uint32_t *rating_group, int *rating_group_present,

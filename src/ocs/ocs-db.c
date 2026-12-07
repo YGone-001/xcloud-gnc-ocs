@@ -4458,6 +4458,50 @@ int ocs_db_find_active_reservation_by_service(const char *session_id,
 }
 
 /*
+ * Legacy replay guard: report whether a usage record already exists for a
+ * request identity that has no whole-request outcome.
+ */
+int ocs_db_gy_request_usage_exists(const char *session_id,
+        uint32_t cc_request_type, uint32_t cc_request_number)
+{
+    ocs_context_t *ctx = ocs_self();
+    bson_t *query = NULL;
+    bson_t *opts = NULL;
+    mongoc_cursor_t *cursor = NULL;
+    const bson_t *doc = NULL;
+    bson_error_t error;
+    const char *type_str;
+    int found = 0;
+
+    if (!db_state.initialized || !session_id)
+        return -1;
+
+    type_str = (cc_request_type == 3) ? "TERMINATION" : "UPDATE";
+    query = BCON_NEW(
+            "session_id", BCON_UTF8(session_id),
+            "cc_request_type", BCON_UTF8(type_str),
+            "cc_request_number", BCON_INT32((int32_t)cc_request_number));
+    opts = BCON_NEW("limit", BCON_INT64(1));
+
+    ogs_thread_mutex_lock(&ctx->db_lock);
+    cursor = mongoc_collection_find_with_opts(
+            (mongoc_collection_t *)db_state.collection.usage,
+            query, opts, NULL);
+    if (mongoc_cursor_next(cursor, &doc))
+        found = 1;
+    if (mongoc_cursor_error(cursor, &error)) {
+        ogs_error("[ocs] request usage lookup failed: %s", error.message);
+        found = -1;
+    }
+    mongoc_cursor_destroy(cursor);
+    bson_destroy(query);
+    bson_destroy(opts);
+    ogs_thread_mutex_unlock(&ctx->db_lock);
+
+    return found;
+}
+
+/*
  * Read the active reservation identities of one session.
  *
  * A session-level request names no service, so the only safe attribution is a

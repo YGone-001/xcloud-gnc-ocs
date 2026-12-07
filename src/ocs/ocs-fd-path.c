@@ -904,16 +904,48 @@ static int ocs_gy_ccr_cb(
             char request_id[OCS_GY_OUTCOME_ID_LEN];
             char fingerprint[OCS_GY_OUTCOME_ID_LEN];
             ocs_db_gy_outcome_t existing;
+            int outcome_exists = 0;
             int replayable = 0;
 
             ocs_gy_request_id(imsi, sid ? (char *)sid : "",
                     cc_request_type, cc_request_number, request_id);
             if (ocs_gy_request_fingerprint(&mreq, fingerprint) == 0 &&
                 ocs_db_gy_outcome_load(request_id, &existing) ==
-                    OCS_DB_OUTCOME_EXISTS &&
-                existing.state == 1 &&
-                !strcmp(existing.fingerprint, fingerprint))
-                replayable = 1;
+                    OCS_DB_OUTCOME_EXISTS) {
+                outcome_exists = 1;
+                if (existing.state == 1 &&
+                    !strcmp(existing.fingerprint, fingerprint))
+                    replayable = 1;
+            }
+
+            /*
+             * A CCR-U/T committed before the unified engine left a usage
+             * record but no outcome, so its answer cannot be reconstructed.
+             * Re-executing it would settle the same usage a second time;
+             * refuse and keep the accounting state untouched.
+             */
+            if (!replayable && !outcome_exists && sid &&
+                (cc_request_type ==
+                    OGS_DIAM_GY_CC_REQUEST_TYPE_UPDATE_REQUEST ||
+                 cc_request_type ==
+                    OGS_DIAM_GY_CC_REQUEST_TYPE_TERMINATION_REQUEST)) {
+                int seen = ocs_db_gy_request_usage_exists((char *)sid,
+                        cc_request_type, cc_request_number);
+
+                if (seen < 0)
+                    return ocs_gy_send_error_cca(msg,
+                            "DIAMETER_UNABLE_TO_COMPLY",
+                            cc_request_type, cc_request_number);
+                if (seen > 0) {
+                    ogs_error("[ocs] request already committed without an "
+                              "outcome, refusing to re-execute: session=%s "
+                              "type=%u number=%u",
+                            (char *)sid, cc_request_type, cc_request_number);
+                    return ocs_gy_send_error_cca(msg,
+                            "DIAMETER_UNABLE_TO_COMPLY",
+                            cc_request_type, cc_request_number);
+                }
+            }
 
             if (!replayable && sid &&
                 cc_request_type ==
