@@ -2330,11 +2330,15 @@ int ocs_ro_handle_ccr(struct msg **msg, struct avp *avp,
             CHECK_FCT(fd_msg_avp_setvalue(avp, &val));
             CHECK_FCT(fd_msg_avp_add(ans, MSG_BRW_LAST_CHILD, avp));
 
-            /* Result-Code = 2001 (Success) */
-            CHECK_FCT(fd_msg_avp_new(ogs_diam_result_code, 0, &avp));
-            val.u32 = 2001;
-            CHECK_FCT(fd_msg_avp_setvalue(avp, &val));
-            CHECK_FCT(fd_msg_avp_add(ans, MSG_BRW_LAST_CHILD, avp));
+            /*
+             * Result-Code plus the answer Origin-Host / Origin-Realm.
+             * A hand-built Result-Code AVP leaves the answer without an
+             * origin, and a strict Diameter peer then discards it with
+             * DIAMETER_MISSING_AVP; every other CCA in this file uses the
+             * rescode helper, which fills both.
+             */
+            CHECK_FCT(fd_msg_rescode_set(ans,
+                    (char *)"DIAMETER_SUCCESS", NULL, NULL, 1));
 
             ogs_info("[ocs] Ro CCA-E imsi=%s session=%s result_code=2001",
                     imsi[0] ? imsi : "unknown",
