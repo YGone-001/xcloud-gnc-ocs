@@ -1,0 +1,75 @@
+name: setup isolated build
+description: Install build and MongoDB dependencies, build the isolated prefix, verify artifacts.
+
+inputs:
+  mongodb-version:
+    description: MongoDB server channel installed for integration tests.
+    required: false
+    default: "8.0"
+
+runs:
+  using: composite
+  steps:
+    - name: Install build dependencies
+      shell: bash
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends \
+          build-essential meson ninja-build pkg-config cmake \
+          libsctp-dev libssl-dev libgcrypt20-dev libmongoc-dev libbson-dev \
+          libyaml-dev libmicrohttpd-dev libcurl4-gnutls-dev \
+          libnghttp2-dev libtalloc-dev \
+          libgnutls28-dev libidn-dev
+
+    - name: Verify dependency set
+      shell: bash
+      run: |
+        missing=0
+        for m in gnutls libssl libcrypto libnghttp2 libmicrohttpd libcurl \
+                 talloc yaml-0.1 libmongoc-1.0; do
+          if ! pkg-config --exists "$m"; then
+            echo "missing pkg-config module: $m"
+            missing=1
+          fi
+        done
+        # freeDiameter resolves libidn and libgcrypt through find_library()
+        for l in idn gcrypt sctp; do
+          if ! ldconfig -p | grep -q "lib$l\.so"; then
+            echo "missing library: lib$l"
+            missing=1
+          fi
+        done
+        exit $missing
+
+    - name: Install isolated MongoDB server (for integration tests)
+      shell: bash
+      env:
+        MONGODB_VERSION: ${{ inputs.mongodb-version }}
+      run: |
+        curl -fsSL "https://www.mongodb.org/static/pgp/server-${MONGODB_VERSION}.asc" \
+          | sudo gpg --dearmor -o /usr/share/keyrings/mongodb-server.gpg
+        echo "deb [signed-by=/usr/share/keyrings/mongodb-server.gpg] https://repo.mongodb.org/apt/ubuntu noble/mongodb-org/${MONGODB_VERSION} multiverse" \
+          | sudo tee /etc/apt/sources.list.d/mongodb-org.list
+        sudo apt-get update
+        # The server is pinned to the CI channel; mongosh has its own major
+        # version line (2.x), so it must not be pinned to the server version.
+        sudo apt-get install -y --no-install-recommends \
+          "mongodb-org-server=${MONGODB_VERSION}.*" \
+          "mongodb-mongosh=2.*"
+        mongod --version
+        mongosh --version
+
+    # Isolation: the production startup tree (install/) is never written.
+    # compile-isolated.sh builds build-isolated/ and install-isolated/, and all
+    # suites resolve their binaries from that tree.
+    - name: Build (isolated prefix)
+      shell: bash
+      run: ./compile-isolated.sh
+
+    - name: Verify isolated binaries
+      shell: bash
+      run: |
+        test -x build-isolated/src/ocs/ocs-charging-harness
+        test -x build-isolated/src/ocs/ocs-recon-harness
+        test -x build-isolated/src/ocs/ocs-diameter-peer
+        test -x install-isolated/bin/ocsd

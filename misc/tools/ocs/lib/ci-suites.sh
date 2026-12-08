@@ -1,0 +1,156 @@
+#!/bin/bash
+# ci-suites.sh — single registry of CI suites.
+#
+# Every suite is defined once here and used by:
+#   * .github/workflows/ci.yml   (fast and full jobs)
+#   * misc/tools/ocs/run-ci-group.sh
+#   * misc/tools/ocs/run-full-qualification.sh
+#
+# Keep commands identical to the historical workflow so coverage is preserved.
+
+CI_FAST_SUITES=(
+    charging-integrity
+    charging-cross-process
+    accounting-contract
+    gy-mutation-fencing
+    gy-durable-allocation
+    session-lifecycle
+    isolation-config
+    isolation-negatives
+    http-boundary
+    tariff-preflight
+)
+
+# Full CI is the complete matrix: the fast subset plus every remaining suite.
+CI_FULL_SUITES=(
+    charging-integrity
+    charging-cross-process
+    legacy-charged-path
+    reconciliation-harness
+    isolation-negatives
+    isolation-config
+    http-boundary
+    repair-cas
+    stale-worker
+    accounting-contract
+    gy-mutation-fencing
+    tariff-selection
+    gy-service-identity
+    gy-multi-exec
+    gy-fence-capacity
+    gy-fence-retirement
+    gy-durable-allocation
+    tariff-preflight
+    session-lifecycle
+    diameter-gy
+    reconciliation-suites
+)
+
+# Human-readable grouping mirrors the historical workflow step names.
+ci_suite_title() {
+    case "$1" in
+        charging-integrity)     echo "Charging integrity suite" ;;
+        charging-cross-process) echo "Cross-process and crash recovery" ;;
+        legacy-charged-path)    echo "Legacy charged-path simulations" ;;
+        reconciliation-harness) echo "Reconciliation harness (review closure, scan overlap)" ;;
+        isolation-negatives)    echo "Isolation negative tests" ;;
+        isolation-config)       echo "Isolated daemon configuration and sockets" ;;
+        http-boundary)          echo "Production HTTP boundary regression" ;;
+        repair-cas)             echo "Repair Engine actual C apply path" ;;
+        stale-worker)           echo "Stale-worker mutation fencing" ;;
+        accounting-contract)    echo "Unified accounting mutation contract (R1-R5)" ;;
+        gy-mutation-fencing)    echo "Gy durable mutation fencing and receipt retirement" ;;
+        tariff-selection)       echo "Deterministic tariff rule selection" ;;
+        gy-service-identity)    echo "Gy canonical service identity and boundaries" ;;
+        gy-multi-exec)          echo "Gy multi-service execution, recovery and replay" ;;
+        gy-fence-capacity)      echo "Gy fence admission capacity (cross-process)" ;;
+        gy-fence-retirement)    echo "Gy operation retirement and historical evidence" ;;
+        gy-durable-allocation)  echo "Gy durable allocation and crash recovery" ;;
+        tariff-preflight)       echo "Tariff configuration compatibility preflight" ;;
+        session-lifecycle)      echo "Session lifecycle cleanup through the daemon" ;;
+        diameter-gy)            echo "Diameter Gy integration" ;;
+        reconciliation-suites)  echo "Reconciliation and repair suites" ;;
+        *) echo "$1" ;;
+    esac
+}
+
+ci_suite_list() {
+    case "$1" in
+        fast) printf '%s\n' "${CI_FAST_SUITES[@]}" ;;
+        full) printf '%s\n' "${CI_FULL_SUITES[@]}" ;;
+        *) echo "unknown group: $1" >&2; return 2 ;;
+    esac
+}
+
+ci_suite_run() {
+    local suite="$1"
+    case "$suite" in
+        charging-integrity)
+            ./misc/tools/ocs/test-charging-integrity.sh ;;
+        charging-cross-process)
+            ./misc/tools/ocs/test-charging-cross-process.sh ;;
+        legacy-charged-path)
+            set -e
+            for s in test-sms-event-safety.sh test-ccrt-failure-safe.sh \
+                     test-ccru-failure-safe.sh test-ccri-crash-durability.sh \
+                     test-cross-path-concurrency.sh; do
+                echo "=== $s"
+                ./misc/tools/ocs/run-legacy-isolated.sh "misc/tools/ocs/$s"
+            done ;;
+        reconciliation-harness)
+            set -e
+            ./misc/tools/ocs/test-repair-review-closure.sh
+            ./misc/tools/ocs/test-scan-overlap.sh ;;
+        isolation-negatives)
+            ./misc/tools/ocs/test-isolation-negatives.sh ;;
+        isolation-config)
+            ./misc/tools/ocs/run-recon-isolated.sh misc/tools/ocs/test-isolation-config.sh ;;
+        http-boundary)
+            ./misc/tools/ocs/run-recon-isolated.sh misc/tools/ocs/test-http-boundary.sh ;;
+        repair-cas)
+            set -e
+            ./misc/tools/ocs/run-recon-isolated.sh misc/tools/ocs/test-repair-cas.sh
+            ./misc/tools/ocs/run-recon-isolated.sh misc/tools/ocs/test-repair-index.sh ;;
+        stale-worker)
+            ./misc/tools/ocs/run-recon-isolated.sh misc/tools/ocs/test-stale-worker-cross.sh ;;
+        accounting-contract)
+            ./misc/tools/ocs/run-recon-isolated.sh misc/tools/ocs/test-accounting-contract.sh ;;
+        gy-mutation-fencing)
+            ./misc/tools/ocs/run-recon-isolated.sh misc/tools/ocs/test-gy-mutation-fencing.sh ;;
+        tariff-selection)
+            ./misc/tools/ocs/run-recon-isolated.sh misc/tools/ocs/test-tariff-selection.sh ;;
+        gy-service-identity)
+            ./misc/tools/ocs/run-recon-isolated.sh misc/tools/ocs/test-gy-service-identity.sh ;;
+        gy-multi-exec)
+            ./misc/tools/ocs/run-recon-isolated.sh misc/tools/ocs/test-gy-multi-exec.sh ;;
+        gy-fence-capacity)
+            ./misc/tools/ocs/run-recon-isolated.sh misc/tools/ocs/test-gy-fence-capacity.sh ;;
+        gy-fence-retirement)
+            ./misc/tools/ocs/run-recon-isolated.sh misc/tools/ocs/test-gy-fence-retirement.sh ;;
+        gy-durable-allocation)
+            ./misc/tools/ocs/run-recon-isolated.sh misc/tools/ocs/test-gy-durable-allocation.sh ;;
+        tariff-preflight)
+            ./misc/tools/ocs/run-recon-isolated.sh misc/tools/ocs/test-tariff-preflight.sh ;;
+        session-lifecycle)
+            OCS_TEST_LIFECYCLE=1 OCS_TEST_LIFECYCLE_IMSI=999000000005010 \
+                OCS_TEST_LIFECYCLE_INTERVAL=2 \
+                ./misc/tools/ocs/run-recon-isolated.sh \
+                misc/tools/ocs/test-session-lifecycle-cleanup.sh ;;
+        diameter-gy)
+            ./misc/tools/ocs/test-diameter-gy.sh ;;
+        reconciliation-suites)
+            set -e
+            for s in test-reconciliation.sh test-reconciliation-history.sh \
+                     test-reconciliation-global.sh test-reconciliation-deferred.sh \
+                     test-reconciliation-pagination.sh \
+                     test-reconciliation-stabilization.sh \
+                     test-reconciliation-gy-ccri.sh \
+                     test-repair-engine.sh test-repair-review.sh; do
+                echo "=== $s"
+                ./misc/tools/ocs/run-recon-isolated.sh "misc/tools/ocs/$s"
+            done ;;
+        *)
+            echo "unknown suite: $suite" >&2
+            return 2 ;;
+    esac
+}

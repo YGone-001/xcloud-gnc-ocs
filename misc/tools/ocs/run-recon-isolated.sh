@@ -143,6 +143,28 @@ reap_orphaned_test_daemons() {
         [ -d "/proc/$pid" ] && kill -9 "$pid" 2>/dev/null
         echo "reaped orphaned test daemon: pid=$pid"
     done
+
+    # The disposable mongod is deleted together with its run directory. A
+    # mongod whose dbpath is gone is a leftover from an interrupted run and
+    # would keep a port that a later run may recycle.
+    for d in /proc/[0-9]*; do
+        pid="${d#/proc/}"
+        [ -r "$d/cmdline" ] || continue
+        args="$(tr '\0' ' ' < "$d/cmdline" 2>/dev/null)" || continue
+        case "$args" in
+            *"--dbpath ${TMPDIR:-/tmp}/ocs-isolated-"*) ;;
+            *) continue ;;
+        esac
+        exe="$(readlink -f "$d/exe" 2>/dev/null)" || continue
+        [ "${exe##*/}" = "mongod" ] || continue
+        dbpath="${args##*--dbpath }"
+        dbpath="${dbpath%% *}"
+        [ -d "$dbpath" ] && continue
+        kill "$pid" 2>/dev/null
+        for _ in $(seq 1 50); do [ -d "/proc/$pid" ] || break; sleep 0.1; done
+        [ -d "/proc/$pid" ] && kill -9 "$pid" 2>/dev/null
+        echo "reaped orphaned test mongod: pid=$pid"
+    done
 }
 
 free_port() {

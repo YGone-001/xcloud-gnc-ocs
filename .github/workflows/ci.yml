@@ -10,14 +10,11 @@ on:
 permissions:
   contents: read
 
+# Fast checks cancel superseded runs on the same trigger; an explicitly
+# requested Full qualification is never cancelled by a later ordinary push.
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
-
-env:
-  # The MongoDB apt channel that still publishes a noble (24.04) repository.
-  # The 7.0 channel has no noble repo (dists/noble/mongodb-org/7.0 -> 404).
-  MONGODB_VERSION: "8.0"
+  group: ci-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
 
 jobs:
   shell-syntax:
@@ -34,155 +31,38 @@ jobs:
           done < <(find misc/tools/ocs -name '*.sh' -type f)
           exit $fail
 
-  build-and-test:
-    name: build and charging integrity tests
+  # Fast CI: runs on every push and pull request. Scope is defined in
+  # misc/tools/ocs/lib/ci-suites.sh (CI_FAST_SUITES); the same registry backs
+  # Full CI and the local canonical qualification.
+  fast:
+    name: fast checks
     runs-on: ubuntu-24.04
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
-
-      - name: Install build dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            build-essential meson ninja-build pkg-config cmake \
-            libsctp-dev libssl-dev libgcrypt20-dev libmongoc-dev libbson-dev \
-            libyaml-dev libmicrohttpd-dev libcurl4-gnutls-dev \
-            libnghttp2-dev libtalloc-dev \
-            libgnutls28-dev libidn-dev
-
-      - name: Verify dependency set
-        run: |
-          missing=0
-          for m in gnutls libssl libcrypto libnghttp2 libmicrohttpd libcurl \
-                   talloc yaml-0.1 libmongoc-1.0; do
-            if ! pkg-config --exists "$m"; then
-              echo "missing pkg-config module: $m"
-              missing=1
-            fi
-          done
-          # freeDiameter resolves libidn and libgcrypt through find_library()
-          for l in idn gcrypt sctp; do
-            if ! ldconfig -p | grep -q "lib$l\.so"; then
-              echo "missing library: lib$l"
-              missing=1
-            fi
-          done
-          exit $missing
-
-      - name: Install isolated MongoDB server (for integration tests)
-        run: |
-          curl -fsSL "https://www.mongodb.org/static/pgp/server-${MONGODB_VERSION}.asc" \
-            | sudo gpg --dearmor -o /usr/share/keyrings/mongodb-server.gpg
-          echo "deb [signed-by=/usr/share/keyrings/mongodb-server.gpg] https://repo.mongodb.org/apt/ubuntu noble/mongodb-org/${MONGODB_VERSION} multiverse" \
-            | sudo tee /etc/apt/sources.list.d/mongodb-org.list
-          sudo apt-get update
-          # The server is pinned to the CI channel; mongosh has its own major
-          # version line (2.x), so it must not be pinned to the server version.
-          sudo apt-get install -y --no-install-recommends \
-            "mongodb-org-server=${MONGODB_VERSION}.*" \
-            "mongodb-mongosh=2.*"
-          mongod --version
-          mongosh --version
-
-      # Isolation: the production startup tree (install/) is never written in
-      # CI. compile-isolated.sh builds build-isolated/ and install-isolated/,
-      # including the harnesses and the synthetic peer, and the test suites
-      # resolve their binaries from that tree.
-      - name: Build (isolated prefix)
-        run: ./compile-isolated.sh
-
-      - name: Verify isolated binaries
-        run: |
-          test -x build-isolated/src/ocs/ocs-charging-harness
-          test -x build-isolated/src/ocs/ocs-recon-harness
-          test -x build-isolated/src/ocs/ocs-diameter-peer
-          test -x install-isolated/bin/ocsd
-
-      - name: Charging integrity suite (isolated disposable MongoDB)
-        run: ./misc/tools/ocs/test-charging-integrity.sh
-
-      - name: Cross-process and crash-recovery suite (isolated disposable MongoDB)
-        run: ./misc/tools/ocs/test-charging-cross-process.sh
-
-      - name: Legacy charged-path simulations (isolated disposable MongoDB)
-        run: |
-          set -e
-          for s in test-sms-event-safety.sh test-ccrt-failure-safe.sh \
-                   test-ccru-failure-safe.sh test-ccri-crash-durability.sh \
-                   test-cross-path-concurrency.sh; do
-            echo "=== $s"
-            ./misc/tools/ocs/run-legacy-isolated.sh "misc/tools/ocs/$s"
-          done
-
-      - name: Reconciliation harness (review closure, scan overlap)
-        run: |
-          ./misc/tools/ocs/test-repair-review-closure.sh
-          ./misc/tools/ocs/test-scan-overlap.sh
-
-      - name: Isolation negative tests (decoy instances only)
-        run: ./misc/tools/ocs/test-isolation-negatives.sh
-
-      - name: Isolated daemon configuration and socket verification
-        run: ./misc/tools/ocs/run-recon-isolated.sh misc/tools/ocs/test-isolation-config.sh
-
-      - name: Production HTTP boundary regression
-        run: ./misc/tools/ocs/run-recon-isolated.sh misc/tools/ocs/test-http-boundary.sh
-
-      - name: Repair Engine actual C apply path
-        run: |
-          ./misc/tools/ocs/run-recon-isolated.sh misc/tools/ocs/test-repair-cas.sh
-          ./misc/tools/ocs/run-recon-isolated.sh misc/tools/ocs/test-repair-index.sh
-
-      - name: Stale-worker mutation fencing (two and three processes)
-        run: ./misc/tools/ocs/run-recon-isolated.sh misc/tools/ocs/test-stale-worker-cross.sh
-
-      - name: Unified accounting mutation contract (R1-R5)
-        run: ./misc/tools/ocs/run-recon-isolated.sh misc/tools/ocs/test-accounting-contract.sh
-
-      - name: Gy durable mutation fencing and receipt retirement
-        run: ./misc/tools/ocs/run-recon-isolated.sh misc/tools/ocs/test-gy-mutation-fencing.sh
-
-      - name: Deterministic tariff rule selection
-        run: ./misc/tools/ocs/run-recon-isolated.sh misc/tools/ocs/test-tariff-selection.sh
-
-      - name: Gy canonical service identity and boundaries
-        run: ./misc/tools/ocs/run-recon-isolated.sh misc/tools/ocs/test-gy-service-identity.sh
-
-      - name: Gy multi-service execution, recovery and replay
-        run: ./misc/tools/ocs/run-recon-isolated.sh misc/tools/ocs/test-gy-multi-exec.sh
-
-      - name: Gy fence admission capacity (cross-process)
-        run: ./misc/tools/ocs/run-recon-isolated.sh misc/tools/ocs/test-gy-fence-capacity.sh
-
-      - name: Gy operation retirement and historical evidence
-        run: ./misc/tools/ocs/run-recon-isolated.sh misc/tools/ocs/test-gy-fence-retirement.sh
-
-      - name: Gy durable allocation and crash recovery
-        run: ./misc/tools/ocs/run-recon-isolated.sh misc/tools/ocs/test-gy-durable-allocation.sh
-
-      - name: Tariff configuration compatibility preflight
-        run: ./misc/tools/ocs/run-recon-isolated.sh misc/tools/ocs/test-tariff-preflight.sh
-
-      - name: Session lifecycle cleanup through the daemon
-        run: OCS_TEST_LIFECYCLE=1 OCS_TEST_LIFECYCLE_IMSI=999000000005010 OCS_TEST_LIFECYCLE_INTERVAL=2 ./misc/tools/ocs/run-recon-isolated.sh misc/tools/ocs/test-session-lifecycle-cleanup.sh
-
-      - name: Diameter Gy integration (transport, lifecycle, 64-bit matrix)
-        run: ./misc/tools/ocs/test-diameter-gy.sh
-
-      - name: Reconciliation and repair suites (isolated OCS + MongoDB)
-        run: |
-          set -e
-          for s in test-reconciliation.sh test-reconciliation-history.sh \
-                   test-reconciliation-global.sh test-reconciliation-deferred.sh \
-                   test-reconciliation-pagination.sh \
-                   test-reconciliation-stabilization.sh \
-                   test-reconciliation-gy-ccri.sh \
-                   test-repair-engine.sh test-repair-review.sh; do
-            echo "=== $s"
-            ./misc/tools/ocs/run-recon-isolated.sh "misc/tools/ocs/$s"
-          done
-
+      - uses: ./.github/actions/setup-isolated
+      - name: Fast suites
+        run: ./misc/tools/ocs/run-ci-group.sh fast
       - name: Show build metadata
         if: always()
         run: |
           ./install-isolated/bin/ocsd -v || true
+          sha256sum install-isolated/bin/ocsd || true
+
+  # Full CI: explicit manual execution (Actions > ci > Run workflow) and the
+  # required gate for release/qualification milestones. Complete matrix.
+  full:
+    name: full qualification
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-isolated
+      - name: Full suites
+        run: ./misc/tools/ocs/run-ci-group.sh full
+      - name: Show build metadata
+        if: always()
+        run: |
+          ./install-isolated/bin/ocsd -v || true
+          sha256sum install-isolated/bin/ocsd || true

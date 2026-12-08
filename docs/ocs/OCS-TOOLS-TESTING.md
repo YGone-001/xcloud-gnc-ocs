@@ -12,6 +12,19 @@ OCS 运维工具与自动化测试脚本的完整参考。
 | [OCS-GY-RO-TROUBLESHOOTING.md](OCS-GY-RO-TROUBLESHOOTING.md) | 故障排查手册 |
 | [OCS-RECONCILIATION.md](OCS-RECONCILIATION.md) | 对账引擎详解 |
 | [OCS-REPAIR.md](OCS-REPAIR.md) | Repair 引擎详解 |
+| [OCS-CI.md](OCS-CI.md) | CI 架构、Fast/Full 范围、隔离与失败诊断 |
+
+---
+
+## CI 与本地资格入口
+
+| 入口 | 用途 |
+|------|------|
+| `./misc/tools/ocs/run-ci-group.sh fast` | Fast 组（push/PR 自动执行的同一范围） |
+| `./misc/tools/ocs/run-ci-group.sh full` | Full 组（完整矩阵，与远端 Full CI 一致） |
+| `./misc/tools/ocs/run-full-qualification.sh` | 本地权威资格：重建隔离树 + Full 组 + 泄漏/生产二进制校验 |
+
+套件清单、分组与命令只维护在 `misc/tools/ocs/lib/ci-suites.sh`，CI 与本地入口共用。
 
 ---
 
