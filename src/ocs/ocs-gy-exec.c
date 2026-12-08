@@ -172,10 +172,16 @@ ocs_gy_exec_rc_t ocs_gy_execute_multi(const ocs_gy_request_t *req,
         return OCS_GY_EXEC_ERROR;
     if (orc == OCS_DB_OUTCOME_EXISTS) {
         if (!strcmp(existing.fingerprint, fingerprint)) {
-            if (existing.state == 1) {
+            /*
+             * A completed outcome - including a rejected one - must replay its
+             * stored answer. Only state 0 is an interrupted execution that may
+             * be resumed. Treating a completed rejection as resumable used to
+             * re-finish it as 2001 on retransmission.
+             */
+            if (existing.state >= 1) {
                 *outcome = existing;
-                ogs_info("[ocs] multi-service replay: request=%s",
-                        request_id);
+                ogs_info("[ocs] multi-service replay: request=%s state=%d",
+                        request_id, existing.state);
                 return OCS_GY_EXEC_REPLAY;
             }
             /* Interrupted execution: resume the pending services below. */
@@ -525,17 +531,33 @@ ocs_gy_exec_rc_t ocs_gy_execute_multi(const ocs_gy_request_t *req,
 
     if (cc_request_type == 1) {
         int64_t total_granted = 0;
+        int authorized = 0;
 
-        for (i = 0; i < req->count; i++)
+        for (i = 0; i < req->count; i++) {
             total_granted += pending.groups[i].granted_octets;
-        (void)ocs_db_insert_session(session_id, imsi, apn,
-                (int)cc_request_number,
-                (uint64_t)(total_granted > 0 ? total_granted : 0),
-                pending.groups[0].rating_group,
-                pending.groups[0].rating_group_present,
-                pending.groups[0].service_identifier,
-                pending.groups[0].service_identifier_present,
-                pending.groups[0].rule_id);
+            if (pending.groups[i].result_code == 2001)
+                authorized++;
+        }
+        /*
+         * A refused INITIAL is not an established charging session. Creating a
+         * row for it made rejected authorizations look like active sessions and
+         * accumulated rows on every retry. Intentional zero grants and free
+         * services still answer 2001, so they keep their session.
+         */
+        if (authorized > 0) {
+            (void)ocs_db_insert_session(session_id, imsi, apn,
+                    (int)cc_request_number,
+                    (uint64_t)(total_granted > 0 ? total_granted : 0),
+                    pending.groups[0].rating_group,
+                    pending.groups[0].rating_group_present,
+                    pending.groups[0].service_identifier,
+                    pending.groups[0].service_identifier_present,
+                    pending.groups[0].rule_id);
+        } else {
+            ogs_warn("[ocs] INITIAL rejected by every service, no session "
+                     "created: imsi=%s session=%s groups=%d",
+                    imsi, session_id, req->count);
+        }
     }
 
     gy_exec_point("before-outcome-finish");
