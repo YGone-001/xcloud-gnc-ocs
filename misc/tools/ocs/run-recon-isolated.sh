@@ -105,6 +105,46 @@ proc_start_wait() {
     return 1
 }
 
+# PIDs running the isolated daemon with exactly this generated config.
+config_daemons() {
+    local yaml="$1" d pid args exe
+    for d in /proc/[0-9]*; do
+        pid="${d#/proc/}"
+        [ -r "$d/cmdline" ] || continue
+        args="$(tr '\0' ' ' < "$d/cmdline" 2>/dev/null)" || continue
+        case " $args " in *" -c $yaml "*) ;; *) continue ;; esac
+        exe="$(readlink -f "$d/exe" 2>/dev/null)" || continue
+        [ "$exe" = "$(readlink -f "$OCSD")" ] || continue
+        printf '%s\n' "$pid"
+    done
+}
+
+# A leaked daemon keeps its configured MongoDB host:port forever and would
+# silently reconnect to a later run that recycles that port, mutating that
+# run's database. Only the isolated prefix is matched, and only when the
+# generated configuration no longer exists, so a live run is never touched.
+reap_orphaned_test_daemons() {
+    local d pid args cfg exe
+    for d in /proc/[0-9]*; do
+        pid="${d#/proc/}"
+        [ -r "$d/cmdline" ] || continue
+        args="$(tr '\0' ' ' < "$d/cmdline" 2>/dev/null)" || continue
+        case "$args" in
+            *"-c ${TMPDIR:-/tmp}/ocs-isolated-"*) ;;
+            *) continue ;;
+        esac
+        exe="$(readlink -f "$d/exe" 2>/dev/null)" || continue
+        [ "$exe" = "$(readlink -f "$OCSD")" ] || continue
+        cfg="${args##* -c }"
+        cfg="${cfg%% *}"
+        [ -f "$cfg" ] && continue
+        kill "$pid" 2>/dev/null
+        for _ in $(seq 1 30); do [ -d "/proc/$pid" ] || break; sleep 0.1; done
+        [ -d "/proc/$pid" ] && kill -9 "$pid" 2>/dev/null
+        echo "reaped orphaned test daemon: pid=$pid"
+    done
+}
+
 free_port() {
     python3 - "$1" <<'PY'
 import socket, sys
@@ -138,6 +178,16 @@ cleanup() {
         echo "WARN: not signalling PID $OCSD_PID (identity changed)" >&2
     fi
 
+    # A test may restart the daemon itself (crash recovery scenarios). Reap
+    # every process still running this run's generated configuration so no
+    # daemon outlives the disposable environment.
+    for pid in $(config_daemons "$WORK/ocs.yaml"); do
+        kill "$pid" 2>/dev/null
+        for _ in $(seq 1 30); do [ -d "/proc/$pid" ] || break; sleep 0.1; done
+        [ -d "/proc/$pid" ] && kill -9 "$pid" 2>/dev/null
+        echo "reaped test daemon: pid=$pid"
+    done
+
     if [ -n "$MONGO_PID" ] && [ -d "/proc/$MONGO_PID" ] &&
        [ "$(proc_start "$MONGO_PID")" = "$MONGO_START" ]; then
         kill "$MONGO_PID" 2>/dev/null
@@ -165,6 +215,7 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 # ── disposable MongoDB ───────────────────────────────────────────────
+reap_orphaned_test_daemons
 for attempt in $(seq 1 40); do
     candidate=$((27300 + attempt))
     free_port "$candidate" || continue
@@ -473,6 +524,14 @@ if ! wait_listener "$OCSD_PID" "$FD_PORT"; then
 fi
 if ! wait_socket "$OCSD_PID" "$MONGO_PORT"; then
     echo "ABORT: ocsd has no connection to the disposable MongoDB" >&2
+    exit 3
+fi
+# Refuse to run if anything other than this run's daemon reached the
+# disposable database: a recycled port would let leftovers mutate the data.
+foreign="$(ss -tnp 2>/dev/null | awk -v port=":$MONGO_PORT" '$1 == "ESTAB" && $5 ~ port' | \
+    grep -o 'pid=[0-9]*' | cut -d= -f2 | sort -u | grep -vx "$OCSD_PID" || true)"
+if [ -n "$foreign" ]; then
+    echo "ABORT: foreign clients connected to the disposable MongoDB: $foreign" >&2
     exit 3
 fi
 peers="$(ss -tnp 2>/dev/null | grep "pid=$OCSD_PID," | awk '{print $5}' | \

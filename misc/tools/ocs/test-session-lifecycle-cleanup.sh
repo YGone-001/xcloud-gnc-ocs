@@ -132,15 +132,31 @@ eq "$(balance_of)" "0 0 100000" "D3: single-service quota returned"
 
 echo ""
 echo "== D4: daemon restart resumes pending cleanup =="
-seed "lifecycle-restart;1" 800 "$OLD" 2 400
 PID="$(pgrep -f -- "-c $YAML" | head -1)"
 if [ -z "$PID" ]; then fail "D4: isolated daemon not found"; else
     kill -9 "$PID" 2>/dev/null
     for i in $(seq 1 20); do [ -d "/proc/$PID" ] || break; sleep 0.2; done
+    # Seed only after the daemon is gone: a periodic scan must not be able to
+    # consume the stale session between seeding and the simulated crash, which
+    # made the pending-work assertion depend on scan timing.
+    seed "lifecycle-restart;1" 800 "$OLD" 2 400
     eq "$(active_resv)" 2 "D4: crash left the reservations unresolved"
-    ( cd "$ROOT/install-isolated/bin" && setsid "$OCSD" -c "$YAML" \
-        >> "$WORK/ocs-restart.out" 2>&1 & echo $! > "$WORK/restart.pid" )
-    NEWPID="$(cat "$WORK/restart.pid" 2>/dev/null)"
+    ( cd "$ROOT/install-isolated/bin" \
+        && setsid "$OCSD" -c "$YAML" >> "$WORK/ocs-restart.out" 2>&1 ) &
+    # setsid may fork, so $! is not the daemon. Resolve the real PID by the
+    # unique generated configuration path and verify the executable identity,
+    # otherwise a leaked daemon outlives the run and later reconnects to a
+    # recycled MongoDB port of a different run.
+    NEWPID=""
+    for i in $(seq 1 40); do
+        for cand in $(pgrep -f -- "-c $YAML" 2>/dev/null); do
+            [ "$(readlink -f "/proc/$cand/exe" 2>/dev/null)" = "$(readlink -f "$OCSD")" ] || continue
+            NEWPID="$cand"
+            break
+        done
+        [ -n "$NEWPID" ] && break
+        sleep 0.25
+    done
     for i in $(seq 1 40); do
         curl -sf -m 1 "$OCS_TEST_OCS_HTTP/ocs-info" >/dev/null 2>&1 && break
         sleep 0.5
@@ -149,7 +165,11 @@ if [ -z "$PID" ]; then fail "D4: isolated daemon not found"; else
     else fail "D4: cleanup did not resume after restart"; fi
     eq "$(balance_of)" "0 0 100000" "D4: restart returned the quota exactly once"
     eq "$(archive_count)" 2 "D4: restart archived both operations"
-    if [ -n "$NEWPID" ] && [ -d "/proc/$NEWPID" ]; then kill -9 "$NEWPID" 2>/dev/null; fi
+    if [ -n "$NEWPID" ]; then
+        kill -9 "$NEWPID" 2>/dev/null
+        for i in $(seq 1 40); do [ -d "/proc/$NEWPID" ] || break; sleep 0.1; done
+    fi
+    eq "$(pgrep -f -- "-c $YAML" | wc -l)" 0 "D4: restarted daemon did not outlive the run"
 fi
 
 echo ""
