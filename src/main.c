@@ -59,6 +59,15 @@ static int check_signal(int signum)
         talloc_report_full(__ogs_talloc_core, stderr);
         break;
 
+    case SIGPIPE:
+        /*
+         * 写端关闭时(日志管道断开等)会持续产生 SIGPIPE。
+         * 此处绝不能打日志:ogs_error 会写回同一个已断开的管道,
+         * 再次触发 SIGPIPE,在信号线程里形成自激循环,瞬间刷爆日志文件。
+         * 交由 write() 返回 EPIPE,由调用方忽略即可。
+         */
+        return 0;
+
     default:
         ogs_error("Signal-NUM[%d] received (%s)",
                 signum, ogs_signal_description_get(signum));
