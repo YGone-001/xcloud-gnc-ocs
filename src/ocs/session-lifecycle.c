@@ -1242,8 +1242,17 @@ static void build_cleanup_plan(
     }
 
     if (res_count > 1) {
-        plan->decision = OCS_CLEANUP_BLOCKED;
-        plan->blocked_reason = OCS_BLOCKED_DUPLICATE_ACTIVE_RESERVATION;
+        /*
+         * Multi-service sessions used to be blocked because the old execution
+         * path could release only one row. The execution path now settles every
+         * reservation of the session by its own _id before closing, so a
+         * multi-service session is a normal SAFE candidate. The balance
+         * invariant was already verified above; the per-session sum is not
+         * required to equal data_reserved because other sessions may hold
+         * reservations too.
+         */
+        plan->decision = OCS_CLEANUP_SAFE;
+        plan->planned_released_bytes = res_bytes;
         goto check_apn;
     }
 
