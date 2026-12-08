@@ -91,6 +91,9 @@ typedef struct {
     int start_number;
     int start_number_set;
     int expect_groups;
+    int unit_time;          /* Ro voice: CC-Time instead of octets */
+    int event_mode;         /* Ro SMS: a single CCR-E instead of I/U/T */
+    int duplicate_event;    /* replay the same CCR-E (same request number) */
 } opts_t;
 
 static opts_t opt;
@@ -231,6 +234,26 @@ static int used_unit_add(struct avp *utu, uint64_t value, enum used_form form)
     return -1;
 }
 
+/* Requested units: octets for Gy, CC-Time for Ro voice. */
+static int requested_unit_add(struct avp *unit, uint64_t value, int time_based)
+{
+    if (time_based) {
+        if (value > UINT32_MAX) return -1;
+        return avp_add_u32(NULL, unit, "CC-Time", (uint32_t)value);
+    }
+    return avp_add_u64(NULL, unit, "CC-Total-Octets", value);
+}
+
+static int used_unit_add_kind(struct avp *unit, uint64_t value,
+        enum used_form form, int time_based)
+{
+    if (time_based) {
+        if (value > UINT32_MAX) return -1;
+        return avp_add_u32(NULL, unit, "CC-Time", (uint32_t)value);
+    }
+    return used_unit_add(unit, value, form);
+}
+
 static void answer_cb(void *data, struct msg **msg)
 {
     struct avp *avp = NULL;
@@ -308,6 +331,11 @@ static void answer_cb(void *data, struct msg **msg)
                                 oct && fd_msg_avp_hdr(oct, &hdr) == 0 &&
                                 hdr && hdr->avp_value)
                                 group_grant = hdr->avp_value->u64;
+                            else if (fd_msg_search_avp(gsu,
+                                        dict_avp("CC-Time"), &oct) == 0 &&
+                                oct && fd_msg_avp_hdr(oct, &hdr) == 0 &&
+                                hdr && hdr->avp_value)
+                                group_grant = hdr->avp_value->u32;
                         }
 
                         printf("GROUP idx=%d rg=%ld si=%ld result=%u "
@@ -421,13 +449,16 @@ static int send_ccr(const char *step, int type, int number, uint64_t value,
             return -1;
         }
         if (type == 1) {
-            if (avp_add_u64(NULL, unit, "CC-Total-Octets",
-                        opt.requested) != 0) {
-                fprintf(stderr, "%s: cannot add requested octets\n", step);
+            if (requested_unit_add(unit, opt.requested,
+                        opt.unit_time) != 0) {
+                fprintf(stderr, "%s: cannot add requested units\n", step);
                 fd_msg_free(msg);
                 return -1;
             }
-        } else if (used_unit_add(unit, value, form) != 0) {
+        } else if (type == 4) {
+            /* SMS event charging carries no requested/used unit. */
+        } else if (used_unit_add_kind(unit, value, form,
+                    opt.unit_time) != 0) {
             fprintf(stderr, "%s: cannot add used units\n", step);
             fd_msg_free(msg);
             return -1;
@@ -482,18 +513,21 @@ static int send_ccr(const char *step, int type, int number, uint64_t value,
             if (type == 1) {
                 if (fd_msg_avp_new(dict_avp("Requested-Service-Unit"), 0,
                             &unit) != 0 ||
-                    avp_add_u64(NULL, unit, "CC-Total-Octets",
-                            spec.requested) != 0 ||
+                    requested_unit_add(unit, spec.requested,
+                            opt.unit_time) != 0 ||
                     fd_msg_avp_add(mscc, MSG_BRW_LAST_CHILD, unit) != 0) {
                     fprintf(stderr, "%s: cannot build Requested-Service-Unit "
                             "%d\n", step, g);
                     fd_msg_free(msg);
                     return -1;
                 }
+            } else if (type == 4) {
+                /* SMS event charging carries no requested/used unit. */
             } else {
                 if (fd_msg_avp_new(dict_avp("Used-Service-Unit"), 0,
                             &unit) != 0 ||
-                    used_unit_add(unit, spec.used, form) != 0 ||
+                    used_unit_add_kind(unit, spec.used, form,
+                            opt.unit_time) != 0 ||
                     fd_msg_avp_add(mscc, MSG_BRW_LAST_CHILD, unit) != 0) {
                     fprintf(stderr, "%s: cannot build Used-Service-Unit "
                             "%d\n", step, g);
@@ -683,7 +717,9 @@ static void usage(const char *argv0)
         "          [--mscc rg:si:requested:used]... [--mscc-u ...]...\n"
         "          [--mscc-t ...]... [--mscc-u-list]\n"
         "          [--no-mscc] [--no-mscc-u] [--no-mscc-t]\n"
-        "          [--start-number N] [--replay-update-after-terminate]\n", argv0);
+        "          [--start-number N] [--replay-update-after-terminate]\n"
+        "          [--service-context ID] [--unit time|octets]\n"
+        "          [--event] [--duplicate-event]\n", argv0);
 }
 
 int main(int argc, char **argv)
@@ -721,6 +757,10 @@ int main(int argc, char **argv)
         { "service-identifier", required_argument, NULL, 'n' },
         { "omit-rating-group", no_argument, NULL, 'G' },
         { "omit-service-identifier", no_argument, NULL, 'N' },
+        { "service-context", required_argument, NULL, 1010 },
+        { "unit",            required_argument, NULL, 1011 },
+        { "event",           no_argument,       NULL, 1012 },
+        { "duplicate-event", no_argument,       NULL, 1013 },
         { "debug",           no_argument, NULL, 'd' },
         { "help",            no_argument, NULL, 'h' },
         { NULL, 0, NULL, 0 }
@@ -761,6 +801,19 @@ int main(int argc, char **argv)
         case 'a': opt.apn = optarg; break;
         case 's': opt.session = optarg; break;
         case 'q': opt.requested = parse_u64(optarg, "requested"); break;
+        case 1010: opt.service_context = optarg; break;
+        case 1011:
+            if (!strcmp(optarg, "time")) {
+                opt.unit_time = 1;
+            } else if (!strcmp(optarg, "octets")) {
+                opt.unit_time = 0;
+            } else {
+                fprintf(stderr, "unknown --unit '%s'\n", optarg);
+                return 64;
+            }
+            break;
+        case 1012: opt.event_mode = 1; break;
+        case 1013: opt.event_mode = 1; opt.duplicate_event = 1; break;
         case 'u':
             if (opt.update_count >= MAX_UPDATES) {
                 fprintf(stderr, "too many --update-used values\n");
@@ -933,6 +986,22 @@ int main(int argc, char **argv)
     }
     printf("PEER open\n");
     fflush(stdout);
+
+    /*
+     * Ro SMS event charging: one CCR-E at the next request number. The replay
+     * resends the same number so the operation ledger, not the process state,
+     * has to prove idempotency.
+     */
+    if (opt.event_mode) {
+        const mscc_spec_t *specs = opt.mscc_count > 0 ? opt.mscc : NULL;
+
+        rc |= send_ccr("E", 4, number++, 0, opt.form, 2001, specs,
+                opt.mscc_count, opt.no_mscc);
+        if (opt.duplicate_event)
+            rc |= send_ccr("E-dup", 4, number - 1, 0, opt.form, 2001, specs,
+                    opt.mscc_count, opt.no_mscc);
+        goto done;
+    }
 
     if (!opt.skip_initial) {
         rc |= send_ccr("I", 1, number++, 0, opt.form, opt.expect_initial,

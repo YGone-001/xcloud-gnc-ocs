@@ -19,6 +19,9 @@ CI_FAST_SUITES=(
     isolation-negatives
     http-boundary
     tariff-preflight
+    tariff-selection
+    gy-service-identity
+    diameter-smoke
 )
 
 # Full CI is the complete matrix: the fast subset plus every remaining suite.
@@ -42,6 +45,7 @@ CI_FULL_SUITES=(
     gy-durable-allocation
     tariff-preflight
     session-lifecycle
+    diameter-smoke
     diameter-gy
     reconciliation-suites
 )
@@ -68,6 +72,7 @@ ci_suite_title() {
         gy-durable-allocation)  echo "Gy durable allocation and crash recovery" ;;
         tariff-preflight)       echo "Tariff configuration compatibility preflight" ;;
         session-lifecycle)      echo "Session lifecycle cleanup through the daemon" ;;
+        diameter-smoke)         echo "Encoded Diameter smoke (Gy, Ro voice, Ro SMS)" ;;
         diameter-gy)            echo "Diameter Gy integration" ;;
         reconciliation-suites)  echo "Reconciliation and repair suites" ;;
         *) echo "$1" ;;
@@ -136,6 +141,8 @@ ci_suite_run() {
                 OCS_TEST_LIFECYCLE_INTERVAL=2 \
                 ./misc/tools/ocs/run-recon-isolated.sh \
                 misc/tools/ocs/test-session-lifecycle-cleanup.sh ;;
+        diameter-smoke)
+            ./misc/tools/ocs/test-diameter-smoke.sh ;;
         diameter-gy)
             ./misc/tools/ocs/test-diameter-gy.sh ;;
         reconciliation-suites)
