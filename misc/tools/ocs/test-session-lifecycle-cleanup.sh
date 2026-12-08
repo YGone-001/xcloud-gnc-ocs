@@ -95,6 +95,24 @@ active_resv() {
 settled_resv() {
     m "print(db.ocs_reservations.countDocuments({imsi:'$IMSI',state:'settled'}));"
 }
+# Total and per-state counts from one aggregation: each document is counted
+# exactly once with the state it had when read, so "active + settled" cannot
+# count the same row twice while the scanner moves it between states.
+fixture_counts() { # prints "<total> <active> <settled>"
+    m "
+       var r = db.ocs_reservations.aggregate([
+           { \$match: { imsi: '$IMSI' } },
+           { \$group: { _id: '\$state', n: { \$sum: 1 } } }
+       ]).toArray();
+       var t = 0, a = 0, s = 0;
+       r.forEach(function (x) {
+           t += x.n;
+           if (x._id === 'active') { a = x.n; }
+           if (x._id === 'settled') { s = x.n; }
+       });
+       print(t + ' ' + a + ' ' + s);
+    "
+}
 archive_count() {
     m "print(db.ocs_gy_operation_archive.countDocuments({imsi:'$IMSI'}));"
 }
@@ -114,7 +132,14 @@ OLD="$(date -u -d '3 hours ago' +%FT%TZ)"
 echo ""
 echo "== D1: stale multi-service session is settled before close =="
 seed "lifecycle-multi;1" 2100 "$OLD" 3 700
-eq "$(active_resv)" 3 "D1: three active reservations seeded"
+# The daemon scans every couple of seconds, so on a fast runner it can settle the
+# freshly seeded reservations before this count returns. The precondition is that
+# the fixture exists: exactly three reservations, each pending or already settled
+# by the scanner. Counting the states in one aggregation keeps the assertion from
+# racing the scanner or counting one document twice.
+read -r D1_TOTAL D1_ACTIVE D1_SETTLED <<< "$(fixture_counts)"
+eq "$D1_TOTAL" 3 "D1: three reservations seeded"
+eq "$((D1_ACTIVE + D1_SETTLED))" "$D1_TOTAL" "D1: seeded reservations are pending or settled"
 if wait_clean 45 1 3; then pass "D1: daemon settled and closed the session";
 else fail "D1: cleanup did not converge (closed=$(closed_count) settled=$(settled_resv))"; fi
 eq "$(balance_of)" "0 0 100000" "D1: reserved quota returned exactly once"
