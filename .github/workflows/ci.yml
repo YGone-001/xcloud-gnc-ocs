@@ -160,6 +160,12 @@ jobs:
       - name: Gy durable allocation and crash recovery
         run: ./misc/tools/ocs/run-recon-isolated.sh misc/tools/ocs/test-gy-durable-allocation.sh
 
+      - name: Tariff configuration compatibility preflight
+        run: ./misc/tools/ocs/run-recon-isolated.sh misc/tools/ocs/test-tariff-preflight.sh
+
+      - name: Session lifecycle cleanup through the daemon
+        run: OCS_TEST_LIFECYCLE=1 OCS_TEST_LIFECYCLE_IMSI=999000000005010 OCS_TEST_LIFECYCLE_INTERVAL=2 ./misc/tools/ocs/run-recon-isolated.sh misc/tools/ocs/test-session-lifecycle-cleanup.sh
+
       - name: Diameter Gy integration (transport, lifecycle, 64-bit matrix)
         run: ./misc/tools/ocs/test-diameter-gy.sh
 

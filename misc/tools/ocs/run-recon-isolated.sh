@@ -221,17 +221,54 @@ openssl req -x509 -newkey rsa:2048 -nodes -days 1 \
 cp "$WORK/ocs.crt" "$WORK/ca.crt"
 
 # ── generated OCS configuration (no inheritance) ─────────────────────
-cat > "$WORK/ocs.yaml" <<EOF
-db_uri: $URI
-logger:
-  file:
-    path: $WORK/ocs.log
-  level: info
-global:
-  max:
-    ue: 64
-ocs:
-  freeDiameter: $WORK/ocs.conf
+# Lifecycle configuration for daemon-level cleanup qualification.
+# Disabled by default; enabled only when the qualification suite asks for it.
+LC_IMSI="${OCS_TEST_LIFECYCLE_IMSI:-}"
+LC_INTERVAL="${OCS_TEST_LIFECYCLE_INTERVAL:-3}"
+LC_INACTIVITY="${OCS_TEST_LIFECYCLE_INACTIVITY:-600}"
+if [ "${OCS_TEST_LIFECYCLE:-0}" = "1" ] && [ -n "$LC_IMSI" ]; then
+    LIFECYCLE_BLOCK="$(cat <<LCEOF
+  session_lifecycle:
+    enabled: true
+    scan:
+      startup: true
+      interval: $LC_INTERVAL
+    execution:
+      dry_run: false
+      manual_enabled: true
+      automatic_enabled: true
+      max_per_scan: 2
+      activation_budget:
+        mode: unlimited
+    thresholds:
+      inactivity: $LC_INACTIVITY
+      very_stale: $((LC_INACTIVITY * 2))
+      max_lifetime: $((LC_INACTIVITY * 4))
+      confirmation_scans: 1
+    recovery:
+      closing_timeout: 60
+    scope:
+      automatic_imsi_mode: allowlist
+      automatic_imsi_allowlist:
+        - "$LC_IMSI"
+    policies:
+      session_only:
+        enabled: true
+        automatic: false
+        apns:
+          - internet
+      safe:
+        enabled: true
+        automatic: true
+        apns:
+          - internet
+    advanced:
+      initial_periodic_delay: 1
+      cleanup_cooldown: 0
+LCEOF
+)"
+else
+    LIFECYCLE_BLOCK="$(cat <<LCEOF
   session_lifecycle:
     enabled: true
     scan:
@@ -258,6 +295,22 @@ ocs:
         automatic: false
         apns:
           - internet
+LCEOF
+)"
+fi
+
+cat > "$WORK/ocs.yaml" <<EOF
+db_uri: $URI
+logger:
+  file:
+    path: $WORK/ocs.log
+  level: info
+global:
+  max:
+    ue: 64
+ocs:
+  freeDiameter: $WORK/ocs.conf
+${LIFECYCLE_BLOCK}
   metrics:
     server:
       - address: 127.0.0.1

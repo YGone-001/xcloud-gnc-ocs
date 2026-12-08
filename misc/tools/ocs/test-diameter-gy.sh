@@ -966,6 +966,75 @@ read -r USED RES AVAIL TOTAL <<<"$(balance "$IMSI_F")"
 assert_eq "F8: missing tariff charges nothing" 0 "$USED"
 
 
+
+# ── 8b. rejected INITIAL must not create a session ──────────────────
+echo ""
+echo "== F9: refused INITIAL session lifecycle =="
+
+IMSI_RJ=999000000002010
+seed_exec "$IMSI_RJ" "reject-i;1" plan_reject "$TWO_RULES" 100000
+mongosh_q "db.ocs_tariff_plans.deleteMany({plan_id:'plan_reject'});" >/dev/null 2>&1
+peer_run reject-i "$IMSI_RJ" "reject-i;1" --requested 600 \
+    --mscc "1001:1:600:0" --expect-initial 5012 --skip-terminate --expect-groups 1
+assert_eq "F9: missing tariff is refused" 1 \
+    "$(echo "$PEER_OUT" | grep -c '^RESULT I result=5012 ')"
+assert_eq "F9: refused INITIAL creates no session row" missing \
+    "$(session_state 'reject-i;1')"
+assert_eq "F9: refused INITIAL creates no reservation" 0 \
+    "$(resv_count 'reject-i;1')"
+assert_eq "F9: refusal is kept as outcome evidence" 1 \
+    "$(mongosh_q "print(db.ocs_gy_request_outcomes.countDocuments({session_id:'reject-i;1'}))" | tr -d '\r')"
+
+# Identical retransmission of the refused request must not accumulate rows.
+peer_run reject-i2 "$IMSI_RJ" "reject-i;1" --requested 600 \
+    --mscc "1001:1:600:0" --expect-initial 5012 --skip-terminate --expect-groups 1
+assert_eq "F9: refused replay is still refused" 1 \
+    "$(echo "$PEER_OUT" | grep -c '^RESULT I result=5012 ')"
+assert_eq "F9: refused replay creates no session row" missing \
+    "$(session_state 'reject-i;1')"
+assert_eq "F9: refused replay keeps one outcome" 1 \
+    "$(mongosh_q "print(db.ocs_gy_request_outcomes.countDocuments({session_id:'reject-i;1'}))" | tr -d '\r')"
+
+# Inactive subscriber.
+IMSI_IN=999000000002011
+seed_exec "$IMSI_IN" "inactive;1" plan_inactive "$TWO_RULES" 100000
+mongosh_q "db.ocs_subscribers.updateOne({imsi:'$IMSI_IN'},{\$set:{status:'suspended'}});" >/dev/null 2>&1
+peer_run inactive "$IMSI_IN" "inactive;1" --requested 600 \
+    --mscc "1001:1:600:0" --expect-initial 5012 --skip-terminate --expect-groups 1
+assert_eq "F9: inactive subscriber is refused" 1 \
+    "$(echo "$PEER_OUT" | grep -c '^RESULT I result=5012 ')"
+assert_eq "F9: inactive subscriber gets no session" missing "$(session_state 'inactive;1')"
+
+# No available quota: the contract answers an authorized zero grant with FUI,
+# not a refusal. The session exists and holds no reservation.
+IMSI_Q=999000000002012
+seed_exec "$IMSI_Q" "noquota;1" plan_noquota "$TWO_RULES" 0
+peer_run noquota "$IMSI_Q" "noquota;1" --requested 600 \
+    --mscc "1001:1:600:0" --expect-initial 2001 --skip-terminate --expect-groups 1
+assert_eq "F9: exhausted balance answers zero grant with FUI" 1 \
+    "$(echo "$PEER_OUT" | grep -c '^RESULT I result=2001 granted=0')"
+assert_eq "F9: zero-quota session exists" active "$(session_state 'noquota;1')"
+assert_eq "F9: zero-quota session holds no reservation" 0 "$(resv_count 'noquota;1')"
+
+# Intentional zero grant stays a successful, zero-rated session.
+IMSI_Z=999000000002013
+ZERO_RULES='[{rule_id:"zero",apn:"internet",rating_group:NumberLong(1001),service_identifier:NumberLong(1),unit:"octets",quota_per_grant:NumberLong(0),charging_type:"data_volume"}]'
+seed_exec "$IMSI_Z" "zero;1" plan_zero "$ZERO_RULES" 100000
+peer_run zero "$IMSI_Z" "zero;1" --requested 500 \
+    --mscc "1001:1:500:0" --expect-initial 2001 --skip-terminate --expect-groups 1
+assert_eq "F9: intentional zero grant is accepted" 1 \
+    "$(echo "$PEER_OUT" | grep -c '^RESULT I result=2001 granted=0')"
+assert_eq "F9: zero grant still creates the session" active "$(session_state 'zero;1')"
+assert_eq "F9: zero grant creates no reservation" 0 "$(resv_count 'zero;1')"
+
+# A later legitimate INITIAL on a new session works normally.
+seed_exec "$IMSI_RJ" "reject-ok;1" plan_reject_ok "$TWO_RULES" 100000
+peer_run reject-ok "$IMSI_RJ" "reject-ok;1" --requested 600 \
+    --mscc "1001:1:600:0" --expect-initial 2001 --skip-terminate --expect-groups 1
+assert_eq "F9: a valid INITIAL after a refusal succeeds" 1 \
+    "$(echo "$PEER_OUT" | grep -c '^RESULT I result=2001 granted=1000')"
+assert_eq "F9: the valid session is active" active "$(session_state 'reject-ok;1')"
+assert_eq "F9: the valid session holds one reservation" 1 "$(active_resv_count 'reject-ok;1')"
 # ── 9. changing service sets on the wire ─────────────────────────────
 echo ""
 echo "== reordered, reintroduced and retransmitted service sets =="
