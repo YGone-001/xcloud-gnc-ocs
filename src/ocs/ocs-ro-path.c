@@ -608,6 +608,23 @@ static int ocs_ro_extract_user_part(const char *uri,
  * Caller-pays is the default Ro policy, so this is the primary lookup;
  * the Subscription-Id is only a fallback when the caller cannot be found.
  */
+/* 用户部分是否为 IMSI 形式（纯数字、14~15 位）。 */
+static int ocs_ro_looks_like_imsi(const char *s)
+{
+    size_t len;
+    size_t i;
+
+    if (!s || !s[0])
+        return 0;
+    len = strlen(s);
+    if (len < 14 || len > 15)
+        return 0;
+    for (i = 0; i < len; i++)
+        if (s[i] < '0' || s[i] > '9')
+            return 0;
+    return 1;
+}
+
 static int ocs_ro_resolve_caller_imsi(const char *calling_party,
         char *imsi, size_t imsi_len,
         char *source, size_t source_len)
@@ -620,15 +637,33 @@ static int ocs_ro_resolve_caller_imsi(const char *calling_party,
     if (ocs_ro_extract_user_part(calling_party,
             msisdn, sizeof(msisdn)) != 0)
         return -1;
-    if (ocs_db_find_subscriber_by_msisdn(msisdn, &sub) != OGS_OK
-            || !sub.imsi[0])
-        return -1;
 
-    ogs_cpystrn(imsi, sub.imsi, imsi_len);
-    if (source && source_len > 0)
-        snprintf(source, source_len,
-                "calling-party-address(%s)", msisdn);
-    return 0;
+    if (ocs_db_find_subscriber_by_msisdn(msisdn, &sub) == OGS_OK
+            && sub.imsi[0]) {
+        ogs_cpystrn(imsi, sub.imsi, imsi_len);
+        if (source && source_len > 0)
+            snprintf(source, source_len,
+                    "calling-party-address(%s)", msisdn);
+        return 0;
+    }
+
+    /*
+     * 终端也可能用 IMPU 形式作主叫，例如
+     *   P-Asserted-Identity: <sip:460020000000005@ims.mnc002.mcc460.3gppnetwork.org>
+     * 此时用户部分就是 IMSI，按 MSISDN 查不到就按 IMSI 直接兜底，
+     * 否则该用户的短信/呼叫会因"取不到 IMSI"被计费拒绝。
+     */
+    if (ocs_ro_looks_like_imsi(msisdn)
+            && ocs_db_find_subscriber_by_imsi(msisdn, &sub) == OGS_OK
+            && sub.imsi[0]) {
+        ogs_cpystrn(imsi, sub.imsi, imsi_len);
+        if (source && source_len > 0)
+            snprintf(source, source_len,
+                    "calling-party-imsi(%s)", msisdn);
+        return 0;
+    }
+
+    return -1;
 }
 
 /*
@@ -697,6 +732,9 @@ int ocs_ro_handle_ccr(struct msg **msg, struct avp *avp,
             }
             ogs_cpystrn(imsi, caller_imsi, OCS_RO_MAX_IMSI_LEN);
             ogs_cpystrn(imsi_source, caller_source, sizeof(imsi_source));
+            ogs_info("[ocs] Ro caller-pays: resolved caller imsi=%s "
+                     "source=%s role=%s",
+                    imsi, imsi_source, ocs_ro_role_name(role_of_node));
         } else if (subscription_imsi[0]) {
             if (role_of_node == 1) {
                 ogs_error("[ocs] Ro caller-pays: terminating CCR but "
