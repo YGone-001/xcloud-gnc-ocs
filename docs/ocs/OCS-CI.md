@@ -20,7 +20,7 @@ qualification call it, so they cannot drift apart.
 ## 2. Fast CI
 
 Trigger: every push to `develop`, every pull request, and manual dispatch. Target wall clock
-5–10 minutes; measured locally at about 3 minutes of suites.
+5–10 minutes; measured locally at 5 min 35 s wall clock for 332 s of suites.
 
 | Suite | Why it is fast-critical |
 |---|---|
@@ -34,8 +34,17 @@ Trigger: every push to `develop`, every pull request, and manual dispatch. Targe
 | `isolation-negatives` | forged environment and cross-instance rejection |
 | `http-boundary` | production HTTP handler database boundary |
 | `tariff-preflight` | tariff compatibility and fail-closed selection |
+| `tariff-selection` | rule eligibility, specificity, priority and ambiguity (25 s) |
+| `gy-service-identity` | service key identity and absent-vs-zero identifiers (17 s) |
+| `diameter-smoke` | encoded Diameter: Gy grant/settle/terminate, replay, refusal, Ro voice, Ro SMS (58 s) |
 
 A Fast failure blocks deployment of that candidate.
+
+`diameter-smoke` is a selection, not a matrix: it sends real encoded messages through the
+production handlers with the same synthetic peer the Full matrix uses, and asserts the financial
+state after each step. It covers Gy CCR-I/U/T with a grant, duplicate CCR-U/CCR-T replayed without
+a second debit, a refused INITIAL with no side effects, Ro voice CCR-I/U/T with CC-Time, and a Ro
+SMS CCR-E whose request number is replayed. The complete 16-minute Gy matrix stays in Full CI.
 
 ## 3. Full CI
 
@@ -65,6 +74,25 @@ trigger name and `cancel-in-progress` is disabled for `workflow_dispatch`.
 ```bash
 ./misc/tools/ocs/run-full-qualification.sh
 ```
+
+Execution boundary before and after the run:
+
+* A cooperative lock (`${TMPDIR:-/tmp}`/ocs-qualification.lock) refuses to start a
+  second qualification; a standalone group run takes `ocs-ci-group.lock` so two groups
+  cannot bind the same fixed test ports.
+* The source SHA, `git status` output and `git diff HEAD` hash are captured before
+  the build and compared after the suites.
+* Each isolated artifact (`ocsd`, both harnesses, the synthetic peer, the smoke script)
+  is hashed before and after.
+* The production startup binary hash, its inode, and the live `ocsd` PID with executable
+  path and start time are captured before and after.
+* A change to the tree or the artifacts exits 5 and prints
+  `ABORTED_EXTERNAL_INTERFERENCE`; a change to the production binary or the live process
+  exits 4. Neither is reported as PASS.
+
+The locks are cooperative. They stop a second run that respects them; they cannot stop another
+session from editing the tree or replacing `install/bin/ocsd`. The fingerprint comparison is
+the backstop, and it reports interference instead of ignoring it.
 
 It rebuilds the isolated prefix from the current working tree, verifies that the harnesses and
 `install-isolated/bin/ocsd` exist, runs the full group through the same registry, prints a
@@ -135,14 +163,15 @@ is not PASS, and a Fast pass is not a Full pass.
 | stale-worker fencing | `stale-worker` | no | yes | yes |
 | accounting contract | `accounting-contract` | yes | yes | yes |
 | Gy mutation fencing | `gy-mutation-fencing` | yes | yes | yes |
-| tariff selection | `tariff-selection` | no | yes | yes |
-| service identity | `gy-service-identity` | no | yes | yes |
+| tariff selection | `tariff-selection` | yes | yes | yes |
+| service identity | `gy-service-identity` | yes | yes | yes |
 | multi-service execution | `gy-multi-exec` | no | yes | yes |
 | fence capacity | `gy-fence-capacity` | no | yes | yes |
 | fence retirement | `gy-fence-retirement` | no | yes | yes |
 | durable allocation | `gy-durable-allocation` | yes | yes | yes |
 | tariff preflight | `tariff-preflight` | yes | yes | yes |
 | session lifecycle cleanup | `session-lifecycle` | yes | yes | yes |
+| Diameter protocol smoke (Gy, Ro voice, Ro SMS) | `diameter-smoke` | yes | yes | yes |
 | Diameter Gy integration | `diameter-gy` | no | yes | yes |
 | reconciliation + repair (9 scripts) | `reconciliation-suites` | no | yes | yes |
 

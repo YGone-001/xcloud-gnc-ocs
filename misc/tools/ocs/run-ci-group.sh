@@ -41,6 +41,32 @@ done
 
 cd "$ROOT" || exit 3
 
+# Serialise groups: every suite binds the same fixed test ports. The canonical
+# qualification already holds the outer lock and sets OCS_QUALIFICATION_LOCK_HELD,
+# so only standalone group runs take this one. The lock is cooperative: it
+# cannot stop a process that ignores it, which is why the qualification keeps
+# its own source/artifact drift checks.
+LOCK_DIR="${TMPDIR:-/tmp}/ocs-ci-group.lock"
+GROUP_LOCK_HELD=0
+if [ "${OCS_QUALIFICATION_LOCK_HELD:-0}" != "1" ]; then
+    for attempt in 1 2; do
+        if mkdir "$LOCK_DIR" 2>/dev/null; then
+            printf '%s %s\n' "$$" "$(date -u +%s)" > "$LOCK_DIR/holder"
+            GROUP_LOCK_HELD=1
+            break
+        fi
+        holder="$(awk '{print $1}' "$LOCK_DIR/holder" 2>/dev/null || true)"
+        if [ -n "$holder" ] && kill -0 "$holder" 2>/dev/null; then
+            echo "ABORT: another suite group is running (pid $holder)" >&2
+            exit 6
+        fi
+        echo "removing stale group lock (holder '${holder:-unknown}' is gone)"
+        rm -rf "$LOCK_DIR"
+    done
+    [ "$GROUP_LOCK_HELD" = "1" ] || { echo "ABORT: cannot acquire $LOCK_DIR" >&2; exit 6; }
+    trap 'rm -rf "$LOCK_DIR"' EXIT INT TERM
+fi
+
 HEAD="$(git rev-parse HEAD 2>/dev/null || echo unknown)"
 DIRTY="$(git status --porcelain 2>/dev/null | wc -l)"
 LOG_DIR="${TMPDIR:-/tmp}/ocs-ci-${GROUP}-$$"
