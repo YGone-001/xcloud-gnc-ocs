@@ -181,7 +181,9 @@ is not PASS, and a Fast pass is not a Full pass.
 |---|---|---|
 | Previous workflow (#28, `12507f6`) | 37 min job | sequential, 29 steps, everything on every push |
 | Previous workflow, same SHA, test time | 2224 s | 1010 s Diameter + 546 s reconciliation + 422 s legacy |
-| Local Fast group (10 suites) | 192–195 s | measured 2026-12-08, warm build |
-| Local full qualification | see final report | includes rebuild |
-| Remote Fast CI | pending push | target 5–10 min |
+| Local Fast group (10 suites, first split) | 192–195 s | measured 2026-12-08, warm build |
+| Remote Fast CI, first split (#32, `bdb975b`) | 244 s job | 10 suites |
+| Local Fast group (13 suites, closing candidate) | 332 s suites, 335 s wall clock | `461abff`, warm build |
+| Remote Fast CI, closing candidate (#34, `461abff`) | 298 s job, 301 s workflow | 13 suites incl. `diameter-smoke` |
+| Local full qualification, 22 suites (`461abff`) | 2612 s suites, 2617 s elapsed | includes rebuild, clean drift check |
 | Remote Full CI | pending manual run | complete matrix |
