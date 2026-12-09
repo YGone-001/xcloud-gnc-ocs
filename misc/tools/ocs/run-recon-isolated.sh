@@ -514,6 +514,33 @@ if [ -n "${OCS_TEST_USAGE_SCHEMA:-}" ]; then
             " >/dev/null || { echo "ABORT: cannot create both Usage indexes" >&2; exit 3; }
             ;;
         none) ;;
+        partial)
+            mongosh "$URI" --quiet --eval "
+                db.ocs_usage_records.createIndex(
+                    {session_id:1, cc_request_type:1, cc_request_number:1,
+                     service_key:1},
+                    {unique:true, name:'service_usage_unique',
+                     partialFilterExpression:{service_key:{\$exists:true}}});
+            " >/dev/null || { echo "ABORT: cannot create the partial Usage index" >&2; exit 3; }
+            ;;
+        wrong_order)
+            mongosh "$URI" --quiet --eval "
+                db.ocs_usage_records.createIndex(
+                    {service_key:1, session_id:1, cc_request_type:1,
+                     cc_request_number:1},
+                    {unique:true, name:'service_usage_unique'});
+            " >/dev/null || { echo "ABORT: cannot create the wrong-order Usage index" >&2; exit 3; }
+            ;;
+        extra_unique)
+            mongosh "$URI" --quiet --eval "
+                db.ocs_usage_records.createIndex(
+                    {session_id:1, cc_request_type:1, cc_request_number:1,
+                     service_key:1},
+                    {unique:true, name:'service_usage_unique'});
+                db.ocs_usage_records.createIndex({imsi:1},
+                    {unique:true, name:'unexpected_imsi_unique'});
+            " >/dev/null || { echo "ABORT: cannot create the extra unique index" >&2; exit 3; }
+            ;;
         *)
             echo "ABORT: unknown OCS_TEST_USAGE_SCHEMA '$OCS_TEST_USAGE_SCHEMA'" >&2
             exit 3 ;;

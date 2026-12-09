@@ -24,6 +24,8 @@ CI_FAST_SUITES=(
     diameter-smoke
     daemon-crash-smoke
     session-closure-race
+    session-admission-race
+    multi-service-crash-smoke
     multi-service-usage
 )
 
@@ -51,6 +53,10 @@ CI_FULL_SUITES=(
     diameter-smoke
     daemon-crash-recovery
     session-closure-race
+    session-admission-race
+    session-cleanup-crash
+    multi-service-crash-smoke
+    multi-service-crash-recovery
     multi-service-usage
     usage-schema-compat
     usage-index-migration
@@ -84,6 +90,10 @@ ci_suite_title() {
         daemon-crash-smoke)     echo "Daemon crash recovery smoke (two durable boundaries)" ;;
         daemon-crash-recovery)  echo "Daemon crash recovery across every durable boundary" ;;
         session-closure-race)   echo "Session closure concurrent with a CCR-U" ;;
+        session-admission-race) echo "Durable session admission versus cleanup claim" ;;
+        session-cleanup-crash)   echo "Cleanup crash between two service settlements" ;;
+        multi-service-crash-smoke) echo "Multi-service daemon crash smoke (two boundaries)" ;;
+        multi-service-crash-recovery) echo "Multi-service daemon crash recovery across boundaries" ;;
         multi-service-usage)    echo "Multi-service Usage persistence under the service-aware index" ;;
         usage-schema-compat)    echo "Multi-service refusal under incompatible Usage indexes" ;;
         usage-index-migration)  echo "Usage index preflight, migration and post-migration multi-service" ;;
@@ -141,7 +151,12 @@ ci_suite_run() {
         gy-service-identity)
             ./misc/tools/ocs/run-recon-isolated.sh misc/tools/ocs/test-gy-service-identity.sh ;;
         gy-multi-exec)
-            ./misc/tools/ocs/run-recon-isolated.sh misc/tools/ocs/test-gy-multi-exec.sh ;;
+            OCS_TEST_USAGE_SCHEMA=service \
+                ./misc/tools/ocs/run-recon-isolated.sh \
+                misc/tools/ocs/test-gy-multi-exec.sh ;;
+        diameter-gy)
+            OCS_TEST_USAGE_SCHEMA=service \
+                ./misc/tools/ocs/test-diameter-gy.sh ;;
         gy-fence-capacity)
             ./misc/tools/ocs/run-recon-isolated.sh misc/tools/ocs/test-gy-fence-capacity.sh ;;
         gy-fence-retirement)
@@ -175,8 +190,23 @@ ci_suite_run() {
                 OCS_TEST_FAULT_POINT=before-session-close \
                 OCS_TEST_FAULT_ACTION=hold \
                 ./misc/tools/ocs/test-session-closure-race.sh ;;
-        diameter-gy)
-            ./misc/tools/ocs/test-diameter-gy.sh ;;
+        session-admission-race)
+            OCS_TEST_LIFECYCLE=1 OCS_TEST_LIFECYCLE_IMSI=999000000005220 \
+                OCS_TEST_LIFECYCLE_INTERVAL=2 \
+                OCS_TEST_FAULT_POINT=after-session-admit \
+                OCS_TEST_FAULT_ACTION=hold \
+                ./misc/tools/ocs/test-session-admission-race.sh ;;
+        session-cleanup-crash)
+            OCS_TEST_LIFECYCLE=1 OCS_TEST_LIFECYCLE_IMSI=999000000005230 \
+                OCS_TEST_LIFECYCLE_INTERVAL=2 \
+                OCS_TEST_FAULT_POINT=session-cleanup \
+                OCS_TEST_FAULT_SKIP=1 OCS_TEST_FAULT_ACTION=crash \
+                ./misc/tools/ocs/test-session-cleanup-crash.sh ;;
+        multi-service-crash-smoke)
+            OCS_MS_CRASH_CASES='after-service-grant:initial:0\nafter-service-settle:update:0' \
+                ./misc/tools/ocs/test-multi-service-crash-matrix.sh ;;
+        multi-service-crash-recovery)
+            ./misc/tools/ocs/test-multi-service-crash-matrix.sh ;;
         reconciliation-suites)
             set -e
             for s in test-reconciliation.sh test-reconciliation-history.sh \

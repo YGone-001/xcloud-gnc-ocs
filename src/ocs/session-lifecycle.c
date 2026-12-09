@@ -3020,6 +3020,12 @@ void ocs_session_lifecycle_periodic_scan(void)
 
     ogs_info("[ocs] periodic lifecycle scan: auto_cleanup=true");
 
+    /*
+     * Reclaim admissions whose allocation already committed or never became
+     * durable. A live admission is left intact and blocks the claim below.
+     */
+    (void)ocs_db_gy_release_stale_admissions();
+
     /* Step 1: Recover interrupted cleanups */
     recover_closing_sessions();
 
@@ -3035,6 +3041,7 @@ void ocs_session_lifecycle_periodic_scan(void)
          */
         ocs_session_lifecycle_scan(false, OCS_LIFECYCLE_CONFIRMATION_EXECUTE);
     }
+    ocs_metrics_inst_global_inc(OCS_METR_GLOB_CTR_LIFECYCLE_SCAN_TOTAL);
 }
 
 /*

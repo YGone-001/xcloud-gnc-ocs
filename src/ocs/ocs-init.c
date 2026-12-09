@@ -120,6 +120,13 @@ int ocs_initialize(void)
                      "allocation(s)", recovered);
         else if (recovered < 0)
             ogs_error("[ocs] startup allocation recovery scan failed");
+        {
+            int released = ocs_db_gy_release_stale_admissions();
+
+            if (released > 0)
+                ogs_warn("[ocs] startup recovery released %d stale session "
+                         "admission(s)", released);
+        }
     }
 
     /*

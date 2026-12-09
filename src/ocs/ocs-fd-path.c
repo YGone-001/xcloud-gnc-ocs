@@ -906,6 +906,7 @@ static int ocs_gy_ccr_cb(
             ocs_db_gy_outcome_t existing;
             int outcome_exists = 0;
             int replayable = 0;
+            int quarantined = 0;
 
             ocs_gy_request_id(imsi, sid ? (char *)sid : "",
                     cc_request_type, cc_request_number, request_id);
@@ -916,6 +917,9 @@ static int ocs_gy_ccr_cb(
                 if (existing.state == 1 &&
                     !strcmp(existing.fingerprint, fingerprint))
                     replayable = 1;
+                if (existing.state == 3 &&
+                    !strcmp(existing.fingerprint, fingerprint))
+                    quarantined = 1;
             }
 
             /*
@@ -947,7 +951,12 @@ static int ocs_gy_ccr_cb(
                 }
             }
 
-            if (!replayable && sid &&
+            /*
+             * A quarantined outcome is resumable even after the session was
+             * closed: only the missing Usage insert remains, and it must still
+             * be attempted so the durable financial evidence becomes complete.
+             */
+            if (!replayable && !quarantined && sid &&
                 cc_request_type ==
                     OGS_DIAM_GY_CC_REQUEST_TYPE_UPDATE_REQUEST) {
                 char st[16] = "";
@@ -956,6 +965,30 @@ static int ocs_gy_ccr_cb(
                         OGS_OK || strcmp(st, "active") != 0) {
                     ogs_warn("[ocs] CCR-U session not active: "
                              "session=%s state=%s", (char *)sid, st);
+                    return ocs_gy_send_error_cca(msg,
+                            "DIAMETER_UNABLE_TO_COMPLY",
+                            cc_request_type, cc_request_number);
+                }
+            }
+
+            /*
+             * Termination is a session-wide claim. It must not run while an
+             * UPDATE holds an admission, otherwise the new reservation could
+             * be inserted after the termination settled and closed the
+             * session. An active session is claimed here; the claim also
+             * freezes new admission. A session already closing/closed keeps
+             * the existing recovery path (no claim is needed).
+             */
+            if (!replayable && !quarantined && sid &&
+                cc_request_type ==
+                    OGS_DIAM_GY_CC_REQUEST_TYPE_TERMINATION_REQUEST) {
+                char st[16] = "";
+
+                if (ocs_db_get_session_state((char *)sid, st, sizeof(st)) ==
+                        OGS_OK && !strcmp(st, "active") &&
+                    ocs_db_claim_session_termination((char *)sid) != OGS_OK) {
+                    ogs_warn("[ocs] CCR-T deferred: session=%s has an "
+                             "outstanding grant admission", (char *)sid);
                     return ocs_gy_send_error_cca(msg,
                             "DIAMETER_UNABLE_TO_COMPLY",
                             cc_request_type, cc_request_number);

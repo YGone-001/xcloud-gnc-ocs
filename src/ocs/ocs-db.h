@@ -37,6 +37,7 @@ extern "C" {
 #define OCS_DB_INSERT_OK              OGS_OK
 #define OCS_DB_INSERT_DUPLICATE       3   /* exact duplicate (idempotent) */
 #define OCS_DB_INSERT_ERROR           OGS_ERROR  /* real DB error */
+#define OCS_DB_INSERT_NOT_ADMITTED    4   /* session admission refused */
 
 #define OCS_DB_CLOSE_OK               OGS_OK
 #define OCS_DB_CLOSE_ERROR            OGS_ERROR  /* real DB error */
@@ -488,9 +489,25 @@ int ocs_db_get_session_state(const char *session_id,
         char *state_buf, size_t state_buf_len);
 
 /*
- * Usage identity schema: 0 unknown, 1 legacy request-level unique index,
- * 2 service-aware (service_key in the key), 3 both. Multi-service financial
- * mutations are only admitted when the service-aware index is usable.
+ * Durable session admission for a new Gy grant.
+ *
+ * Admission is a CAS on the live session document: it succeeds only while the
+ * session is "active" and installs a per-allocation token. Cleanup and
+ * termination may only claim the session when no token remains, so a grant
+ * that was admitted cannot be separated from its reservation by a concurrent
+ * close. The token is keyed by the deterministic allocation id and is removed
+ * after the allocation commits, is abandoned, or is recovered at startup.
+ */
+int ocs_db_session_admit(const char *session_id, const char *admission_id);
+int ocs_db_session_release_admission(const char *session_id,
+        const char *admission_id);
+
+/*
+ * Usage identity schema: 0 no verified unique index, 1 verified legacy
+ * request-level unique index, 2 verified service-aware index, 3 both verified,
+ * 4 an unrecognized/partial/sparse/collated/non-ready unique index exists.
+ * Only state 2 admits new multi-service financial operations; every other
+ * state refuses them before any financial effect.
  */
 int ocs_db_usage_schema_state(void);
 int ocs_db_usage_multi_ready(void);
@@ -697,6 +714,7 @@ int ocs_db_active_reservation_granted_by(const char *session_id,
  * or -1 on a read error.
  */
 int ocs_db_gy_recover_allocations(const char *imsi);
+int ocs_db_gy_release_stale_admissions(void);
 
 /*
  * Durable fence admission primitive (same path as settlement and release).

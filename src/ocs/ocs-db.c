@@ -38,7 +38,10 @@ static struct {
         void *config;       /* mongoc_collection_t* for ocs_config */
         void *recon_anomaly; /* mongoc_collection_t* for ocs_reconciliation_anomalies */
     } collection;
-    int usage_schema;   /* 0 unknown, 1 legacy unique, 2 service-aware, 3 both */
+    int usage_schema;   /* 0 none, 1 legacy, 2 service-aware, 3 both, 4 unsafe */
+    /* Identifies this daemon incarnation; used to tell a live admission from
+     * one left behind by a previous process. */
+    char instance_id[80];
 } db_state;
 
 /* ── usage identity schema ────────────────────────────────────────── */
@@ -57,12 +60,86 @@ int ocs_db_usage_schema_state(void)
 int ocs_db_usage_multi_ready(void)
 {
     /*
-     * A legacy request-level index (alone or beside a service-aware one)
-     * rejects the second Usage row of a multi-service request, so multi-service
-     * must be refused. An unconstrained database has no such collision; the
-     * write path and durable outcome replay are what prevent duplicates there.
+     * Only the verified service-aware unique index authorizes a new
+     * multi-service financial operation. A database with no unique index has
+     * no durable identity contract, and a legacy or dual index set rejects the
+     * second Usage row of one request; in both cases new multi-service
+     * admission is refused. Single-service requests remain admissible.
      */
-    return db_state.usage_schema == 0 || db_state.usage_schema == 2;
+    return db_state.usage_schema == 2;
+}
+
+typedef struct {
+    const char *names[8];
+    int count;
+} gy_usage_index_keys_t;
+
+static int gy_usage_index_key_names(const bson_t *idx,
+        gy_usage_index_keys_t *keys)
+{
+    bson_iter_t it, key_it;
+
+    keys->count = 0;
+    if (!bson_iter_init_find(&it, idx, "key") || !BSON_ITER_HOLDS_DOCUMENT(&it))
+        return -1;
+    bson_iter_recurse(&it, &key_it);
+    while (bson_iter_next(&key_it)) {
+        if (keys->count >= (int)(sizeof(keys->names) / sizeof(keys->names[0])))
+            return -1;
+        keys->names[keys->count++] = bson_iter_key(&key_it);
+    }
+    return 0;
+}
+
+static int gy_usage_index_flag(const bson_t *idx, const char *field, int def)
+{
+    bson_iter_t it;
+
+    if (bson_iter_init_find(&it, idx, field) && BSON_ITER_HOLDS_BOOL(&it))
+        return bson_iter_bool(&it);
+    return def;
+}
+
+/*
+ * A usable uniqueness contract is a plain, ready, non-sparse, non-partial,
+ * default-collation unique index. Partial filters and sparse indexes leave
+ * documents outside the constraint, so they cannot protect the identity.
+ */
+static int gy_usage_index_usable(const bson_t *idx)
+{
+    bson_iter_t it;
+
+    if (!bson_iter_init_find(&it, idx, "unique") || !BSON_ITER_HOLDS_BOOL(&it) ||
+        !bson_iter_bool(&it))
+        return 0;
+    if (gy_usage_index_flag(idx, "sparse", 0))
+        return 0;
+    if (gy_usage_index_flag(idx, "hidden", 0))
+        return 0;
+    if (bson_iter_init_find(&it, idx, "partialFilterExpression"))
+        return 0;
+    if (bson_iter_init_find(&it, idx, "collation"))
+        return 0;
+    if (bson_iter_init_find(&it, idx, "valid") && BSON_ITER_HOLDS_BOOL(&it) &&
+        !bson_iter_bool(&it))
+        return 0;
+    if (gy_usage_index_flag(idx, "buildInProgress", 0))
+        return 0;
+    return 1;
+}
+
+static int gy_usage_keys_match(const gy_usage_index_keys_t *keys,
+        const char *const *want, int count)
+{
+    int i;
+
+    if (keys->count != count)
+        return 0;
+    for (i = 0; i < count; i++) {
+        if (strcmp(keys->names[i], want[i]) != 0)
+            return 0;
+    }
+    return 1;
 }
 
 static void gy_usage_schema_scan(void)
@@ -71,8 +148,9 @@ static void gy_usage_schema_scan(void)
     mongoc_cursor_t *cursor = NULL;
     const bson_t *doc = NULL;
     mongoc_client_t *client;
-    int legacy = 0;
-    int service = 0;
+    int legacy_exact = 0;
+    int service_exact = 0;
+    int unsafe_unique = 0;
 
     if (!db_state.collection.usage)
         return;
@@ -102,53 +180,94 @@ static void gy_usage_schema_scan(void)
                     continue;
                 bson_iter_recurse(&cursor_it, &batch);
                 while (bson_iter_next(&batch)) {
-                    bson_iter_t idx_doc;
-                    bson_iter_t index_keys;
-                    int has_session = 0, has_type = 0;
-                    int has_number = 0, has_service = 0;
+                    static const char *const legacy_keys[] = {
+                        "session_id", "cc_request_type", "cc_request_number"
+                    };
+                    static const char *const service_keys[] = {
+                        "session_id", "cc_request_type", "cc_request_number",
+                        "service_key"
+                    };
+                    bson_t idx_doc;
+                    bson_iter_t name_it;
+                    gy_usage_index_keys_t keys;
+                    const uint8_t *idx_buf = NULL;
+                    uint32_t idx_len = 0;
+                    const char *index_name = "";
 
                     if (!BSON_ITER_HOLDS_DOCUMENT(&batch))
                         continue;
-                    bson_iter_recurse(&batch, &idx_doc);
-                    /* "key" precedes "unique" in the reply, so read it first. */
-                    if (!bson_iter_find(&idx_doc, "key") ||
-                        !BSON_ITER_HOLDS_DOCUMENT(&idx_doc))
+                    bson_iter_document(&batch, &idx_len, &idx_buf);
+                    if (!idx_buf || idx_len == 0)
                         continue;
-                    bson_iter_recurse(&idx_doc, &index_keys);
-                    while (bson_iter_next(&index_keys)) {
-                        const char *name = bson_iter_key(&index_keys);
-                        if (!strcmp(name, "session_id")) has_session = 1;
-                        else if (!strcmp(name, "cc_request_type")) has_type = 1;
-                        else if (!strcmp(name, "cc_request_number")) has_number = 1;
-                        else if (!strcmp(name, "service_key")) has_service = 1;
+                    bson_init_static(&idx_doc, idx_buf, idx_len);
+                    if (bson_iter_init_find(&name_it, &idx_doc, "name") &&
+                        BSON_ITER_HOLDS_UTF8(&name_it))
+                        index_name = bson_iter_utf8(&name_it, NULL);
+                    if (!strcmp(index_name, "_id_")) {
+                        bson_destroy(&idx_doc);
+                        continue;
                     }
-                    if (bson_iter_find(&idx_doc, "unique") &&
-                        BSON_ITER_HOLDS_BOOL(&idx_doc) &&
-                        bson_iter_bool(&idx_doc) &&
-                        has_session && has_type && has_number) {
-                        if (has_service)
-                            service = 1;
-                        else
-                            legacy = 1;
+                    /* Only unique indexes constrain Usage identity. */
+                    if (!bson_iter_init_find(&name_it, &idx_doc, "unique") ||
+                        !BSON_ITER_HOLDS_BOOL(&name_it) ||
+                        !bson_iter_bool(&name_it)) {
+                        bson_destroy(&idx_doc);
+                        continue;
                     }
+                    if (gy_usage_index_key_names(&idx_doc, &keys) != 0) {
+                        unsafe_unique = 1;
+                        bson_destroy(&idx_doc);
+                        continue;
+                    }
+                    /*
+                     * Anything other than the two exact, usable contracts is
+                     * an ambiguous uniqueness constraint: it may silently
+                     * reject a legitimate per-service row, so it disqualifies
+                     * new multi-service admission.
+                     */
+                    if (!gy_usage_index_usable(&idx_doc)) {
+                        unsafe_unique = 1;
+                        bson_destroy(&idx_doc);
+                        continue;
+                    }
+                    if (gy_usage_keys_match(&keys, service_keys, 4))
+                        service_exact = 1;
+                    else if (gy_usage_keys_match(&keys, legacy_keys, 3))
+                        legacy_exact = 1;
+                    else
+                        unsafe_unique = 1;
+                    bson_destroy(&idx_doc);
                 }
             }
         }
     }
     mongoc_cursor_destroy(cursor);
 
-    db_state.usage_schema = service ? (legacy ? 3 : 2) : (legacy ? 1 : 0);
+    if (unsafe_unique)
+        db_state.usage_schema = 4;
+    else if (service_exact && legacy_exact)
+        db_state.usage_schema = 3;
+    else if (service_exact)
+        db_state.usage_schema = 2;
+    else if (legacy_exact)
+        db_state.usage_schema = 1;
+    else
+        db_state.usage_schema = 0;
+
     if (db_state.usage_schema == 1)
         ogs_warn("[ocs] usage schema: legacy request-level unique index only — "
                  "multi-service requests will be refused");
     else if (db_state.usage_schema == 2)
-        ogs_info("[ocs] usage schema: service-aware unique index");
+        ogs_info("[ocs] usage schema: verified service-aware unique index");
     else if (db_state.usage_schema == 3)
         ogs_warn("[ocs] usage schema: both legacy and service-aware unique "
                  "indexes present — legacy still blocks multi-service Usage");
+    else if (db_state.usage_schema == 4)
+        ogs_warn("[ocs] usage schema: unrecognized, partial, sparse, collated "
+                 "or non-ready unique index — multi-service admission refused");
     else
-        ogs_warn("[ocs] usage schema: no unique index found — duplicate Usage "
-                 "is prevented by the write path only");
+        ogs_warn("[ocs] usage schema: no verified unique index — multi-service "
+                 "admission refused");
 }
 
 void ocs_db_refresh_usage_schema(void)
@@ -334,6 +453,13 @@ int ocs_db_init(void)
         return OGS_ERROR;
     }
 
+    {
+        struct timespec ts;
+        clock_gettime(CLOCK_REALTIME, &ts);
+        snprintf(db_state.instance_id, sizeof(db_state.instance_id),
+                "%ld.%09ld-%p", (long)ts.tv_sec, (long)ts.tv_nsec,
+                (void *)&db_state);
+    }
     db_state.initialized = true;
     gy_usage_schema_scan();
 
@@ -1571,6 +1697,162 @@ int ocs_db_get_session_state(const char *session_id,
     bson_destroy(opts);
 
     return state_buf[0] ? OGS_OK : OGS_ERROR;
+}
+
+static int gy_session_has_admission(const bson_t *doc, const char *id)
+{
+    bson_iter_t it, sub;
+
+    if (!bson_iter_init_find(&it, doc, "admissions") ||
+        !BSON_ITER_HOLDS_DOCUMENT(&it))
+        return 0;
+    bson_iter_recurse(&it, &sub);
+    while (bson_iter_next(&sub)) {
+        if (!strcmp(bson_iter_key(&sub), id))
+            return 1;
+    }
+    return 0;
+}
+
+int ocs_db_session_admit(const char *session_id, const char *admission_id)
+{
+    ocs_context_t *ctx = ocs_self();
+    bson_t *query = NULL;
+    bson_t *update = NULL;
+    char path[96];
+    char timestamp[32];
+    bson_error_t error;
+    int matched;
+
+    if (!db_state.initialized || !session_id || !admission_id)
+        return OGS_ERROR;
+
+    get_iso8601(timestamp, sizeof(timestamp));
+    snprintf(path, sizeof(path), "admissions.%s", admission_id);
+
+    query = BCON_NEW(
+            "session_id", BCON_UTF8(session_id),
+            "state", BCON_UTF8("active"),
+            path, "{", "$exists", BCON_BOOL(false), "}");
+    update = BCON_NEW(
+            "$inc", "{", "admission_count", BCON_INT32(1), "}",
+            "$set", "{",
+                path, "{",
+                    "at", BCON_INT64((int64_t)time(NULL)),
+                    "instance", BCON_UTF8(db_state.instance_id),
+                "}",
+                "updated_at", BCON_UTF8(timestamp),
+            "}");
+
+    ogs_thread_mutex_lock(&ctx->db_lock);
+    matched = ocs_db_update_one_count(
+            (mongoc_collection_t *)db_state.collection.session,
+            query, update, &error);
+    if (matched == 0) {
+        /*
+         * The CAS can miss for two reasons: the session is no longer active,
+         * or this exact admission is already installed (retry). Only the
+         * latter is success; a closing/closed session never admits a grant.
+         */
+        bson_t *read_q = BCON_NEW("session_id", BCON_UTF8(session_id));
+        mongoc_cursor_t *cursor = mongoc_collection_find_with_opts(
+                (mongoc_collection_t *)db_state.collection.session,
+                read_q, NULL, NULL);
+        const bson_t *doc = NULL;
+        int admitted = 0;
+
+        if (mongoc_cursor_next(cursor, &doc)) {
+            bson_iter_t it;
+            if (bson_iter_init_find(&it, doc, "state") &&
+                BSON_ITER_HOLDS_UTF8(&it) &&
+                !strcmp(bson_iter_utf8(&it, NULL), "active") &&
+                gy_session_has_admission(doc, admission_id))
+                admitted = 1;
+        }
+        mongoc_cursor_destroy(cursor);
+        bson_destroy(read_q);
+        if (!admitted) {
+            ogs_warn("[ocs] session admission refused: session=%s "
+                     "admission=%s (session not active or already closing)",
+                    session_id, admission_id);
+            matched = -1;
+        } else {
+            /*
+             * A retry (possibly after a restart) adopts the existing token but
+             * refreshes its owner to this incarnation, so the stale-admission
+             * sweep cannot mistake the live worker for a leftover.
+             */
+            bson_t *refresh_q = BCON_NEW("session_id", BCON_UTF8(session_id));
+            bson_t *refresh_u = BCON_NEW(
+                    "$set", "{",
+                        path, "{",
+                            "at", BCON_INT64((int64_t)time(NULL)),
+                            "instance", BCON_UTF8(db_state.instance_id),
+                        "}",
+                    "}");
+            bson_error_t refresh_error;
+
+            (void)ocs_db_update_one_count(
+                    (mongoc_collection_t *)db_state.collection.session,
+                    refresh_q, refresh_u, &refresh_error);
+            bson_destroy(refresh_q);
+            bson_destroy(refresh_u);
+            matched = 1;
+        }
+    }
+    ogs_thread_mutex_unlock(&ctx->db_lock);
+
+    bson_destroy(query);
+    bson_destroy(update);
+
+    if (matched < 0) {
+        if (error.message[0])
+            ogs_error("[ocs] session admission failed: %s", error.message);
+        return OGS_ERROR;
+    }
+    return OGS_OK;
+}
+
+int ocs_db_session_release_admission(const char *session_id,
+        const char *admission_id)
+{
+    ocs_context_t *ctx = ocs_self();
+    bson_t *query = NULL;
+    bson_t *update = NULL;
+    char path[96];
+    char timestamp[32];
+    bson_error_t error;
+    int matched;
+
+    if (!db_state.initialized || !session_id || !admission_id)
+        return OGS_ERROR;
+
+    get_iso8601(timestamp, sizeof(timestamp));
+    snprintf(path, sizeof(path), "admissions.%s", admission_id);
+
+    query = BCON_NEW(
+            "session_id", BCON_UTF8(session_id),
+            path, "{", "$exists", BCON_BOOL(true), "}");
+    update = BCON_NEW(
+            "$unset", "{", path, BCON_UTF8(""), "}",
+            "$inc", "{", "admission_count", BCON_INT32(-1), "}",
+            "$set", "{", "updated_at", BCON_UTF8(timestamp), "}");
+
+    ogs_thread_mutex_lock(&ctx->db_lock);
+    matched = ocs_db_update_one_count(
+            (mongoc_collection_t *)db_state.collection.session,
+            query, update, &error);
+    ogs_thread_mutex_unlock(&ctx->db_lock);
+
+    bson_destroy(query);
+    bson_destroy(update);
+
+    /* Already released, or the session was removed: nothing to undo. */
+    if (matched < 0) {
+        ogs_error("[ocs] session admission release failed: %s", error.message);
+        return OGS_ERROR;
+    }
+    return OGS_OK;
 }
 
 int ocs_db_close_session(const char *session_id, uint64_t final_octets)
@@ -4349,6 +4631,15 @@ static int gy_alloc_drive_locked(const char *id, const bson_oid_t *oid,
             gy_alloc_hook("after-alloc-activate");
 
             (void)gy_alloc_marker_remove_locked(p->imsi, id);
+            /*
+             * Receipt retirement and intent completion are separate durable
+             * writes. This point exposes the intermediate state: the
+             * reservation is active and the balance delta is applied, but the
+             * intent still says allocating and the marker is gone. Recovery
+             * observes the active reservation and only completes the intent,
+             * so it cannot reapply the delta.
+             */
+            gy_alloc_hook("after-alloc-receipt-retire");
             (void)gy_alloc_set_intent_state_locked(id,
                     GY_ALLOC_STATE_COMMITTED, marker_amount, p->timestamp);
             gy_alloc_hook("after-alloc-commit");
@@ -4592,6 +4883,210 @@ int ocs_db_gy_recover_allocations(const char *imsi)
     return driven;
 }
 
+#define GY_ADMISSION_ORPHAN_GRACE 30
+
+/* 1 found, 0 absent, -1 error. Lock held. */
+static int gy_alloc_state_locked(const char *id, char *state, size_t state_len)
+{
+    bson_t *query = BCON_NEW("_id", BCON_UTF8(id));
+    mongoc_cursor_t *cursor;
+    const bson_t *doc = NULL;
+    bson_error_t error;
+    int found = 0;
+
+    state[0] = '\0';
+    cursor = mongoc_collection_find_with_opts(
+            (mongoc_collection_t *)db_state.collection.allocation,
+            query, NULL, NULL);
+    if (mongoc_cursor_next(cursor, &doc)) {
+        bson_iter_t it;
+        found = 1;
+        if (bson_iter_init_find(&it, doc, "state") &&
+            BSON_ITER_HOLDS_UTF8(&it))
+            ogs_cpystrn(state, bson_iter_utf8(&it, NULL), state_len);
+    }
+    if (mongoc_cursor_error(cursor, &error)) {
+        ogs_error("[ocs] admission sweep: allocation read failed id=%s "
+                  "error=%s", id, error.message);
+        found = -1;
+    }
+    mongoc_cursor_destroy(cursor);
+    bson_destroy(query);
+    return found;
+}
+
+/* Lock held. */
+static int gy_session_release_admission_locked(const char *session_id,
+        const char *admission_id)
+{
+    bson_t *query = NULL;
+    bson_t *update = NULL;
+    char path[96];
+    bson_error_t error;
+    int matched;
+
+    snprintf(path, sizeof(path), "admissions.%s", admission_id);
+    query = BCON_NEW(
+            "session_id", BCON_UTF8(session_id),
+            path, "{", "$exists", BCON_BOOL(true), "}");
+    update = BCON_NEW(
+            "$unset", "{", path, BCON_UTF8(""), "}",
+            "$inc", "{", "admission_count", BCON_INT32(-1), "}");
+    matched = ocs_db_update_one_count(
+            (mongoc_collection_t *)db_state.collection.session,
+            query, update, &error);
+    bson_destroy(query);
+    bson_destroy(update);
+    if (matched < 0) {
+        ogs_error("[ocs] admission sweep release failed session=%s id=%s "
+                  "error=%s", session_id, admission_id, error.message);
+        return OGS_ERROR;
+    }
+    return matched > 0 ? OGS_OK : OGS_ERROR;
+}
+
+/*
+ * Remove admissions whose allocation is already terminal, or whose allocation
+ * never became durable. A live allocation is never released: its state is
+ * intent/pending/allocating, and only the explicit commit/abandon path (or the
+ * allocation recovery sweep) ends it.
+ *
+ * A completely missing allocation document is ambiguous only for the short
+ * interval between admission and intent write. The grace period keeps that
+ * live window out of the sweep; an age beyond it means the writer died before
+ * writing the intent, so there is no financial effect to preserve.
+ */
+int ocs_db_gy_release_stale_admissions(void)
+{
+    ocs_context_t *ctx = ocs_self();
+    bson_t *query = NULL;
+    mongoc_cursor_t *cursor = NULL;
+    const bson_t *doc = NULL;
+    bson_error_t error;
+    int released = 0;
+    time_t now = time(NULL);
+
+    if (!db_state.initialized)
+        return 0;
+
+    query = BCON_NEW("admission_count", "{", "$gt", BCON_INT32(0), "}");
+    ogs_thread_mutex_lock(&ctx->db_lock);
+    cursor = mongoc_collection_find_with_opts(
+            (mongoc_collection_t *)db_state.collection.session,
+            query, NULL, NULL);
+    while (mongoc_cursor_next(cursor, &doc)) {
+        bson_iter_t it, adm;
+        char session_id[256] = "";
+        char imsi[64] = "";
+        char admission_ids[16][25];
+        char admission_owner[16][80];
+        int64_t admitted_at[16];
+        int count = 0;
+        int i;
+
+        if (bson_iter_init_find(&it, doc, "session_id") &&
+            BSON_ITER_HOLDS_UTF8(&it))
+            ogs_cpystrn(session_id, bson_iter_utf8(&it, NULL),
+                    sizeof(session_id));
+        if (bson_iter_init_find(&it, doc, "imsi") && BSON_ITER_HOLDS_UTF8(&it))
+            ogs_cpystrn(imsi, bson_iter_utf8(&it, NULL), sizeof(imsi));
+        if (!session_id[0])
+            continue;
+        if (!bson_iter_init_find(&it, doc, "admissions") ||
+            !BSON_ITER_HOLDS_DOCUMENT(&it))
+            continue;
+        bson_iter_recurse(&it, &adm);
+        while (bson_iter_next(&adm) && count < 16) {
+            const char *key = bson_iter_key(&adm);
+            if (!key || strlen(key) != 24)
+                continue;
+            ogs_cpystrn(admission_ids[count], key, 25);
+            admitted_at[count] = 0;
+            admission_owner[count][0] = '\0';
+            if (BSON_ITER_HOLDS_DOCUMENT(&adm)) {
+                bson_iter_t val;
+                bson_iter_recurse(&adm, &val);
+                while (bson_iter_next(&val)) {
+                    if (!strcmp(bson_iter_key(&val), "at") &&
+                        BSON_ITER_HOLDS_NUMBER(&val))
+                        admitted_at[count] = bson_iter_as_int64(&val);
+                    else if (!strcmp(bson_iter_key(&val), "instance") &&
+                             BSON_ITER_HOLDS_UTF8(&val))
+                        ogs_cpystrn(admission_owner[count],
+                                bson_iter_utf8(&val, NULL),
+                                sizeof(admission_owner[count]));
+                }
+            }
+            count++;
+        }
+
+        for (i = 0; i < count; i++) {
+            char state[32] = "";
+            int have = gy_alloc_state_locked(admission_ids[i], state,
+                    sizeof(state));
+            int release = 0;
+
+            if (have < 0)
+                continue;
+            if (have > 0) {
+                if (!strcmp(state, GY_ALLOC_STATE_COMMITTED) ||
+                    !strcmp(state, GY_ALLOC_STATE_ABANDONED))
+                    release = 1;
+            } else {
+                bson_oid_t oid;
+                int marker = 0;
+                int64_t marker_amount = 0;
+                int64_t reserved = 0;
+                char resv_state[32] = "";
+                int have_resv = 0;
+
+                if (bson_oid_is_valid(admission_ids[i], 24)) {
+                    bson_oid_init_from_string(&oid, admission_ids[i]);
+                    have_resv = gy_alloc_read_reservation_locked(&oid,
+                            resv_state, sizeof(resv_state), &reserved);
+                }
+                if (have_resv > 0) {
+                    release = 1;
+                } else if (imsi[0] &&
+                           gy_alloc_marker_locked(imsi, admission_ids[i],
+                               &marker, &marker_amount) == OGS_OK && marker) {
+                    /* The balance delta exists: allocation recovery owns it. */
+                    release = 0;
+                } else if (strcmp(admission_owner[i],
+                           db_state.instance_id) != 0 &&
+                           now - admitted_at[i] >=
+                           GY_ADMISSION_ORPHAN_GRACE) {
+                    /*
+                     * A token from another incarnation with no allocation
+                     * document cannot have reached the balance: the intent is
+                     * written only after admission, and a crash before it
+                     * leaves no financial effect. A token of this same
+                     * incarnation belongs to a live worker and is never
+                     * reclaimed, however long that worker is held.
+                     */
+                    release = 1;
+                }
+            }
+
+            if (release &&
+                gy_session_release_admission_locked(session_id,
+                    admission_ids[i]) == OGS_OK) {
+                released++;
+                ogs_info("[ocs] stale admission released: session=%s "
+                         "allocation=%s allocation_state=%s",
+                        session_id, admission_ids[i],
+                        have > 0 ? state : "missing");
+            }
+        }
+    }
+    if (mongoc_cursor_error(cursor, &error))
+        ogs_error("[ocs] admission sweep failed: %s", error.message);
+    mongoc_cursor_destroy(cursor);
+    ogs_thread_mutex_unlock(&ctx->db_lock);
+    bson_destroy(query);
+    return released;
+}
+
 int ocs_db_reserve_quota_service(const char *session_id, const char *imsi,
         const char *apn,
         uint32_t rating_group, int rating_group_present,
@@ -4612,6 +5107,7 @@ int ocs_db_reserve_quota_service(const char *session_id, const char *imsi,
     int64_t before = 0;
     int64_t after = 0;
     int64_t actual = 0;
+    int admitted = 0;
     int rc;
 
     if (!db_state.initialized) return OGS_ERROR;
@@ -4663,10 +5159,29 @@ int ocs_db_reserve_quota_service(const char *session_id, const char *imsi,
      * steps is completed by ocs_db_gy_recover_allocations() from the intent,
      * never by guessing from the balance alone.
      */
+    /*
+     * A new UPDATE grant needs a durable admission on the live session. The
+     * CAS is the linearization point: after cleanup claims the session, no
+     * admission can be installed; while this token exists, cleanup cannot
+     * claim. The token is keyed by the deterministic allocation id, so it is
+     * recoverable without a second identity.
+     */
+    if (!strcmp(grant_cc_request_type, "UPDATE")) {
+        if (ocs_db_session_admit(session_id, alloc_id) != OGS_OK) {
+            ogs_warn("[ocs] reserve_quota not admitted: session=%s "
+                     "allocation=%s", session_id, alloc_id);
+            return OCS_DB_INSERT_NOT_ADMITTED;
+        }
+        admitted = 1;
+        gy_alloc_hook("after-session-admit");
+    }
+
     ogs_thread_mutex_lock(&ctx->db_lock);
 
     if (gy_alloc_available_locked(imsi, &before) != 0) {
         ogs_thread_mutex_unlock(&ctx->db_lock);
+        if (admitted)
+            (void)ocs_db_session_release_admission(session_id, alloc_id);
         return OGS_ERROR;
     }
 
@@ -4684,6 +5199,17 @@ int ocs_db_reserve_quota_service(const char *session_id, const char *imsi,
     }
 
     ogs_thread_mutex_unlock(&ctx->db_lock);
+
+    if (admitted &&
+        ocs_db_session_release_admission(session_id, alloc_id) != OGS_OK) {
+        /*
+         * The allocation itself is decided; a stranded admission is reclaimed
+         * by the stale-admission sweep, so this must not turn a committed grant
+         * into a failure answer.
+         */
+        ogs_error("[ocs] admission release deferred: session=%s allocation=%s",
+                session_id, alloc_id);
+    }
 
     if (rc != OCS_DB_INSERT_OK) {
         ogs_error("[ocs] reserve_quota failed imsi=%s session=%s apn=%s "
@@ -9471,10 +9997,20 @@ int ocs_db_claim_session_cleanup(const char *session_id,
         return OGS_ERROR;
     }
 
-    /* Atomic claim: conditional update with state="active" guard */
+    /*
+     * Atomic claim: the session must still be active AND have no outstanding
+     * grant admission. A worker that admitted a grant before this update
+     * completes its reservation first; the next scan can claim the session.
+     * Once this update wins, ocs_db_session_admit() can no longer install a
+     * token, so no reservation can appear after the claim.
+     */
     query = BCON_NEW(
             "session_id", BCON_UTF8(session_id),
-            "state", BCON_UTF8("active"));
+            "state", BCON_UTF8("active"),
+            "$or", "[",
+                "{", "admission_count", "{", "$exists", BCON_BOOL(false), "}", "}",
+                "{", "admission_count", BCON_INT32(0), "}",
+            "]");
     update = BCON_NEW(
             "$set",
             "{",
@@ -9557,25 +10093,40 @@ int ocs_db_claim_session_termination(const char *session_id)
 
     ogs_thread_mutex_lock(&ctx->db_lock);
 
-    /* Atomic conditional update: only succeeds if state=="active" */
+    /* Atomic conditional update: only succeeds if state=="active" and no
+     * grant admission is outstanding. */
     query = BCON_NEW(
             "session_id", BCON_UTF8(session_id),
-            "state", BCON_UTF8("active"));
+            "state", BCON_UTF8("active"),
+            "$or", "[",
+                "{", "admission_count", "{", "$exists", BCON_BOOL(false), "}", "}",
+                "{", "admission_count", BCON_INT32(0), "}",
+            "]");
     update = BCON_NEW(
             "$set",
             "{",
                 "state", BCON_UTF8("closing"),
             "}");
 
-    if (!mongoc_collection_update(
-            (mongoc_collection_t *)db_state.collection.session,
-            MONGOC_UPDATE_NONE, query, update, NULL, &error)) {
-        ogs_error("[ocs] claim_session_termination failed: %s",
-                error.message);
-        ogs_thread_mutex_unlock(&ctx->db_lock);
-        bson_destroy(query);
-        bson_destroy(update);
-        return OGS_ERROR;
+    {
+        int matched = ocs_db_update_one_count(
+                (mongoc_collection_t *)db_state.collection.session,
+                query, update, &error);
+
+        if (matched < 0) {
+            ogs_error("[ocs] claim_session_termination failed: %s",
+                    error.message);
+            ogs_thread_mutex_unlock(&ctx->db_lock);
+            bson_destroy(query);
+            bson_destroy(update);
+            return OGS_ERROR;
+        }
+        if (matched == 0) {
+            ogs_thread_mutex_unlock(&ctx->db_lock);
+            bson_destroy(query);
+            bson_destroy(update);
+            return OGS_ERROR;
+        }
     }
 
     ogs_thread_mutex_unlock(&ctx->db_lock);

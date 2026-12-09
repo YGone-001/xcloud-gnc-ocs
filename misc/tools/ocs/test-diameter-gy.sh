@@ -25,6 +25,11 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 . "$HERE/lib/ocs-test-env.sh"
 ocs_test_env_require
 
+if [ "${OCS_TEST_USAGE_SCHEMA_APPLIED:-}" != "service" ]; then
+    echo "ABORT: multi-service Diameter requests require the service-aware schema" >&2
+    exit 3
+fi
+
 ROOT="$(cd "$HERE/../../.." && pwd)"
 BUILD_DIR="$ROOT/build-isolated"
 [ -x "$BUILD_DIR/src/ocs/ocs-recon-harness" ] || BUILD_DIR="$ROOT/build"

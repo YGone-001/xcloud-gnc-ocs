@@ -22,6 +22,7 @@ POINTS=(
     "after-alloc-balance:initial"
     "before-alloc-activate:initial"
     "after-alloc-activate:initial"
+    "after-alloc-receipt-retire:initial"
     "after-alloc-commit:initial"
     "after-service-grant:initial"
     "before-outcome-finish:initial"

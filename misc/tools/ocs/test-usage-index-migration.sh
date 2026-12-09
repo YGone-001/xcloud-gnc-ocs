@@ -81,6 +81,13 @@ grep -q '"action": "preflight_only"' "$JSON_OUT" \
 
 "$MIGRATE" --uri "$URI" --apply > "$WORK/migrate-apply.log" 2>&1
 eq "$?" "0" "migration applied"
+CREATE_LINE="$(grep -n 'stage=service-index-ready' "$WORK/migrate-apply.log" | cut -d: -f1)"
+DROP_LINE="$(grep -n 'stage=legacy-index-dropped' "$WORK/migrate-apply.log" | cut -d: -f1)"
+if [ -n "$CREATE_LINE" ] && [ -n "$DROP_LINE" ] && [ "$CREATE_LINE" -lt "$DROP_LINE" ]; then
+    pass "the service index was verified before the legacy index was dropped"
+else
+    fail "migration stage order is unsafe (create=$CREATE_LINE drop=$DROP_LINE)"
+fi
 eq "$(m "var legacy=false,service=false;
        db.ocs_usage_records.getIndexes().forEach(function(ix){
          var k=Object.keys(ix.key);
@@ -95,6 +102,38 @@ eq "$(m "print(db.ocs_usage_records.countDocuments({imsi:'$IMSI',service_key:{\$
 
 "$MIGRATE" --uri "$URI" --apply > "$WORK/migrate-again.log" 2>&1
 eq "$?" "0" "second apply is a no-op"
+grep -q 'stage=service-index-ready' "$WORK/migrate-again.log" \
+    && fail "already migrated run repeated schema work" \
+    || pass "already migrated run performed no schema work"
+
+# Interrupted migration: both indexes exist (service verified, legacy still
+# present). This is the state left by a crash after step 3; state 3 must be
+# refused by the runtime, and the tool must resume by dropping only the legacy
+# index.
+m "
+    db.ocs_usage_records.createIndex(
+        {session_id:1, cc_request_type:1, cc_request_number:1},
+        {unique:true, name:'legacy_usage_request_unique'});
+" >/dev/null 2>&1
+eq "$(m "var b=false,s=false;
+       db.ocs_usage_records.getIndexes().forEach(function(ix){
+         var k=Object.keys(ix.key);
+         if(ix.unique && k.length===3) b=true;
+         if(ix.unique && k.length===4) s=true;});
+       print(b+' '+s);")" "true true" \
+    "both indexes represent the interrupted create boundary"
+"$MIGRATE" --uri "$URI" --apply > "$WORK/migrate-resume.log" 2>&1
+eq "$?" "0" "migration resumed from the dual-index state"
+grep -q 'stage=legacy-index-dropped' "$WORK/migrate-resume.log" \
+    && pass "resume dropped the legacy index" \
+    || fail "resume did not drop the legacy index"
+eq "$(m "var b=false,s=false;
+       db.ocs_usage_records.getIndexes().forEach(function(ix){
+         var k=Object.keys(ix.key);
+         if(ix.unique && k.length===3) b=true;
+         if(ix.unique && k.length===4) s=true;});
+       print(b+' '+s);")" "false true" \
+    "resume ended at the service-aware schema"
 grep -q 'already migrated' "$WORK/migrate-again.log" \
     && pass "second apply reported no work" \
     || fail "second apply did not report idempotency"
@@ -138,6 +177,31 @@ eq "$(m "var b=db.ocs_balances.findOne({imsi:'$IMSI'});
     "settlement after migration debited 200+300 once"
 eq "$(m "print(db.ocs_usage_records.countDocuments({session_id:'mig;1'}))")" "2" \
     "both services persisted their Usage"
+
+# Duplicate identities must block the migration instead of dropping the legacy
+# index and then failing to create the new one.
+m "
+    db.ocs_usage_records.dropIndex('service_usage_unique');
+    var row = db.ocs_usage_records.findOne({session_id:'mig;1'});
+    delete row._id;
+    db.ocs_usage_records.insertOne(row);
+" >/dev/null 2>&1
+eq "$(m "print(db.ocs_usage_records.countDocuments({session_id:'mig;1'}))")" "3" \
+    "duplicate identity fixture created"
+"$MIGRATE" --uri "$URI" --apply > "$WORK/migrate-dupes.log" 2>&1
+eq "$?" "4" "migration refused duplicate identities"
+eq "$(m "var s=false;
+       db.ocs_usage_records.getIndexes().forEach(function(ix){
+         if(ix.unique && Object.keys(ix.key).length===4) s=true;});
+       print(s);")" "false" \
+    "refused migration created no index"
+m "
+    var rows = db.ocs_usage_records.find({session_id:'mig;1'}).toArray();
+    db.ocs_usage_records.deleteOne({_id: rows[rows.length-1]._id});
+    db.ocs_usage_records.createIndex(
+        {session_id:1, cc_request_type:1, cc_request_number:1, service_key:1},
+        {unique:true, name:'service_usage_unique'});
+" >/dev/null 2>&1
 
 echo ""
 echo "usage index migration: passed=$PASS failed=$FAIL"

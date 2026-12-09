@@ -7,10 +7,11 @@
 #   legacy   {session_id, cc_request_type, cc_request_number}
 #   both     both indexes (a legacy index still blocks the second service)
 #
-# With the service-aware index a two-service CCR-I/U/T must persist one Usage
-# row per service, settle both reservations, debit the total once, answer 2001
-# and replay without duplicates. With the legacy index the request must be
-# refused before any financial effect.
+# With the verified service-aware index a two-service CCR-I/U/T must persist
+# one Usage row per service, settle both reservations, debit the total once,
+# answer 2001 and replay without duplicates. Every other state (no index,
+# legacy, both, partial, wrong key order, extra unique constraint) must refuse
+# a new multi-service INITIAL before any financial effect.
 set -uo pipefail
 
 PEER_MODE="$(printenv OCS_TEST_DIAMETER_MODE || true)"
@@ -136,12 +137,14 @@ if [ "$SCHEMA" = "service" ]; then
     peer_run "ms-single;1" --requested 1000 --terminate-used 100
     eq "$(result_of I)" "2001" "single-service control still authorised"
     eq "$(balance_line)" "100 0 9900" "single-service control charged once"
-elif [ "$SCHEMA" = "legacy" ] || [ "$SCHEMA" = "both" ]; then
+elif [ "$SCHEMA" = "legacy" ] || [ "$SCHEMA" = "both" ] ||
+     [ "$SCHEMA" = "none" ] || [ "$SCHEMA" = "partial" ] ||
+     [ "$SCHEMA" = "wrong_order" ] || [ "$SCHEMA" = "extra_unique" ]; then
     seed "ms-refuse;1"
     peer_run "ms-refuse;1" --mscc 1001:1:1000:0 --mscc 1002:1:1000:0 \
         --expect-initial 5012 --skip-terminate
     eq "$PEER_RC" "0" "multi-service request was answered, not dropped"
-    eq "$(result_of I)" "5012" "multi-service request refused under the legacy index"
+    eq "$(result_of I)" "5012" "multi-service request refused (schema=$SCHEMA)"
     eq "$(balance_line)" "0 0 10000" "refusal moved no money"
     eq "$(m "print(db.ocs_reservations.countDocuments({session_id:'ms-refuse;1'}))")" "0" \
         "refusal created no reservation"
@@ -150,10 +153,13 @@ elif [ "$SCHEMA" = "legacy" ] || [ "$SCHEMA" = "both" ]; then
     eq "$(m "print(db.ocs_usage_records.countDocuments({imsi:'$IMSI'}))")" "0" \
         "refusal wrote no Usage"
 
-    seed "ms-single-legacy;1"
-    peer_run "ms-single-legacy;1" --requested 1000 --terminate-used 100
-    eq "$(result_of I)" "2001" "single-service still works on the legacy schema"
-    eq "$(balance_line)" "100 0 9900" "single-service charged once on the legacy schema"
+    if [ "$SCHEMA" = "legacy" ] || [ "$SCHEMA" = "both" ] ||
+       [ "$SCHEMA" = "none" ]; then
+        seed "ms-single-legacy;1"
+        peer_run "ms-single-legacy;1" --requested 1000 --terminate-used 100
+        eq "$(result_of I)" "2001" "single-service still works (schema=$SCHEMA)"
+        eq "$(balance_line)" "100 0 9900" "single-service charged once (schema=$SCHEMA)"
+    fi
 else
     echo "ABORT: OCS_TEST_USAGE_SCHEMA was not applied" >&2
     exit 3

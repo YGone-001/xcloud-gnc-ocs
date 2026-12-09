@@ -154,6 +154,7 @@ ocs_gy_exec_rc_t ocs_gy_execute_multi(const ocs_gy_request_t *req,
     int i;
     int all_done = 1;
     int resuming = 0;
+    int usage_pending = 0;
     int plan_ok = 1;
 
     if (!req || !imsi || !session_id || !apn || !outcome)
@@ -178,16 +179,23 @@ ocs_gy_exec_rc_t ocs_gy_execute_multi(const ocs_gy_request_t *req,
              * be resumed. Treating a completed rejection as resumable used to
              * re-finish it as 2001 on retransmission.
              */
-            if (existing.state >= 1) {
+            if (existing.state >= 1 && existing.state != 3) {
                 *outcome = existing;
                 ogs_info("[ocs] multi-service replay: request=%s state=%d",
                         request_id, existing.state);
                 return OCS_GY_EXEC_REPLAY;
             }
-            /* Interrupted execution: resume the pending services below. */
+            /*
+             * State 0 is an interruption before the outcome was finalized.
+             * State 3 is an explicit quarantine: the financial effect is
+             * durable but a Usage row could not be represented (for example a
+             * schema regression after admission). Both are resumable so the
+             * missing evidence can be completed without repeating the effect.
+             */
             resuming = 1;
-            ogs_warn("[ocs] multi-service resume: request=%s state=%d",
-                    request_id, existing.state);
+            ogs_warn("[ocs] multi-service resume: request=%s state=%d "
+                     "usage_pending=%s", request_id, existing.state,
+                    existing.state == 3 ? "yes" : "no");
         } else {
             ogs_error("[ocs] multi-service request id reused with a "
                       "different payload: request=%s", request_id);
@@ -196,33 +204,35 @@ ocs_gy_exec_rc_t ocs_gy_execute_multi(const ocs_gy_request_t *req,
     }
 
     /*
-     * Multi-service persistence preflight.
+     * Multi-service new-admission preflight.
      *
-     * A request may only be financially executed if every service of it can be
-     * represented afterwards. With the legacy request-level Usage index only
-     * one row per request can exist, so a second service would lose its Usage
-     * evidence (and the request would answer failure after a successful
-     * settlement). Refuse before any mutation, including before the outcome
-     * document, so the refusal itself leaves no trace to recover.
+     * A new INITIAL may only be financially executed if every service of it
+     * can be represented afterwards. A verified service-aware unique index is
+     * required: a missing index provides no durable identity, and a legacy or
+     * dual index rejects the second row. Refusal happens before any mutation,
+     * including the outcome document, so it leaves nothing to recover.
      *
-     * Single-service requests keep working on the legacy schema.
+     * UPDATE and TERMINATION must still settle what was already admitted. They
+     * are not refused here; the grant loop withholds new grants when the
+     * contract is unavailable, and Usage persistence that cannot be represented
+     * is quarantined for retry instead of being reported as settled evidence.
      */
-    if (req->count > 1 && !ocs_db_usage_multi_ready()) {
-        /*
-         * The cached schema may predate an authorized migration that just ran.
-         * Re-read once before refusing so a migrated database is usable
-         * without restarting the daemon; a refused request still costs nothing.
-         */
+    if (req->count > 1)
         ocs_db_refresh_usage_schema();
-    }
-    if (req->count > 1 && !ocs_db_usage_multi_ready()) {
-        ogs_error("[ocs] multi-service request refused: Usage schema does not "
-                 "carry service identity (state=%d, services=%d) imsi=%s "
+    if (req->count > 1 && !ocs_db_usage_multi_ready() && !resuming &&
+        cc_request_type == 1) {
+        ogs_error("[ocs] multi-service INITIAL refused: no verified "
+                 "service-aware Usage index (state=%d, services=%d) imsi=%s "
                  "session=%s type=%d number=%d",
                 ocs_db_usage_schema_state(), req->count, imsi, session_id,
                 (int)cc_request_type, (int)cc_request_number);
         return OCS_GY_EXEC_SCHEMA;
     }
+    if (req->count > 1 && !ocs_db_usage_multi_ready())
+        ogs_warn("[ocs] multi-service settlement-only: new grants withheld "
+                 "(schema state=%d) imsi=%s session=%s type=%d number=%d",
+                ocs_db_usage_schema_state(), imsi, session_id,
+                (int)cc_request_type, (int)cc_request_number);
 
     if (ocs_db_find_subscriber_by_imsi(imsi, &subscriber) != OGS_OK) {
         ogs_warn("[ocs] multi-service subscriber not found: imsi=%s", imsi);
@@ -308,6 +318,7 @@ ocs_gy_exec_rc_t ocs_gy_execute_multi(const ocs_gy_request_t *req,
         int64_t new_available = 0;
         int exhausted = 0;
         int settle_rc;
+        int settled_already = 0;
 
         row->result_code = 2001;
 
@@ -319,8 +330,56 @@ ocs_gy_exec_rc_t ocs_gy_execute_multi(const ocs_gy_request_t *req,
              * usage permanently. The insert is idempotent (unique key on
              * session, request type and number): a completed service reports a
              * duplicate and nothing changes.
+             *
+             * service_state 3 is a recorded failure, not a completion; keeping
+             * all_done false prevents a retry from turning it into 2001.
              */
-            if (cc_request_type == 2 || cc_request_type == 3) {
+            if (row->service_state == 3)
+                all_done = 0;
+            /*
+             * An UPDATE interrupted between settlement and the new grant has
+             * service_state 1 with no grant from this request. It must not be
+             * skipped: settlement already happened, but the authorisation was
+             * never issued. Adoption below handles the other crash ordering
+             * (grant committed, group row not stored).
+             */
+            if (cc_request_type == 2 && row->service_state == 1) {
+                int64_t adopted = 0;
+                int granted_by_this = 0;
+
+                if (ocs_db_active_reservation_granted_by(session_id, apn,
+                            g->service.rating_group,
+                            g->service.rating_group_present,
+                            g->service.service_identifier,
+                            g->service.service_identifier_present,
+                            "UPDATE", (int)cc_request_number,
+                            &adopted, &granted_by_this) == OGS_OK &&
+                    granted_by_this && adopted > 0) {
+                    row->granted_octets = adopted;
+                    row->service_state = 2;
+                    if (cc_request_type != 1 &&
+                        ocs_db_insert_usage_with_cca(session_id, imsi, apn,
+                                (int)cc_request_type, (int)cc_request_number,
+                                0, 0, (uint64_t)row->used_octets,
+                                row->charging_type[0] ?
+                                    row->charging_type : "unknown",
+                                (int)row->result_code,
+                                (uint64_t)row->granted_octets,
+                                row->validity_time, row->final_unit,
+                                row->final_unit_action,
+                                row->rating_group, row->rating_group_present,
+                                row->service_identifier,
+                                row->service_identifier_present,
+                                row->rule_id) != OGS_OK) {
+                        usage_pending = 1;
+                        all_done = 0;
+                    }
+                    (void)ocs_db_gy_outcome_store_group(request_id,
+                            order[i], row);
+                    continue;
+                }
+                settled_already = 1;
+            } else if (cc_request_type == 2 || cc_request_type == 3) {
                 int urc = ocs_db_insert_usage_with_cca(session_id, imsi, apn,
                         (int)cc_request_type, (int)cc_request_number,
                         0, 0, (uint64_t)row->used_octets,
@@ -336,8 +395,14 @@ ocs_gy_exec_rc_t ocs_gy_execute_multi(const ocs_gy_request_t *req,
 
                 if (urc != OCS_DB_INSERT_OK &&
                     urc != OCS_DB_INSERT_DUPLICATE) {
-                    row->service_state = 3;
-                    row->result_code = 5012;
+                    /*
+                     * The financial effect is already durable; only its Usage
+                     * row is missing. Keep the service state as completed so a
+                     * retry performs the idempotent insert and then finishes,
+                     * and mark the outcome quarantined rather than claiming
+                     * the evidence was persisted.
+                     */
+                    usage_pending = 1;
                     all_done = 0;
                     (void)ocs_db_gy_outcome_store_group(request_id,
                             order[i], row);
@@ -368,6 +433,23 @@ ocs_gy_exec_rc_t ocs_gy_execute_multi(const ocs_gy_request_t *req,
                 /* The grant by this request was committed before the crash. */
                 row->granted_octets = existing_reserved;
                 row->service_state = 2;
+                if (cc_request_type != 1 &&
+                    ocs_db_insert_usage_with_cca(session_id, imsi, apn,
+                            (int)cc_request_type, (int)cc_request_number,
+                            0, 0, (uint64_t)row->used_octets,
+                            row->charging_type[0] ?
+                                row->charging_type : "unknown",
+                            (int)row->result_code,
+                            (uint64_t)row->granted_octets,
+                            row->validity_time, row->final_unit,
+                            row->final_unit_action,
+                            row->rating_group, row->rating_group_present,
+                            row->service_identifier,
+                            row->service_identifier_present,
+                            row->rule_id) != OGS_OK) {
+                    usage_pending = 1;
+                    all_done = 0;
+                }
                 if (ocs_db_gy_outcome_store_group(request_id, order[i],
                             row) != OGS_OK)
                     all_done = 0;
@@ -376,7 +458,7 @@ ocs_gy_exec_rc_t ocs_gy_execute_multi(const ocs_gy_request_t *req,
         }
 
         /* 1. Settle the previous reservation of this service, if any. */
-        if (cc_request_type == 2 || cc_request_type == 3) {
+        if (!settled_already && (cc_request_type == 2 || cc_request_type == 3)) {
             settle_rc = ocs_db_settle_active_reservation_by_service(
                     imsi, session_id, apn,
                     g->service.rating_group,
@@ -433,6 +515,34 @@ ocs_gy_exec_rc_t ocs_gy_execute_multi(const ocs_gy_request_t *req,
             }
         }
 
+        /*
+         * A multi-service group may only receive a new grant under the
+         * verified service-aware contract. UPDATE still settles the reported
+         * usage above; without the contract it answers 2001 with zero grant
+         * and Final-Unit-Indication TERMINATE. INITIAL is refused as a whole
+         * before any effect, but a schema change during the loop must not
+         * authorize a grant whose Usage row cannot exist.
+         */
+        if (req->count > 1 && !ocs_db_usage_multi_ready()) {
+            row->granted_octets = 0;
+            row->final_unit = 1;
+            row->final_unit_action = 0;
+            if (cc_request_type == 1) {
+                row->result_code = 5012;
+                row->service_state = 3;
+                all_done = 0;
+            } else {
+                row->result_code = 2001;
+                row->service_state = 2;
+            }
+            ogs_warn("[ocs] multi-service grant withheld: schema state=%d "
+                     "imsi=%s session=%s service=%s type=%d",
+                    ocs_db_usage_schema_state(), imsi, session_id,
+                    row->service_key, (int)cc_request_type);
+            (void)ocs_db_gy_outcome_store_group(request_id, order[i], row);
+            continue;
+        }
+
         /* 2. Authorize new quota (CCR-I and CCR-U only). */
         if (cc_request_type == 3) {
             row->granted_octets = 0;
@@ -451,8 +561,10 @@ ocs_gy_exec_rc_t ocs_gy_execute_multi(const ocs_gy_request_t *req,
                         row->rating_group, row->rating_group_present,
                         row->service_identifier,
                         row->service_identifier_present,
-                        row->rule_id) != OGS_OK)
+                        row->rule_id) != OGS_OK) {
+                usage_pending = 1;
                 all_done = 0;
+            }
             if (ocs_db_gy_outcome_store_group(request_id, order[i],
                         row) != OGS_OK)
                 all_done = 0;
@@ -542,8 +654,10 @@ ocs_gy_exec_rc_t ocs_gy_execute_multi(const ocs_gy_request_t *req,
                         row->rating_group, row->rating_group_present,
                         row->service_identifier,
                         row->service_identifier_present,
-                        row->rule_id) != OGS_OK)
+                        row->rule_id) != OGS_OK) {
+                usage_pending = 1;
                 all_done = 0;
+            }
             if (ocs_db_gy_outcome_store_group(request_id, order[i],
                         row) != OGS_OK)
                 all_done = 0;
@@ -614,8 +728,10 @@ ocs_gy_exec_rc_t ocs_gy_execute_multi(const ocs_gy_request_t *req,
                     row->final_unit_action, row->rating_group,
                     row->rating_group_present, row->service_identifier,
                     row->service_identifier_present,
-                    row->rule_id) != OGS_OK)
+                    row->rule_id) != OGS_OK) {
+            usage_pending = 1;
             all_done = 0;
+        }
 
         if (ocs_db_gy_outcome_store_group(request_id, order[i], row) !=
                 OGS_OK)
@@ -656,9 +772,26 @@ ocs_gy_exec_rc_t ocs_gy_execute_multi(const ocs_gy_request_t *req,
 
     gy_exec_point("before-outcome-finish");
 
-    if (ocs_db_gy_outcome_finish(request_id, all_done ? 2001 : 5012,
-                all_done ? 1 : 2) != OGS_OK)
-        return OCS_GY_EXEC_ERROR;
+    {
+        /*
+         * State 3 is a quarantine, not a completed answer: the financial
+         * effect and every balance movement are durable, but at least one
+         * Usage row could not be represented. The stored amounts remain the
+         * authoritative evidence, and a retransmission resumes only the
+         * idempotent Usage insert. Returning 5012 while keeping the outcome
+         * resumable avoids claiming that persistence succeeded.
+         */
+        int final_state = all_done ? 1 : (usage_pending ? 3 : 2);
+
+        if (ocs_db_gy_outcome_finish(request_id, all_done ? 2001 : 5012,
+                    final_state) != OGS_OK)
+            return OCS_GY_EXEC_ERROR;
+        if (usage_pending)
+            ogs_error("[ocs] USAGE_PERSISTENCE_RECOVERY_REQUIRED request=%s "
+                      "imsi=%s session=%s services=%d — financial effect is "
+                      "durable, Usage evidence is quarantined",
+                    request_id, imsi, session_id, req->count);
+    }
 
     if (ocs_db_gy_outcome_load(request_id, outcome) !=
             OCS_DB_OUTCOME_EXISTS)

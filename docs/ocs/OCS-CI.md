@@ -20,7 +20,8 @@ qualification call it, so they cannot drift apart.
 ## 2. Fast CI
 
 Trigger: every push to `develop`, every pull request, and manual dispatch. Target wall clock
-5–10 minutes; measured locally at 5 min 35 s wall clock for 332 s of suites.
+5–10 minutes; the 2026-12-09 Fast job measured 395 s before the admission and multi-service
+crash-smoke additions, which add roughly 100–110 s.
 
 | Suite | Why it is fast-critical |
 |---|---|
@@ -39,6 +40,8 @@ Trigger: every push to `develop`, every pull request, and manual dispatch. Targe
 | `diameter-smoke` | encoded Diameter: Gy grant/settle/terminate, replay, refusal, Ro voice, Ro SMS (54 s) |
 | `daemon-crash-smoke` | two durable interruption boundaries with a real daemon crash (58 s) |
 | `session-closure-race` | cleanup held between recount and close, concurrent CCR-U refused (15 s) |
+| `session-admission-race` | cleanup cannot claim a session with an outstanding durable admission (18 s) |
+| `multi-service-crash-smoke` | two multi-service durable boundaries (initial grant, update settlement) (~80 s) |
 
 A Fast failure blocks deployment of that candidate.
 
@@ -55,7 +58,14 @@ qualification milestones. It runs the complete matrix: the Fast subset plus
 
 `legacy-charged-path`, `reconciliation-harness`, `repair-cas`, `stale-worker`,
 `tariff-selection`, `gy-service-identity`, `gy-multi-exec`, `gy-fence-capacity`,
-`gy-fence-retirement`, `diameter-gy`, `reconciliation-suites`.
+`gy-fence-retirement`, `diameter-gy`, `reconciliation-suites`, `session-cleanup-crash`,
+`multi-service-crash-recovery`, `multi-service-usage`, `usage-schema-compat`,
+`usage-index-migration`.
+
+The registry currently holds 18 Fast and 31 Full entries. Multi-service financial suites
+(`gy-multi-exec`, `diameter-gy`, `multi-service-*`) run with `OCS_TEST_USAGE_SCHEMA=service`;
+the compatibility suite deliberately runs `none`, `legacy`, `both`, `partial`, `wrong_order`
+and `extra_unique` to prove the fail-closed policy.
 
 `diameter-gy` sends real encoded Diameter requests through a synthetic responder; the
 reconciliation group covers nine scripts. These dominate the runtime and are intentionally not
