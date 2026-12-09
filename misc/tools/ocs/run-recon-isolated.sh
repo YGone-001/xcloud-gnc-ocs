@@ -484,6 +484,15 @@ if [ "$PEER_MODE" = "1" ] && [ "$peers" != "1" ]; then
 fi
 
 # ── private OCS daemon ───────────────────────────────────────────────
+# A test-only failpoint is armed inside the daemon only when the test asks for
+# one; the marker path is fixed to this run's private directory so the test and
+# the daemon cannot disagree about it.
+if [ -n "${OCS_TEST_FAULT_POINT:-}" ]; then
+    export OCS_TEST_FAULT_MARKER="$WORK/fault.marker"
+    if [ "${OCS_TEST_FAULT_ACTION:-crash}" = "hold" ]; then
+        export OCS_TEST_FAULT_RELEASE="$WORK/fault.release"
+    fi
+fi
 cd "$PREFIX/bin" || exit 2
 setsid "$OCSD" -c "$WORK/ocs.yaml" > "$WORK/ocsd.out" 2>&1 &
 OCSD_PID=$!
@@ -544,6 +553,17 @@ if ! wait_listener "$OCSD_PID" "$FD_PORT"; then
     echo "ABORT: ocsd does not own the Diameter port $FD_PORT" >&2
     exit 3
 fi
+if [ -n "${OCS_TEST_FAULT_POINT:-}" ]; then
+    if ! grep -q '\[ocs-fault\] armed' "$WORK/ocsd.out"; then
+        echo "ABORT: the daemon refused the requested failpoint" >&2
+        tail -5 "$WORK/ocsd.out" >&2 || true
+        exit 3
+    fi
+    if [ ! -f "$OCS_TEST_FAULT_MARKER" ]; then
+        : > "$OCS_TEST_FAULT_MARKER"
+    fi
+fi
+
 if ! wait_socket "$OCSD_PID" "$MONGO_PORT"; then
     echo "ABORT: ocsd has no connection to the disposable MongoDB" >&2
     exit 3

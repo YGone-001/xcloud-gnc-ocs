@@ -22,6 +22,8 @@ CI_FAST_SUITES=(
     tariff-selection
     gy-service-identity
     diameter-smoke
+    daemon-crash-smoke
+    session-closure-race
 )
 
 # Full CI is the complete matrix: the fast subset plus every remaining suite.
@@ -46,6 +48,8 @@ CI_FULL_SUITES=(
     tariff-preflight
     session-lifecycle
     diameter-smoke
+    daemon-crash-recovery
+    session-closure-race
     diameter-gy
     reconciliation-suites
 )
@@ -73,6 +77,9 @@ ci_suite_title() {
         tariff-preflight)       echo "Tariff configuration compatibility preflight" ;;
         session-lifecycle)      echo "Session lifecycle cleanup through the daemon" ;;
         diameter-smoke)         echo "Encoded Diameter smoke (Gy, Ro voice, Ro SMS)" ;;
+        daemon-crash-smoke)     echo "Daemon crash recovery smoke (two durable boundaries)" ;;
+        daemon-crash-recovery)  echo "Daemon crash recovery across every durable boundary" ;;
+        session-closure-race)   echo "Session closure concurrent with a CCR-U" ;;
         diameter-gy)            echo "Diameter Gy integration" ;;
         reconciliation-suites)  echo "Reconciliation and repair suites" ;;
         *) echo "$1" ;;
@@ -143,6 +150,17 @@ ci_suite_run() {
                 misc/tools/ocs/test-session-lifecycle-cleanup.sh ;;
         diameter-smoke)
             ./misc/tools/ocs/test-diameter-smoke.sh ;;
+        daemon-crash-smoke)
+            OCS_CRASH_POINTS="after-outcome-begin:initial,after-alloc-balance:initial" \
+                ./misc/tools/ocs/test-daemon-crash-matrix.sh ;;
+        daemon-crash-recovery)
+            ./misc/tools/ocs/test-daemon-crash-matrix.sh ;;
+        session-closure-race)
+            OCS_TEST_LIFECYCLE=1 OCS_TEST_LIFECYCLE_IMSI=999000000005210 \
+                OCS_TEST_LIFECYCLE_INTERVAL=2 \
+                OCS_TEST_FAULT_POINT=before-session-close \
+                OCS_TEST_FAULT_ACTION=hold \
+                ./misc/tools/ocs/test-session-closure-race.sh ;;
         diameter-gy)
             ./misc/tools/ocs/test-diameter-gy.sh ;;
         reconciliation-suites)

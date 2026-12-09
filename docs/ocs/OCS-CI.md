@@ -34,9 +34,11 @@ Trigger: every push to `develop`, every pull request, and manual dispatch. Targe
 | `isolation-negatives` | forged environment and cross-instance rejection |
 | `http-boundary` | production HTTP handler database boundary |
 | `tariff-preflight` | tariff compatibility and fail-closed selection |
-| `tariff-selection` | rule eligibility, specificity, priority and ambiguity (25 s) |
-| `gy-service-identity` | service key identity and absent-vs-zero identifiers (17 s) |
-| `diameter-smoke` | encoded Diameter: Gy grant/settle/terminate, replay, refusal, Ro voice, Ro SMS (58 s) |
+| `tariff-selection` | rule eligibility, specificity, priority and ambiguity (12 s) |
+| `gy-service-identity` | service key identity and absent-vs-zero identifiers (7 s) |
+| `diameter-smoke` | encoded Diameter: Gy grant/settle/terminate, replay, refusal, Ro voice, Ro SMS (54 s) |
+| `daemon-crash-smoke` | two durable interruption boundaries with a real daemon crash (58 s) |
+| `session-closure-race` | cleanup held between recount and close, concurrent CCR-U refused (15 s) |
 
 A Fast failure blocks deployment of that candidate.
 
@@ -172,6 +174,9 @@ is not PASS, and a Fast pass is not a Full pass.
 | tariff preflight | `tariff-preflight` | yes | yes | yes |
 | session lifecycle cleanup | `session-lifecycle` | yes | yes | yes |
 | Diameter protocol smoke (Gy, Ro voice, Ro SMS) | `diameter-smoke` | yes | yes | yes |
+| Daemon crash at two boundaries | `daemon-crash-smoke` | yes | yes | yes |
+| Daemon crash at every durable boundary (15) | `daemon-crash-recovery` | no | yes | yes |
+| Session closure race with CCR-U | `session-closure-race` | yes | yes | yes |
 | Diameter Gy integration | `diameter-gy` | no | yes | yes |
 | reconciliation + repair (9 scripts) | `reconciliation-suites` | no | yes | yes |
 
@@ -187,3 +192,33 @@ is not PASS, and a Fast pass is not a Full pass.
 | Remote Fast CI, closing candidate (#34, `461abff`) | 298 s job, 301 s workflow | 13 suites incl. `diameter-smoke` |
 | Local full qualification, 22 suites (`461abff`) | 2612 s suites, 2617 s elapsed | includes rebuild, clean drift check |
 | Remote Full CI | pending manual run | complete matrix |
+
+## 10. Test-only daemon failpoints
+
+`src/ocs/ocs-fault.c` installs the existing test hooks
+(`ocs_db_set_test_hook`, `ocs_gy_exec_set_test_hook`) inside the daemon only when all of these hold:
+
+* `OCS_TEST_FAULT_POINT` names a boundary;
+* `/proc/self/exe` resolves inside an `install-isolated/` prefix;
+* the `-c` configuration lives in a generated `/tmp/ocs-isolated-<run>` directory;
+* that configuration's `db_uri` is loopback and not the production port 27017.
+
+Any failure logs a refusal and leaves the daemon unarmed; a stray variable in production cannot arm
+it. The action is `crash` (`_exit(90)`: no shutdown path, durable state exactly as the boundary
+wrote it) or `hold` (wait for a release file, to open a race window deterministically).
+`OCS_TEST_FAULT_SKIP` skips the first N matches, so a point shared by CCR-I and CCR-U can be reached
+on the later request.
+
+Boundaries: `after-outcome-begin`, `after-alloc-intent`, `after-alloc-claim`,
+`after-alloc-balance`, `before-alloc-activate`, `after-alloc-activate`,
+`after-alloc-commit`, `after-service-grant`, `before-outcome-finish`,
+`after-outcome-finish`, `after-settle-claim`, `after-settle-delta`,
+`before-settle-finalise`, `after-service-settle`, `after-archive`,
+`session-cleanup`, `session-cleanup-remaining`, `before-session-close`.
+
+Each crash scenario asserts: the marker exists, the daemon is gone, the interrupted durable state,
+a fresh daemon recovers on the same database, the retransmitted request is answered once, exactly
+one debit, one reservation per grant, one committed allocation intent, one usage record per request
+and a balance invariant. The closure race asserts a concurrent CCR-U is refused and no quota is
+stranded on the closed session.
+
