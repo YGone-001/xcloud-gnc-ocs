@@ -195,6 +195,35 @@ ocs_gy_exec_rc_t ocs_gy_execute_multi(const ocs_gy_request_t *req,
         }
     }
 
+    /*
+     * Multi-service persistence preflight.
+     *
+     * A request may only be financially executed if every service of it can be
+     * represented afterwards. With the legacy request-level Usage index only
+     * one row per request can exist, so a second service would lose its Usage
+     * evidence (and the request would answer failure after a successful
+     * settlement). Refuse before any mutation, including before the outcome
+     * document, so the refusal itself leaves no trace to recover.
+     *
+     * Single-service requests keep working on the legacy schema.
+     */
+    if (req->count > 1 && !ocs_db_usage_multi_ready()) {
+        /*
+         * The cached schema may predate an authorized migration that just ran.
+         * Re-read once before refusing so a migrated database is usable
+         * without restarting the daemon; a refused request still costs nothing.
+         */
+        ocs_db_refresh_usage_schema();
+    }
+    if (req->count > 1 && !ocs_db_usage_multi_ready()) {
+        ogs_error("[ocs] multi-service request refused: Usage schema does not "
+                 "carry service identity (state=%d, services=%d) imsi=%s "
+                 "session=%s type=%d number=%d",
+                ocs_db_usage_schema_state(), req->count, imsi, session_id,
+                (int)cc_request_type, (int)cc_request_number);
+        return OCS_GY_EXEC_SCHEMA;
+    }
+
     if (ocs_db_find_subscriber_by_imsi(imsi, &subscriber) != OGS_OK) {
         ogs_warn("[ocs] multi-service subscriber not found: imsi=%s", imsi);
         return OCS_GY_EXEC_UNAVAILABLE;

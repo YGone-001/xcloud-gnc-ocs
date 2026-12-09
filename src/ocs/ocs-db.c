@@ -38,7 +38,124 @@ static struct {
         void *config;       /* mongoc_collection_t* for ocs_config */
         void *recon_anomaly; /* mongoc_collection_t* for ocs_reconciliation_anomalies */
     } collection;
+    int usage_schema;   /* 0 unknown, 1 legacy unique, 2 service-aware, 3 both */
 } db_state;
+
+/* ── usage identity schema ────────────────────────────────────────── */
+/*
+ * The legacy unique index is {session_id, cc_request_type,
+ * cc_request_number}; it can only hold one Usage row per request, so a
+ * multi-service request cannot persist one row per service. A service-aware
+ * index adds service_key to the key set. The runtime refuses multi-service
+ * financial mutations unless the service-aware index is present.
+ */
+int ocs_db_usage_schema_state(void)
+{
+    return db_state.usage_schema;
+}
+
+int ocs_db_usage_multi_ready(void)
+{
+    /*
+     * A legacy request-level index (alone or beside a service-aware one)
+     * rejects the second Usage row of a multi-service request, so multi-service
+     * must be refused. An unconstrained database has no such collision; the
+     * write path and durable outcome replay are what prevent duplicates there.
+     */
+    return db_state.usage_schema == 0 || db_state.usage_schema == 2;
+}
+
+static void gy_usage_schema_scan(void)
+{
+    bson_t cmd = BSON_INITIALIZER;
+    mongoc_cursor_t *cursor = NULL;
+    const bson_t *doc = NULL;
+    mongoc_client_t *client;
+    int legacy = 0;
+    int service = 0;
+
+    if (!db_state.collection.usage)
+        return;
+    client = (mongoc_client_t *)ogs_mongoc()->client;
+    if (!client)
+        return;
+
+    BSON_APPEND_UTF8(&cmd, "listIndexes", "ocs_usage_records");
+    /* listIndexes must run on the database that owns the collection. */
+    cursor = mongoc_client_command(client,
+            ogs_mongoc()->name ? ogs_mongoc()->name : "xcloud",
+            MONGOC_QUERY_NONE, 0, 0, 0, &cmd, NULL, NULL);
+    bson_destroy(&cmd);
+    if (!cursor)
+        return;
+
+    /* The reply is {cursor:{firstBatch:[...]}}; the batch holds the indexes. */
+    if (mongoc_cursor_next(cursor, &doc)) {
+        bson_iter_t outer, cursor_it, batch;
+
+        if (bson_iter_init_find(&outer, doc, "cursor") &&
+            BSON_ITER_HOLDS_DOCUMENT(&outer)) {
+            bson_iter_recurse(&outer, &cursor_it);
+            while (bson_iter_next(&cursor_it)) {
+                if (strcmp(bson_iter_key(&cursor_it), "firstBatch") ||
+                    !BSON_ITER_HOLDS_ARRAY(&cursor_it))
+                    continue;
+                bson_iter_recurse(&cursor_it, &batch);
+                while (bson_iter_next(&batch)) {
+                    bson_iter_t idx_doc;
+                    bson_iter_t index_keys;
+                    int has_session = 0, has_type = 0;
+                    int has_number = 0, has_service = 0;
+
+                    if (!BSON_ITER_HOLDS_DOCUMENT(&batch))
+                        continue;
+                    bson_iter_recurse(&batch, &idx_doc);
+                    /* "key" precedes "unique" in the reply, so read it first. */
+                    if (!bson_iter_find(&idx_doc, "key") ||
+                        !BSON_ITER_HOLDS_DOCUMENT(&idx_doc))
+                        continue;
+                    bson_iter_recurse(&idx_doc, &index_keys);
+                    while (bson_iter_next(&index_keys)) {
+                        const char *name = bson_iter_key(&index_keys);
+                        if (!strcmp(name, "session_id")) has_session = 1;
+                        else if (!strcmp(name, "cc_request_type")) has_type = 1;
+                        else if (!strcmp(name, "cc_request_number")) has_number = 1;
+                        else if (!strcmp(name, "service_key")) has_service = 1;
+                    }
+                    if (bson_iter_find(&idx_doc, "unique") &&
+                        BSON_ITER_HOLDS_BOOL(&idx_doc) &&
+                        bson_iter_bool(&idx_doc) &&
+                        has_session && has_type && has_number) {
+                        if (has_service)
+                            service = 1;
+                        else
+                            legacy = 1;
+                    }
+                }
+            }
+        }
+    }
+    mongoc_cursor_destroy(cursor);
+
+    db_state.usage_schema = service ? (legacy ? 3 : 2) : (legacy ? 1 : 0);
+    if (db_state.usage_schema == 1)
+        ogs_warn("[ocs] usage schema: legacy request-level unique index only — "
+                 "multi-service requests will be refused");
+    else if (db_state.usage_schema == 2)
+        ogs_info("[ocs] usage schema: service-aware unique index");
+    else if (db_state.usage_schema == 3)
+        ogs_warn("[ocs] usage schema: both legacy and service-aware unique "
+                 "indexes present — legacy still blocks multi-service Usage");
+    else
+        ogs_warn("[ocs] usage schema: no unique index found — duplicate Usage "
+                 "is prevented by the write path only");
+}
+
+void ocs_db_refresh_usage_schema(void)
+{
+    if (db_state.initialized)
+        gy_usage_schema_scan();
+}
 
 static void get_iso8601(char *buf, size_t len)
 {
@@ -218,6 +335,7 @@ int ocs_db_init(void)
     }
 
     db_state.initialized = true;
+    gy_usage_schema_scan();
 
     ogs_info("[ocs] MongoDB collections initialized: "
              "ocs_sessions, ocs_usage_records, "
@@ -3262,12 +3380,27 @@ int ocs_db_insert_usage_with_cca(const char *session_id, const char *imsi,
     bson_t *doc = NULL;
     bson_error_t error;
     char timestamp[32];
+    char service_key[OCS_GY_SERVICE_KEY_LEN];
+    ocs_gy_service_id_t sid_desc;
     const char *type_str;
     int charged;
 
     if (!db_state.initialized) return OGS_OK;
 
     get_iso8601(timestamp, sizeof(timestamp));
+
+    /*
+     * Canonical service identity of this Usage row. With the service-aware
+     * unique index two services of one CCR can persist independently; with the
+     * legacy request-level index the second insert is a genuine conflict, not
+     * an idempotent replay.
+     */
+    ocs_gy_service_id_set(&sid_desc, apn ? apn : "", rating_group,
+            rating_group_present ? true : false, service_identifier,
+            service_identifier_present ? true : false);
+    if (ocs_gy_service_id_key(&sid_desc, service_key,
+                sizeof(service_key)) != 0)
+        service_key[0] = '\0';
 
     type_str = (cc_request_type == 3) ? "TERMINATION" : "UPDATE";
     charged = (charging_type && !strcmp(charging_type, "data_volume")) ? 1 : 0;
@@ -3294,20 +3427,64 @@ int ocs_db_insert_usage_with_cca(const char *session_id, const char *imsi,
             "service_identifier_present",
                 BCON_BOOL(service_identifier_present ? true : false),
             "tariff_rule_id", BCON_UTF8(tariff_rule_id ? tariff_rule_id : ""),
+            "service_key", BCON_UTF8(service_key),
             "created_at", BCON_UTF8(timestamp));
 
     ogs_thread_mutex_lock(&ctx->db_lock);
     if (!mongoc_collection_insert(
             (mongoc_collection_t *)db_state.collection.usage,
             MONGOC_INSERT_NONE, doc, NULL, &error)) {
-        /* E11000 = duplicate key error → exact duplicate, idempotent */
         if (error.code == MONGOC_ERROR_DUPLICATE_KEY) {
-            ogs_debug("[ocs] insert_usage_with_cca duplicate: "
-                     "session=%s type=%s req_num=%d",
-                    session_id, type_str, cc_request_number);
+            /*
+             * A duplicate key is only idempotent when the row that already
+             * exists describes the same service. Under the legacy request-level
+             * index the second service of one CCR collides with a different
+             * service row; that is an identity conflict, not a replay, and must
+             * not be reported as success.
+             */
+            bson_t *q = BCON_NEW(
+                    "session_id", BCON_UTF8(session_id ? session_id : ""),
+                    "cc_request_type", BCON_UTF8(type_str),
+                    "cc_request_number", BCON_INT32(cc_request_number),
+                    "service_key", BCON_UTF8(service_key));
+            bson_t *o = BCON_NEW("limit", BCON_INT64(1));
+            mongoc_cursor_t *c = mongoc_collection_find_with_opts(
+                    (mongoc_collection_t *)db_state.collection.usage,
+                    q, o, NULL);
+            const bson_t *existing = NULL;
+            int same = 0;
+
+            if (mongoc_cursor_next(c, &existing)) {
+                bson_iter_t it;
+                int64_t t = -1, g = -1;
+
+                if (bson_iter_init_find(&it, existing, "total_octets") &&
+                    BSON_ITER_HOLDS_NUMBER(&it))
+                    t = bson_iter_as_int64(&it);
+                if (bson_iter_init_find(&it, existing, "granted_octets") &&
+                    BSON_ITER_HOLDS_NUMBER(&it))
+                    g = bson_iter_as_int64(&it);
+                same = (t == (int64_t)total_octets &&
+                        g == (int64_t)granted_octets);
+            }
+            mongoc_cursor_destroy(c);
+            bson_destroy(q);
+            bson_destroy(o);
             ogs_thread_mutex_unlock(&ctx->db_lock);
             bson_destroy(doc);
-            return OCS_DB_INSERT_DUPLICATE;
+
+            if (same) {
+                ogs_debug("[ocs] insert_usage_with_cca duplicate: "
+                         "session=%s type=%s req_num=%d service=%s",
+                        session_id, type_str, cc_request_number, service_key);
+                return OCS_DB_INSERT_DUPLICATE;
+            }
+            ogs_error("[ocs] Usage identity conflict: session=%s type=%s "
+                      "req_num=%d service=%s (existing row belongs to another "
+                      "service or a different amount; legacy unique index)",
+                    session_id, type_str, cc_request_number,
+                    service_key[0] ? service_key : "-");
+            return OCS_DB_INSERT_ERROR;
         }
         ogs_error("[ocs] MongoDB insert usage with CCA failed: %s",
                 error.message);

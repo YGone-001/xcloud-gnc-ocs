@@ -13,6 +13,7 @@ typedef enum ocs_gy_exec_rc_e {
     OCS_GY_EXEC_REPLAY,       /* durable outcome reused, no mutation */
     OCS_GY_EXEC_CONFLICT,     /* request id reused with a different payload */
     OCS_GY_EXEC_UNAVAILABLE,  /* subscriber or plan missing */
+    OCS_GY_EXEC_SCHEMA,       /* Usage schema cannot represent this request */
     OCS_GY_EXEC_ERROR,
 } ocs_gy_exec_rc_t;
 

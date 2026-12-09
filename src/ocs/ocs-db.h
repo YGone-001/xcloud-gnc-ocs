@@ -487,6 +487,16 @@ int ocs_db_close_session(const char *session_id, uint64_t final_octets);
 int ocs_db_get_session_state(const char *session_id,
         char *state_buf, size_t state_buf_len);
 
+/*
+ * Usage identity schema: 0 unknown, 1 legacy request-level unique index,
+ * 2 service-aware (service_key in the key), 3 both. Multi-service financial
+ * mutations are only admitted when the service-aware index is usable.
+ */
+int ocs_db_usage_schema_state(void);
+int ocs_db_usage_multi_ready(void);
+/* Re-read the indexes after an authorized migration. */
+void ocs_db_refresh_usage_schema(void);
+
 int ocs_db_insert_usage(const char *session_id, const char *imsi,
         const char *apn, int cc_request_type, int cc_request_number,
         uint64_t input_octets, uint64_t output_octets, uint64_t total_octets,

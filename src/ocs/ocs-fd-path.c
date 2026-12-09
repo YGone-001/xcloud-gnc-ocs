@@ -1010,6 +1010,15 @@ static int ocs_gy_ccr_cb(
                     "DIAMETER_UNABLE_TO_COMPLY",
                     cc_request_type, cc_request_number);
         }
+        if (erc == OCS_GY_EXEC_SCHEMA) {
+            ogs_error("[ocs] multi-service request refused before any "
+                      "financial effect: imsi=%s session=%s",
+                    imsi[0] ? imsi : "unknown",
+                    sid ? (char *)sid : "unknown");
+            return ocs_gy_send_error_cca(msg,
+                    "DIAMETER_UNABLE_TO_COMPLY",
+                    cc_request_type, cc_request_number);
+        }
         if (erc == OCS_GY_EXEC_UNAVAILABLE) {
             return ocs_gy_send_cca_multi(msg, sid, imsi, exec_apn,
                     cc_request_type, cc_request_number, &mreq,
