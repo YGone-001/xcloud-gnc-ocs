@@ -483,6 +483,45 @@ if [ "$PEER_MODE" = "1" ] && [ "$peers" != "1" ]; then
     exit 3
 fi
 
+# ── optional production-equivalent schema ───────────────────────────
+# Disposable databases are unconstrained by default, which produced a false
+# green for multi-service Usage. A suite can ask for the production index set
+# so the runtime meets the same uniqueness contract it meets in production.
+if [ -n "${OCS_TEST_USAGE_SCHEMA:-}" ]; then
+    case "$OCS_TEST_USAGE_SCHEMA" in
+        service)
+            mongosh "$URI" --quiet --eval "
+                db.ocs_usage_records.createIndex(
+                    {session_id:1, cc_request_type:1, cc_request_number:1,
+                     service_key:1}, {unique:true, name:'service_usage_unique'});
+            " >/dev/null || { echo "ABORT: cannot create the service-aware Usage index" >&2; exit 3; }
+            ;;
+        legacy)
+            mongosh "$URI" --quiet --eval "
+                db.ocs_usage_records.createIndex(
+                    {session_id:1, cc_request_type:1, cc_request_number:1},
+                    {unique:true, name:'legacy_usage_request_unique'});
+            " >/dev/null || { echo "ABORT: cannot create the legacy Usage index" >&2; exit 3; }
+            ;;
+        both)
+            mongosh "$URI" --quiet --eval "
+                db.ocs_usage_records.createIndex(
+                    {session_id:1, cc_request_type:1, cc_request_number:1,
+                     service_key:1}, {unique:true, name:'service_usage_unique'});
+                db.ocs_usage_records.createIndex(
+                    {session_id:1, cc_request_type:1, cc_request_number:1},
+                    {unique:true, name:'legacy_usage_request_unique'});
+            " >/dev/null || { echo "ABORT: cannot create both Usage indexes" >&2; exit 3; }
+            ;;
+        none) ;;
+        *)
+            echo "ABORT: unknown OCS_TEST_USAGE_SCHEMA '$OCS_TEST_USAGE_SCHEMA'" >&2
+            exit 3 ;;
+    esac
+    export OCS_TEST_USAGE_SCHEMA_APPLIED="$OCS_TEST_USAGE_SCHEMA"
+    echo "usage schema: $OCS_TEST_USAGE_SCHEMA"
+fi
+
 # ── private OCS daemon ───────────────────────────────────────────────
 # A test-only failpoint is armed inside the daemon only when the test asks for
 # one; the marker path is fixed to this run's private directory so the test and
