@@ -649,6 +649,19 @@ int ocs_db_find_active_reservation_by_service(const char *session_id,
         int64_t *reserved_octets, int64_t *used_octets);
 
 /*
+ * Describe the newest active reservation of one service and report whether it
+ * was granted by the given request identity. A worker resuming a request must
+ * adopt only its own committed grant; a reservation left active by an earlier
+ * request is the one it still has to settle.
+ */
+int ocs_db_active_reservation_granted_by(const char *session_id,
+        const char *apn,
+        uint32_t rating_group, int rating_group_present,
+        uint32_t service_identifier, int service_identifier_present,
+        const char *grant_cc_request_type, int grant_cc_request_number,
+        int64_t *reserved_octets, int *is_this_grant);
+
+/*
  * Describe the active reservations of one session.
  *
  * Session-level (No-MSCC) requests cannot name a service. When the session
@@ -726,6 +739,9 @@ int ocs_db_settle_active_reservation(const char *imsi,
  */
 typedef void (*ocs_db_test_hook_t)(const char *point);
 void ocs_db_set_test_hook(ocs_db_test_hook_t hook);
+
+/* Fire a test point from a component outside ocs-db (no-op when unarmed). */
+void ocs_db_test_point(const char *point);
 
 /*
  * Release an active reservation without settlement.

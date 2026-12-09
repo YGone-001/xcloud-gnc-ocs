@@ -1590,6 +1590,9 @@ static bool execute_cleanup_plan(const ocs_cleanup_plan_t *plan, bool dry_run,
         }
     }
 
+    /* Test-only window: between the final recount and the close. */
+    ocs_db_test_point("before-session-close");
+
     /* Step 3: Close session (both SAFE and SESSION_ONLY) */
     ocs_db_close_session(plan->session_id, 0);
     ocs_db_update_cleanup_stage(plan->session_id, token, "SESSION_CLOSED");

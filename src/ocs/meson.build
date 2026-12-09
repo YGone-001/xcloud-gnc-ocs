@@ -58,6 +58,7 @@ libocs_sources = files('''
     tariff-info.h
     tariff-check.h
     session-lifecycle.h
+    ocs-fault.h
 
     ocs-init.c
     ocs-context.c
@@ -67,6 +68,7 @@ libocs_sources = files('''
     ocs-gy-service.c
     ocs-gy-exec.c
     ocs-sms-op.c
+    ocs-fault.c
     ocs-fd-path.c
     ocs-ro-path.c
     metrics.c

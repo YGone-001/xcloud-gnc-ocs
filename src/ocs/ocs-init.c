@@ -21,6 +21,7 @@
 #include "ocs-sm.h"
 #include "ocs-fd-path.h"
 #include "ocs-db.h"
+#include "ocs-fault.h"
 #include "ocs-init.h"
 
 #include "ogs-dbi.h"
@@ -120,6 +121,13 @@ int ocs_initialize(void)
         else if (recovered < 0)
             ogs_error("[ocs] startup allocation recovery scan failed");
     }
+
+    /*
+     * Install the test-only failpoint hook after startup recovery, so recovery
+     * itself can never trip an armed point. ocs_fault_init() refuses to arm
+     * outside a verified isolated daemon and database.
+     */
+    ocs_fault_init();
 
     ogs_metrics_context_open(ogs_metrics_self());
 

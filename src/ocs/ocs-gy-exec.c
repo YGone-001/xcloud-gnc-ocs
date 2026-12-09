@@ -283,20 +283,60 @@ ocs_gy_exec_rc_t ocs_gy_execute_multi(const ocs_gy_request_t *req,
         row->result_code = 2001;
 
         if (resuming && row->service_state >= 1) {
+            /*
+             * The service was already settled (or granted) before the worker
+             * died. Settled financial state is durable, but the usage record is
+             * written after it, so an interruption in between would lose that
+             * usage permanently. The insert is idempotent (unique key on
+             * session, request type and number): a completed service reports a
+             * duplicate and nothing changes.
+             */
+            if (cc_request_type == 2 || cc_request_type == 3) {
+                int urc = ocs_db_insert_usage_with_cca(session_id, imsi, apn,
+                        (int)cc_request_type, (int)cc_request_number,
+                        0, 0, (uint64_t)row->used_octets,
+                        row->charging_type[0] ? row->charging_type : "unknown",
+                        (int)row->result_code,
+                        (uint64_t)row->granted_octets,
+                        row->validity_time, row->final_unit,
+                        row->final_unit_action,
+                        row->rating_group, row->rating_group_present,
+                        row->service_identifier,
+                        row->service_identifier_present,
+                        row->rule_id);
+
+                if (urc != OCS_DB_INSERT_OK &&
+                    urc != OCS_DB_INSERT_DUPLICATE) {
+                    row->service_state = 3;
+                    row->result_code = 5012;
+                    all_done = 0;
+                    (void)ocs_db_gy_outcome_store_group(request_id,
+                            order[i], row);
+                }
+            }
             continue;
         }
 
         if (resuming) {
-            int64_t existing_reserved = 0, existing_used = 0;
+            int64_t existing_reserved = 0;
+            int granted_by_this = 0;
 
-            if (ocs_db_find_active_reservation_by_service(session_id, apn,
+            /*
+             * Adopt only a reservation this request granted. An active
+             * reservation of the same service created by an earlier request is
+             * the one this CCR-U still has to settle; adopting it would skip
+             * the settlement and the new grant.
+             */
+            if (ocs_db_active_reservation_granted_by(session_id, apn,
                         g->service.rating_group,
                         g->service.rating_group_present,
                         g->service.service_identifier,
                         g->service.service_identifier_present,
-                        &existing_reserved, &existing_used) == OGS_OK &&
-                existing_reserved > 0) {
-                /* The grant was committed before the interruption. */
+                        cc_request_type == 1 ? "INITIAL" : "UPDATE",
+                        (int)cc_request_number,
+                        &existing_reserved, &granted_by_this) == OGS_OK &&
+                granted_by_this && existing_reserved > 0) {
+                /* The grant by this request was committed before the crash. */
                 row->granted_octets = existing_reserved;
                 row->service_state = 2;
                 if (ocs_db_gy_outcome_store_group(request_id, order[i],
@@ -335,6 +375,31 @@ ocs_gy_exec_rc_t ocs_gy_execute_multi(const ocs_gy_request_t *req,
                 all_done = 0;
                 (void)ocs_db_gy_outcome_store_group(request_id,
                         order[i], row);
+                continue;
+            }
+        }
+
+        /*
+         * A grant must never land on a session that cleanup has already
+         * claimed. The claim moves the session to "closing" before it settles
+         * and recounts, so a CCR-U racing the cleanup is refused here instead
+         * of creating a reservation that the close would strand.
+         */
+        if (cc_request_type == 2) {
+            char state[24] = "";
+
+            if (ocs_db_get_session_state(session_id, state,
+                        sizeof(state)) != OGS_OK || strcmp(state, "active") != 0) {
+                ogs_warn("[ocs] CCR-U on a session that is no longer active: "
+                        "imsi=%s session=%s state=%s — no grant",
+                        imsi, session_id, state[0] ? state : "missing");
+                row->granted_octets = 0;
+                row->final_unit = 1;
+                row->final_unit_action = 0;
+                row->service_state = 3;
+                row->result_code = 5012;
+                all_done = 0;
+                (void)ocs_db_gy_outcome_store_group(request_id, order[i], row);
                 continue;
             }
         }
@@ -572,5 +637,8 @@ ocs_gy_exec_rc_t ocs_gy_execute_multi(const ocs_gy_request_t *req,
 
     ogs_info("[ocs] multi-service request=%s services=%d result=%u state=%d",
             request_id, req->count, outcome->cca_result, outcome->state);
+
+    /* Durable result committed; the CCA has not been delivered yet. */
+    gy_exec_point("after-outcome-finish");
     return all_done ? OCS_GY_EXEC_OK : OCS_GY_EXEC_ERROR;
 }

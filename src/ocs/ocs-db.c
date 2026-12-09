@@ -4081,6 +4081,7 @@ static int gy_alloc_drive_locked(const char *id, const bson_oid_t *oid,
                     return OGS_ERROR;
                 if (m == 0)
                     continue;   /* another worker moved it */
+                gy_alloc_hook("after-alloc-claim");
             }
             /* state == allocating: finish it. */
             if (gy_alloc_marker_locked(p->imsi, id, &marker,
@@ -4173,6 +4174,7 @@ static int gy_alloc_drive_locked(const char *id, const bson_oid_t *oid,
             (void)gy_alloc_marker_remove_locked(p->imsi, id);
             (void)gy_alloc_set_intent_state_locked(id,
                     GY_ALLOC_STATE_COMMITTED, marker_amount, p->timestamp);
+            gy_alloc_hook("after-alloc-commit");
             *actual = marker_amount;
             ogs_info("[ocs] allocation committed id=%s imsi=%s session=%s "
                      "granted=%ld requested=%ld", id, p->imsi, p->session_id,
@@ -5048,6 +5050,7 @@ int ocs_db_settle_all_session_reservations(const char *imsi,
             break;
         }
 
+        gy_alloc_hook("session-cleanup");
         rc = ocs_settle_active_reservation(imsi, session_id, apn, NULL, &oid,
                 0, NULL, NULL);
         if (rc == OCS_DB_SETTLE_ALREADY_SETTLED)
@@ -5146,6 +5149,7 @@ int ocs_db_settle_remaining_session_reservations(const char *imsi,
             return OGS_ERROR;
         }
 
+        gy_alloc_hook("session-cleanup-remaining");
         rc = ocs_settle_active_reservation(imsi, session_id, apn, NULL, &oid,
                 0, NULL, NULL);
         if (rc == OCS_DB_SETTLE_ERROR) {
@@ -5226,6 +5230,82 @@ int ocs_db_find_active_reservation_by_service(const char *session_id,
     bson_destroy(opts);
     ogs_thread_mutex_unlock(&ctx->db_lock);
     return found ? OGS_OK : OGS_ERROR;
+}
+
+int ocs_db_active_reservation_granted_by(const char *session_id,
+        const char *apn,
+        uint32_t rating_group, int rating_group_present,
+        uint32_t service_identifier, int service_identifier_present,
+        const char *grant_cc_request_type, int grant_cc_request_number,
+        int64_t *reserved_octets, int *is_this_grant)
+{
+    ocs_context_t *ctx = ocs_self();
+    ocs_gy_service_id_t service;
+    char service_key[OCS_GY_SERVICE_KEY_LEN];
+    char stored_type[24] = "";
+    int stored_number = -1;
+    bson_t *query = NULL;
+    bson_t *opts = NULL;
+    mongoc_cursor_t *cursor = NULL;
+    const bson_t *doc = NULL;
+    bson_iter_t iter;
+    bson_error_t error;
+    int found = 0;
+
+    if (!db_state.initialized) return OGS_ERROR;
+    if (!session_id || !apn || !grant_cc_request_type) return OGS_ERROR;
+
+    if (reserved_octets) *reserved_octets = 0;
+    if (is_this_grant) *is_this_grant = 0;
+
+    ocs_gy_service_id_set(&service, apn, rating_group,
+            rating_group_present ? true : false, service_identifier,
+            service_identifier_present ? true : false);
+    if (ocs_gy_service_id_key(&service, service_key,
+                sizeof(service_key)) != 0)
+        return OGS_ERROR;
+
+    query = BCON_NEW(
+            "session_id", BCON_UTF8(session_id),
+            "service_key", BCON_UTF8(service_key),
+            "state", BCON_UTF8("active"));
+    opts = BCON_NEW(
+            "limit", BCON_INT64(1),
+            "sort", "{", "created_at", BCON_INT32(-1), "}");
+
+    ogs_thread_mutex_lock(&ctx->db_lock);
+    cursor = mongoc_collection_find_with_opts(
+            (mongoc_collection_t *)db_state.collection.reservation,
+            query, opts, NULL);
+
+    if (mongoc_cursor_next(cursor, &doc)) {
+        found = 1;
+        if (bson_iter_init_find(&iter, doc, "reserved_octets") &&
+            BSON_ITER_HOLDS_NUMBER(&iter) && reserved_octets)
+            *reserved_octets = bson_iter_as_int64(&iter);
+        if (bson_iter_init_find(&iter, doc, "grant_cc_request_type") &&
+            BSON_ITER_HOLDS_UTF8(&iter))
+            ogs_cpystrn(stored_type, bson_iter_utf8(&iter, NULL),
+                    sizeof(stored_type));
+        if (bson_iter_init_find(&iter, doc, "grant_cc_request_number") &&
+            BSON_ITER_HOLDS_NUMBER(&iter))
+            stored_number = (int)bson_iter_as_int64(&iter);
+    }
+    if (mongoc_cursor_error(cursor, &error)) {
+        ogs_error("[ocs] grant identity read failed: %s", error.message);
+        found = -1;
+    }
+    mongoc_cursor_destroy(cursor);
+    bson_destroy(query);
+    bson_destroy(opts);
+    ogs_thread_mutex_unlock(&ctx->db_lock);
+
+    if (found < 0)
+        return OGS_ERROR;
+    if (is_this_grant && found == 1)
+        *is_this_grant = (stored_number == grant_cc_request_number &&
+                strcmp(stored_type, grant_cc_request_type) == 0);
+    return OGS_OK;
 }
 
 /*
@@ -6106,6 +6186,7 @@ static int gy_retire_locked(const char *imsi, const char *token)
     bson_destroy(query);
     bson_destroy(update);
     archived = 1;
+    gy_alloc_hook("after-archive");
 
     /* Then remove the hot entry, requiring no receipt appeared meanwhile. */
     query = BCON_NEW(
@@ -6230,6 +6311,11 @@ static void gy_alloc_hook(const char *point)
 {
     if (db_test_hook)
         db_test_hook(point);
+}
+
+void ocs_db_test_point(const char *point)
+{
+    gy_alloc_hook(point);
 }
 
 static int ocs_settle_active_reservation(const char *imsi,
