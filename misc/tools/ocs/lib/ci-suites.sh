@@ -203,7 +203,7 @@ ci_suite_run() {
                 OCS_TEST_FAULT_SKIP=1 OCS_TEST_FAULT_ACTION=crash \
                 ./misc/tools/ocs/test-session-cleanup-crash.sh ;;
         multi-service-crash-smoke)
-            OCS_MS_CRASH_CASES='after-service-grant:initial:0\nafter-service-settle:update:0' \
+            OCS_MS_CRASH_CASES='after-service-grant:initial:0 after-service-settle:update:0' \
                 ./misc/tools/ocs/test-multi-service-crash-matrix.sh ;;
         multi-service-crash-recovery)
             ./misc/tools/ocs/test-multi-service-crash-matrix.sh ;;
