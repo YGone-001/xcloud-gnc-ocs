@@ -26,6 +26,12 @@
 
 #include "ogs-dbi.h"
 
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <sys/file.h>
+#include <unistd.h>
+
 #include "metrics.h"
 #include "metrics/prometheus/json_pager.h"
 #include "ocs-info.h"
@@ -67,6 +73,55 @@ static ogs_thread_t *thread;
 static void ocs_main(void *data);
 
 static int initialized = 0;
+static int instance_lock_fd = -1;
+
+/*
+ * One OCS writer per configuration file (and therefore per host deployment).
+ *
+ * Admission tokens are reclaimed only when their owning incarnation is gone.
+ * A different incarnation string is not proof of death, so the runtime must
+ * enforce a single live writer instead of guessing. The lock is released by
+ * the kernel on process exit, including a crash, which is exactly the point
+ * at which startup recovery may reclaim the previous incarnation's tokens.
+ */
+static int ocs_acquire_instance_lock(void)
+{
+    const char *cfg = ogs_app()->file;
+    char path[PATH_MAX];
+    char pidbuf[32];
+    int fd, n;
+
+    if (!cfg || !cfg[0]) {
+        ogs_warn("[ocs] no configuration path; single-instance lock skipped");
+        return OGS_OK;
+    }
+    n = snprintf(path, sizeof(path), "%s.lock", cfg);
+    if (n < 0 || (size_t)n >= sizeof(path)) {
+        ogs_error("[ocs] configuration path too long for the instance lock");
+        return OGS_ERROR;
+    }
+    fd = open(path, O_RDWR | O_CREAT, 0600);
+    if (fd < 0) {
+        ogs_error("[ocs] cannot open instance lock %s: %s", path,
+                strerror(errno));
+        return OGS_ERROR;
+    }
+    if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+        ogs_error("[ocs] another OCS instance already owns %s; refusing to "
+                "start a second financial writer", path);
+        close(fd);
+        return OGS_ERROR;
+    }
+    if (ftruncate(fd, 0) == 0) {
+        n = snprintf(pidbuf, sizeof(pidbuf), "%d\n", (int)getpid());
+        if (n > 0)
+            (void)write(fd, pidbuf, (size_t)n);
+    }
+    instance_lock_fd = fd;
+    ogs_info("[ocs] single-instance lock acquired: %s (pid %d)",
+            path, (int)getpid());
+    return OGS_OK;
+}
 
 int ocs_initialize(void)
 {
@@ -86,6 +141,9 @@ int ocs_initialize(void)
     if (rv != OGS_OK) return rv;
 
     rv = ocs_context_parse_config();
+    if (rv != OGS_OK) return rv;
+
+    rv = ocs_acquire_instance_lock();
     if (rv != OGS_OK) return rv;
 
     rv = ogs_metrics_context_parse_config(APP_NAME);

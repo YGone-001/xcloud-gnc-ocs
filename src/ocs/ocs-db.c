@@ -2471,7 +2471,9 @@ int ocs_db_insert_ro_usage(const char *session_id, const char *imsi,
         const char *calling_party, const char *called_party,
         const char *service_context_id,
         int cc_request_type, int cc_request_number,
-        uint64_t used_seconds, const char *charging_type,
+        uint64_t used_seconds, uint64_t granted_seconds,
+        uint64_t settled_reservation_seconds, uint64_t released_seconds,
+        int charged, const char *charging_type,
         int rating_group, int service_identifier,
         int role_of_node, const char *charging_party,
         const char *imsi_source)
@@ -2504,14 +2506,20 @@ int ocs_db_insert_ro_usage(const char *session_id, const char *imsi,
             "output_octets", BCON_INT64(0),
             "total_octets", BCON_INT64(0),
             "charging_type", BCON_UTF8(charging_type ? charging_type : "voice_time"),
-            "charged", BCON_BOOL(false),
+            "charged", BCON_BOOL(charged ? true : false),
             "result_code", BCON_INT32(2001),
             "granted_octets", BCON_INT64(0),
             "validity_time", BCON_INT32(0),
             "final_unit", BCON_BOOL(false),
             "final_unit_action", BCON_INT32(0),
-            "granted_seconds", BCON_INT64(0),
+            "granted_seconds", BCON_INT64((int64_t)granted_seconds),
             "used_seconds", BCON_INT64((int64_t)used_seconds),
+            "settled_reservation_seconds",
+                BCON_INT64((int64_t)settled_reservation_seconds),
+            "released_seconds", BCON_INT64((int64_t)released_seconds),
+            "overuse_seconds", BCON_INT64(
+                used_seconds > settled_reservation_seconds ?
+                (int64_t)(used_seconds - settled_reservation_seconds) : 0),
             "calling_party", BCON_UTF8(calling_party ? calling_party : ""),
             "called_party", BCON_UTF8(called_party ? called_party : ""),
             "role_of_node", BCON_UTF8(ocs_db_ro_role_name(role_of_node)),
@@ -9191,6 +9199,10 @@ int ocs_db_list_usage_records(const char *imsi, const char *apn,
         bson_copy_string(doc, "service_context_id", u->service_context_id, sizeof(u->service_context_id));
         u->granted_seconds = bson_get_int64(doc, "granted_seconds");
         u->used_seconds = bson_get_int64(doc, "used_seconds");
+        u->settled_reservation_seconds =
+            bson_get_int64(doc, "settled_reservation_seconds");
+        u->released_seconds = bson_get_int64(doc, "released_seconds");
+        u->overuse_seconds = bson_get_int64(doc, "overuse_seconds");
 
         count++;
     }

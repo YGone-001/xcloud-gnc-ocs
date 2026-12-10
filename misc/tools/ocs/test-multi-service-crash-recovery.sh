@@ -227,6 +227,8 @@ eq "$(m "print(db.ocs_gy_request_outcomes.countDocuments({imsi:'$IMSI',state:1})
 eq "$(m "var b=db.ocs_balances.findOne({imsi:'$IMSI'});
        print((Number(b.data_used)+Number(b.data_reserved)+Number(b.data_available))===Number(b.data_total));")" \
     "true" "$POINT: balance invariant holds"
+eq "$(m "print(db.ocs_sessions.countDocuments({imsi:'$IMSI',admission_count:{\$gt:0}}))")" \
+    "0" "$POINT: no admission token remains"
 
 stop_daemon && pass "$POINT: no daemon outlived the scenario" \
     || fail "$POINT: restarted daemon still runs"

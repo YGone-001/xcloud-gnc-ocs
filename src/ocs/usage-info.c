@@ -96,6 +96,15 @@ static void add_usage_json(cJSON *arr, const ocs_db_usage_record_t *u)
         cJSON_AddNumberToObject(obj, "granted_seconds", (double)u->granted_seconds);
     if (u->used_seconds > 0)
         cJSON_AddNumberToObject(obj, "used_seconds", (double)u->used_seconds);
+    if (u->settled_reservation_seconds > 0)
+        cJSON_AddNumberToObject(obj, "settled_reservation_seconds",
+                (double)u->settled_reservation_seconds);
+    if (u->released_seconds > 0)
+        cJSON_AddNumberToObject(obj, "released_seconds",
+                (double)u->released_seconds);
+    if (u->overuse_seconds > 0)
+        cJSON_AddNumberToObject(obj, "overuse_seconds",
+                (double)u->overuse_seconds);
 
     if (u->created_at[0])
         cJSON_AddStringToObject(obj, "created_at", u->created_at);

@@ -78,6 +78,10 @@ balance_field() { # imsi field -> exact integer
 count_docs() { # collection filter-expression
     mongosh_q "print(db.$1.countDocuments($2));"
 }
+usage_field() { # session type field
+    mongosh_q "var u = db.ocs_usage_records.findOne({session_id:'$1',cc_request_type:'$2'});
+               print(u && u.$3 !== undefined ? u.$3.toString() : 'missing');"
+}
 
 seed_gy() { # imsi sid plan total grant
     mongosh_q "
@@ -197,6 +201,51 @@ eq "$(balance_field 999000000000964 voice_reserved)" "0" "S4: voice reservation 
 eq "$(balance_field 999000000000964 voice_available)" "3560" "S4: voice availability reflects the charge"
 eq "$(mongosh_q "var s = db.ocs_sessions.findOne({session_id:'smoke-voice;1'}); print(s.state)")" \
     "closed" "S4: voice session closed"
+eq "$(usage_field 'smoke-voice;1' UPDATE charged)" "true" \
+    "S4: settled UPDATE is marked charged"
+eq "$(usage_field 'smoke-voice;1' UPDATE granted_seconds)" "60" \
+    "S4: UPDATE records its new grant"
+eq "$(usage_field 'smoke-voice;1' UPDATE settled_reservation_seconds)" "60" \
+    "S4: UPDATE records the reservation it settled"
+eq "$(usage_field 'smoke-voice;1' UPDATE released_seconds)" "0" \
+    "S4: UPDATE does not claim a balance release"
+eq "$(usage_field 'smoke-voice;1' UPDATE overuse_seconds)" "0" \
+    "S4: UPDATE usage is inside the reservation"
+eq "$(usage_field 'smoke-voice;1' TERMINATION charged)" "true" \
+    "S4: charged TERMINATION is marked charged"
+eq "$(usage_field 'smoke-voice;1' TERMINATION granted_seconds)" "0" \
+    "S4: TERMINATION records no new grant"
+eq "$(usage_field 'smoke-voice;1' TERMINATION settled_reservation_seconds)" "60" \
+    "S4: TERMINATION records the settled reservation"
+eq "$(usage_field 'smoke-voice;1' TERMINATION released_seconds)" "50" \
+    "S4: TERMINATION records the released remainder"
+
+echo ""
+echo "== S4b: zero-used voice termination =="
+seed_ims 999000000000964 plan_smoke_voice voice_time seconds
+peer_run voice-zero 999000000000964 "smoke-voice-zero;1" \
+    --service-context 32260@3gpp.org --unit time --requested 60 --terminate-used 0
+eq "$(balance_field 999000000000964 voice_used)" "0" "S4b: zero-used call charges nothing"
+eq "$(usage_field 'smoke-voice-zero;1' TERMINATION charged)" "false" \
+    "S4b: zero-used termination is not marked charged"
+eq "$(usage_field 'smoke-voice-zero;1' TERMINATION settled_reservation_seconds)" "60" \
+    "S4b: zero-used termination records the reservation"
+eq "$(usage_field 'smoke-voice-zero;1' TERMINATION released_seconds)" "60" \
+    "S4b: zero-used termination releases the full grant"
+
+echo ""
+echo "== S4c: overage settlement (60 granted, 62 used) =="
+seed_ims 999000000000964 plan_smoke_voice voice_time seconds
+peer_run voice-over 999000000000964 "smoke-voice-over;1" \
+    --service-context 32260@3gpp.org --unit time --requested 60 \
+    --update-used 62 --terminate-used 0
+eq "$(balance_field 999000000000964 voice_used)" "62" "S4c: overage is debited exactly once"
+eq "$(usage_field 'smoke-voice-over;1' UPDATE charged)" "true" \
+    "S4c: overage UPDATE is marked charged"
+eq "$(usage_field 'smoke-voice-over;1' UPDATE overuse_seconds)" "2" \
+    "S4c: overage above the grant is recorded"
+eq "$(usage_field 'smoke-voice-over;1' TERMINATION charged)" "false" \
+    "S4c: zero-used termination is not charged"
 
 echo ""
 echo "== S5: Ro SMS event charging and replay safety =="
@@ -206,6 +255,18 @@ peer_run sms 999000000000965 "smoke-sms;1" --service-context 32260@3gpp.org \
 eq "$(balance_field 999000000000965 sms_used)" "1" "S5: one SMS event debited once"
 eq "$(balance_field 999000000000965 sms_available)" "99" "S5: availability decreased by one event"
 eq "$(count_docs ocs_usage_records "{session_id:'smoke-sms;1'}")" "1" "S5: replay writes no second usage record"
+
+echo ""
+echo "== S5b: two legitimate SMS events are independent =="
+seed_ims 999000000000965 plan_smoke_sms sms_event events
+peer_run sms-a 999000000000965 "smoke-sms-a;1" --service-context 32260@3gpp.org \
+    --event --rating-group 1001 --service-identifier 1
+peer_run sms-b 999000000000965 "smoke-sms-b;1" --service-context 32260@3gpp.org \
+    --event --rating-group 1001 --service-identifier 1
+eq "$(balance_field 999000000000965 sms_used)" "2" \
+    "S5b: two distinct Session-Ids consume two units"
+eq "$(count_docs ocs_usage_records "{imsi:'999000000000965',charging_type:'sms_event'}")" "2" \
+    "S5b: two legitimate events keep two Usage rows"
 
 echo ""
 echo "diameter smoke: passed=$PASS failed=$FAIL"

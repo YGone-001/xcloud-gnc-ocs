@@ -67,6 +67,19 @@ m "
 BEFORE="$(m "print(db.ocs_usage_records.countDocuments({imsi:'$IMSI'}))")"
 eq "$BEFORE" "3" "historical fixture written"
 
+curl -s "$OCS_TEST_OCS_HTTP/usage-info?imsi=$IMSI&charging_type=data_volume&page_size=10" \
+    -o "$WORK/usage-info-legacy.json"
+python3 - "$WORK/usage-info-legacy.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+rows = d.get("usage_info", [])
+assert len(rows) >= 3, rows
+legacy = [r for r in rows if r.get("session_id") == "hist;3"]
+assert legacy and legacy[0].get("charged") is False, legacy
+assert legacy[0].get("total_octets") == 30, legacy
+PY
+eq "$?" "0" "usage-info reads historical rows without new fields"
+
 "$MIGRATE" --uri "$URI" --json "$JSON_OUT" > "$WORK/migrate-preflight.log" 2>&1
 eq "$?" "0" "read-only preflight succeeded"
 grep -q 'legacy index:        true' "$WORK/migrate-preflight.log" \
@@ -122,6 +135,53 @@ eq "$(m "var b=false,s=false;
          if(ix.unique && k.length===4) s=true;});
        print(b+' '+s);")" "true true" \
     "both indexes represent the interrupted create boundary"
+
+# Writer coordination during the dual-index interval: single-service traffic
+# must continue, new multi-service admission must be refused, and the refusal
+# must leave no financial trace.
+DUAL_IMSI=999000000005501
+m "
+    db.ocs_subscribers.deleteMany({imsi:'$DUAL_IMSI'});
+    db.ocs_balances.deleteMany({imsi:'$DUAL_IMSI'});
+    db.ocs_sessions.deleteMany({imsi:'$DUAL_IMSI'});
+    db.ocs_reservations.deleteMany({imsi:'$DUAL_IMSI'});
+    db.ocs_usage_records.deleteMany({imsi:'$DUAL_IMSI'});
+    db.ocs_gy_request_outcomes.deleteMany({imsi:'$DUAL_IMSI'});
+    db.ocs_tariff_plans.deleteMany({plan_id:'dual_plan'});
+    db.ocs_subscribers.insertOne({imsi:'$DUAL_IMSI', msisdn:'999000000000',
+        status:'active', plan_id:'dual_plan'});
+    db.ocs_balances.insertOne({imsi:'$DUAL_IMSI',
+        data_total:NumberLong('10000'), data_used:NumberLong('0'),
+        data_reserved:NumberLong('0'), data_available:NumberLong('10000'),
+        version:NumberInt(1)});
+    db.ocs_tariff_plans.insertOne({plan_id:'dual_plan',
+        quota_per_grant:NumberLong('1000'), validity_time:NumberInt(300),
+        rules:[{rule_id:'d1', apn:'internet', rating_group:NumberInt(1001),
+            service_identifier:NumberInt(1), unit:'octets',
+            quota_per_grant:NumberLong('1000'), validity_time:NumberInt(300),
+            charging_type:'data_volume'}]});
+" >/dev/null 2>&1
+timeout 90 "$PEER" --conf "$OCS_TEST_DIAMETER_PEER_CONF" \
+    --ocs-id "$OCS_TEST_DIAMETER_OCS_ID" --ocs-realm "$OCS_TEST_DIAMETER_OCS_REALM" \
+    --imsi "$DUAL_IMSI" --apn internet --session 'dual-single;1' \
+    --requested 1000 --terminate-used 100 > "$WORK/dual-single.log" 2>&1
+eq "$?" "0" "single-service traffic continues during the dual-index state"
+eq "$(m "var b=db.ocs_balances.findOne({imsi:'$DUAL_IMSI'}); print(b.data_used.toString())")" \
+    "100" "single-service charge is applied during the dual-index state"
+timeout 90 "$PEER" --conf "$OCS_TEST_DIAMETER_PEER_CONF" \
+    --ocs-id "$OCS_TEST_DIAMETER_OCS_ID" --ocs-realm "$OCS_TEST_DIAMETER_OCS_REALM" \
+    --imsi "$DUAL_IMSI" --apn internet --session 'dual-multi;1' \
+    --mscc 1001:1:1000:0 --mscc 1002:1:1000:0 \
+    --expect-initial 5012 --skip-terminate > "$WORK/dual-multi.log" 2>&1
+eq "$?" "0" "multi-service request was answered during the dual-index state"
+grep -q 'RESULT I result=5012 ' "$WORK/dual-multi.log" \
+    && pass "multi-service INITIAL is refused during the dual-index state" \
+    || fail "multi-service INITIAL was not refused during the dual-index state"
+eq "$(m "print(db.ocs_reservations.countDocuments({session_id:'dual-multi;1'}))")" \
+    "0" "refusal created no reservation"
+eq "$(m "print(db.ocs_gy_request_outcomes.countDocuments({imsi:'$DUAL_IMSI'}))")" \
+    "2" "only the single-service INITIAL and TERMINATION have outcomes"
+
 "$MIGRATE" --uri "$URI" --apply > "$WORK/migrate-resume.log" 2>&1
 eq "$?" "0" "migration resumed from the dual-index state"
 grep -q 'stage=legacy-index-dropped' "$WORK/migrate-resume.log" \

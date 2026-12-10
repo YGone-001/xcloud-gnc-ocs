@@ -60,6 +60,7 @@ CI_FULL_SUITES=(
     multi-service-usage
     usage-schema-compat
     usage-index-migration
+    quarantine-recovery
     diameter-gy
     reconciliation-suites
 )
@@ -97,6 +98,7 @@ ci_suite_title() {
         multi-service-usage)    echo "Multi-service Usage persistence under the service-aware index" ;;
         usage-schema-compat)    echo "Multi-service refusal under incompatible Usage indexes" ;;
         usage-index-migration)  echo "Usage index preflight, migration and post-migration multi-service" ;;
+        quarantine-recovery)    echo "Quarantined Usage recovery and idempotent retransmission" ;;
         diameter-gy)            echo "Diameter Gy integration" ;;
         reconciliation-suites)  echo "Reconciliation and repair suites" ;;
         *) echo "$1" ;;
@@ -184,6 +186,11 @@ ci_suite_run() {
             ./misc/tools/ocs/test-usage-schema-compat.sh ;;
         usage-index-migration)
             ./misc/tools/ocs/test-usage-index-migration.sh ;;
+        quarantine-recovery)
+            OCS_TEST_USAGE_SCHEMA=service \
+                OCS_TEST_FAULT_POINT=after-service-settle \
+                OCS_TEST_FAULT_ACTION=hold \
+                ./misc/tools/ocs/test-quarantine-recovery.sh ;;
         session-closure-race)
             OCS_TEST_LIFECYCLE=1 OCS_TEST_LIFECYCLE_IMSI=999000000005210 \
                 OCS_TEST_LIFECYCLE_INTERVAL=2 \

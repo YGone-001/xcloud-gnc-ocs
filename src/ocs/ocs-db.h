@@ -175,6 +175,9 @@ typedef struct ocs_db_usage_record_s {
     char service_context_id[128];
     int64_t granted_seconds;
     int64_t used_seconds;
+    int64_t settled_reservation_seconds;
+    int64_t released_seconds;
+    int64_t overuse_seconds;
 } ocs_db_usage_record_t;
 
 /* Event info from ocs_events */
@@ -1074,11 +1077,22 @@ int ocs_db_update_ro_session_granted(const char *session_id,
 bool ocs_db_find_ro_usage_exists(const char *session_id,
         const char *cc_request_type, int cc_request_number);
 
+/*
+ * Ro usage evidence contract:
+ *   granted_seconds              new CC-Time granted by this request (0 for T)
+ *   used_seconds                 usage reported by this request
+ *   settled_reservation_seconds  quota available before this request's usage
+ *   released_seconds             unused quota returned by a TERMINATION (0 for U)
+ *   overuse_seconds              usage above settled_reservation_seconds
+ *   charged                      true only when this request debited voice balance
+ */
 int ocs_db_insert_ro_usage(const char *session_id, const char *imsi,
         const char *calling_party, const char *called_party,
         const char *service_context_id,
         int cc_request_type, int cc_request_number,
-        uint64_t used_seconds, const char *charging_type,
+        uint64_t used_seconds, uint64_t granted_seconds,
+        uint64_t settled_reservation_seconds, uint64_t released_seconds,
+        int charged, const char *charging_type,
         int rating_group, int service_identifier,
         int role_of_node, const char *charging_party,
         const char *imsi_source);

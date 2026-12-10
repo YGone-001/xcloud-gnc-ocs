@@ -78,6 +78,20 @@ if grep -q "$PROD_IP" "$CONF" "$YAML"; then
 else
     pass "generated configuration references no production address"
 fi
+
+# A second writer on the same configuration must be refused before it can
+# mutate the database; this is the enforceable single-writer contract that
+# makes stale admission reclamation safe.
+SECOND_LOG="$WORK/second-instance.log"
+if timeout 10 "$ROOT_DIR/install-isolated/bin/ocsd" -c "$YAML" \
+        > "$SECOND_LOG" 2>&1; then
+    fail "a second OCS instance was allowed to start"
+else
+    pass "a second OCS instance was refused"
+fi
+grep -q 'another OCS instance already owns' "$SECOND_LOG" \
+    && pass "the second instance was refused by the single-writer lock" \
+    || fail "the second instance failed for an unexpected reason"
 if grep -E "^TLS_(Cred|CA)" "$CONF" | grep -vq "$WORK"; then
     fail "TLS material is outside the run directory"
 else

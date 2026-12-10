@@ -13,6 +13,8 @@ if [ -z "$CASES" ]; then
 after-alloc-balance:initial:0
 after-service-settle:update:0
 after-alloc-balance:update:2
+after-session-admit:update:0
+after-alloc-commit:update:2
 after-service-settle:term:0
 after-outcome-finish:term:1"
 fi

@@ -1451,7 +1451,13 @@ int ocs_ro_handle_ccr(struct msg **msg, struct avp *avp,
                                 calling_party, called_party,
                                 service_context_id,
                                 cc_request_type, cc_request_number,
-                                used_seconds, "voice_time",
+                                used_seconds, 0,
+                                (uint64_t)(ro_sess.current_reservation > 0 ?
+                                    ro_sess.current_reservation : 0),
+                                (uint64_t)(remaining > 0 ?
+                                    remaining : 0),
+                                (used_seconds > 0 && t1_ok) ? 1 : 0,
+                                "voice_time",
                                 rating_group, service_identifier,
                                 role_of_node, charge_party, imsi_source);
 
@@ -1859,7 +1865,13 @@ int ocs_ro_handle_ccr(struct msg **msg, struct avp *avp,
                                 calling_party, called_party,
                                 service_context_id,
                                 cc_request_type, cc_request_number,
-                                used_seconds_update, "voice_time",
+                                used_seconds_update,
+                                (uint64_t)granted_seconds,
+                                (uint64_t)(old_current_reservation > 0 ?
+                                    old_current_reservation : 0),
+                                0,
+                                (used_seconds_update > 0 && s2_ok) ? 1 : 0,
+                                "voice_time",
                                 rating_group, service_identifier,
                                 role_of_node, charge_party, imsi_source);
 
