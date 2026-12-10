@@ -57,6 +57,7 @@ CI_FULL_SUITES=(
     session-cleanup-crash
     multi-service-crash-smoke
     multi-service-crash-recovery
+    ro-crash-recovery
     multi-service-usage
     usage-schema-compat
     usage-index-migration
@@ -95,6 +96,7 @@ ci_suite_title() {
         session-cleanup-crash)   echo "Cleanup crash between two service settlements" ;;
         multi-service-crash-smoke) echo "Multi-service daemon crash smoke (two boundaries)" ;;
         multi-service-crash-recovery) echo "Multi-service daemon crash recovery across boundaries" ;;
+        ro-crash-recovery)      echo "Ro voice debit/swap/usage daemon crash recovery" ;;
         multi-service-usage)    echo "Multi-service Usage persistence under the service-aware index" ;;
         usage-schema-compat)    echo "Multi-service refusal under incompatible Usage indexes" ;;
         usage-index-migration)  echo "Usage index preflight, migration and post-migration multi-service" ;;
@@ -214,6 +216,8 @@ ci_suite_run() {
                 ./misc/tools/ocs/test-multi-service-crash-matrix.sh ;;
         multi-service-crash-recovery)
             ./misc/tools/ocs/test-multi-service-crash-matrix.sh ;;
+        ro-crash-recovery)
+            ./misc/tools/ocs/test-ro-crash-matrix.sh ;;
         reconciliation-suites)
             set -e
             for s in test-reconciliation.sh test-reconciliation-history.sh \

@@ -92,6 +92,20 @@ fi
 grep -q 'another OCS instance already owns' "$SECOND_LOG" \
     && pass "the second instance was refused by the single-writer lock" \
     || fail "the second instance failed for an unexpected reason"
+
+# A different configuration path pointing at the same database must also be
+# refused; otherwise the config-file lock alone would be bypassable.
+cp "$YAML" "$WORK/alias.yaml"
+ALIAS_LOG="$WORK/alias-instance.log"
+if timeout 10 "$ROOT_DIR/install-isolated/bin/ocsd" -c "$WORK/alias.yaml" \
+        > "$ALIAS_LOG" 2>&1; then
+    fail "a second writer with an aliased configuration was allowed"
+else
+    pass "a second writer with an aliased configuration was refused"
+fi
+grep -q 'another OCS instance already owns database' "$ALIAS_LOG" \
+    && pass "the alias was refused by the database-scoped writer lock" \
+    || fail "the alias was not refused by the database-scoped lock"
 if grep -E "^TLS_(Cred|CA)" "$CONF" | grep -vq "$WORK"; then
     fail "TLS material is outside the run directory"
 else

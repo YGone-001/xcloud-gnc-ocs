@@ -74,6 +74,7 @@ static void ocs_main(void *data);
 
 static int initialized = 0;
 static int instance_lock_fd = -1;
+static int database_lock_fd = -1;
 
 /*
  * One OCS writer per configuration file (and therefore per host deployment).
@@ -120,6 +121,39 @@ static int ocs_acquire_instance_lock(void)
     instance_lock_fd = fd;
     ogs_info("[ocs] single-instance lock acquired: %s (pid %d)",
             path, (int)getpid());
+
+    /*
+     * Also fence the database URI, so two different configuration files that
+     * point at the same database cannot both act as financial writers on this
+     * host. Different hosts sharing a database still require an external
+     * deployment-level single-writer guarantee.
+     */
+    if (ogs_app()->db_uri && ogs_app()->db_uri[0]) {
+        ogs_sha256_ctx sha;
+        uint8_t digest[OGS_SHA256_DIGEST_SIZE];
+        char hex[OGS_SHA256_DIGEST_SIZE * 2 + 1];
+        int i;
+
+        ogs_sha256_init(&sha);
+        ogs_sha256_update(&sha, (const uint8_t *)ogs_app()->db_uri,
+                (uint32_t)strlen(ogs_app()->db_uri));
+        ogs_sha256_final(&sha, digest);
+        for (i = 0; i < OGS_SHA256_DIGEST_SIZE; i++)
+            snprintf(hex + i * 2, 3, "%02x", digest[i]);
+        hex[OGS_SHA256_DIGEST_SIZE * 2] = '\0';
+        snprintf(path, sizeof(path), "/tmp/ocsd-db-%s.lock", hex);
+        fd = open(path, O_RDWR | O_CREAT, 0600);
+        if (fd < 0 || flock(fd, LOCK_EX | LOCK_NB) != 0) {
+            ogs_error("[ocs] another OCS instance already owns database %s "
+                    "(lock %s); refusing a second financial writer",
+                    ogs_app()->db_uri, path);
+            if (fd >= 0)
+                close(fd);
+            return OGS_ERROR;
+        }
+        database_lock_fd = fd;
+        ogs_info("[ocs] database writer lock acquired: %s", path);
+    }
     return OGS_OK;
 }
 

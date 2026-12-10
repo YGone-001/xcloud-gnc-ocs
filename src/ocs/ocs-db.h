@@ -1097,6 +1097,24 @@ int ocs_db_insert_ro_usage(const char *session_id, const char *imsi,
         int role_of_node, const char *charging_party,
         const char *imsi_source);
 
+/*
+ * Durable Ro voice operation markers (per Session-Id + request identity).
+ * They make the debit, reservation swap and terminal release at-most-once
+ * across a daemon crash, so a retry can finish the missing Usage row without
+ * repeating a financial mutation.
+ */
+int ocs_db_voice_op_begin(const char *imsi, const char *op_id,
+        int64_t old_reservation, int64_t used,
+        int64_t *stored_old_reservation, int64_t *stored_used);
+int ocs_db_voice_debit_op(const char *imsi, const char *op_id,
+        int64_t used, int64_t *used_after);
+int ocs_db_voice_op_debit_done(const char *imsi, const char *op_id);
+int ocs_db_voice_swap_op(const char *imsi, const char *op_id,
+        int64_t old_remaining, int64_t new_grant, int64_t *actual_grant);
+int ocs_db_voice_release_op(const char *imsi, const char *op_id,
+        int64_t remaining);
+int ocs_db_set_ro_session_used(const char *session_id, int64_t absolute_used);
+
 /* Voice balance operations for Ro charging (Phase 27.3) */
 int ocs_db_reserve_voice(const char *session_id, const char *imsi,
         const char *cc_request_type, int cc_request_number,

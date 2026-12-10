@@ -2723,6 +2723,426 @@ int ocs_db_reserve_voice_no_record(const char *imsi,
 }
 
 /*
+ * Ro voice operation markers live in the balance document:
+ *   ro_voice_ops.<op> = { old_reservation, used, used_after, swap_grant, released }
+ * A marker field is written in the same update as the balance change it
+ * represents, so its presence is proof the change was applied.
+ */
+static void ro_voice_field(char *out, size_t len, const char *op_id,
+        const char *suffix)
+{
+    snprintf(out, len, "ro_voice_%s_%s", op_id, suffix);
+}
+
+static int ro_voice_op_read_locked(const char *imsi, const char *op_id,
+        int64_t *old_reservation, int64_t *used, int64_t *used_after,
+        int64_t *swap_grant, int64_t *released, int *found)
+{
+    bson_t *query = BCON_NEW("imsi", BCON_UTF8(imsi));
+    mongoc_cursor_t *cursor = NULL;
+    const bson_t *doc = NULL;
+    bson_error_t error;
+    char field[96];
+    bson_iter_t it;
+    int rc = 0;
+
+    *found = 0;
+    if (old_reservation) *old_reservation = 0;
+    if (used) *used = 0;
+    if (used_after) *used_after = 0;
+    if (swap_grant) *swap_grant = 0;
+    if (released) *released = 0;
+
+    cursor = mongoc_collection_find_with_opts(
+            (mongoc_collection_t *)db_state.collection.balance,
+            query, NULL, NULL);
+    if (mongoc_cursor_next(cursor, &doc)) {
+        *found = 1;
+        if (old_reservation) {
+            ro_voice_field(field, sizeof(field), op_id, "old");
+            if (bson_iter_init_find(&it, doc, field) &&
+                BSON_ITER_HOLDS_NUMBER(&it))
+                *old_reservation = bson_iter_as_int64(&it);
+        }
+        if (used) {
+            ro_voice_field(field, sizeof(field), op_id, "used");
+            if (bson_iter_init_find(&it, doc, field) &&
+                BSON_ITER_HOLDS_NUMBER(&it))
+                *used = bson_iter_as_int64(&it);
+        }
+        if (used_after) {
+            ro_voice_field(field, sizeof(field), op_id, "after");
+            if (bson_iter_init_find(&it, doc, field) &&
+                BSON_ITER_HOLDS_NUMBER(&it))
+                *used_after = bson_iter_as_int64(&it);
+        }
+        if (swap_grant) {
+            ro_voice_field(field, sizeof(field), op_id, "swap");
+            if (bson_iter_init_find(&it, doc, field) &&
+                BSON_ITER_HOLDS_NUMBER(&it))
+                *swap_grant = bson_iter_as_int64(&it);
+        }
+        if (released) {
+            ro_voice_field(field, sizeof(field), op_id, "release");
+            if (bson_iter_init_find(&it, doc, field) &&
+                BSON_ITER_HOLDS_NUMBER(&it))
+                *released = bson_iter_as_int64(&it);
+        }
+    }
+    if (mongoc_cursor_error(cursor, &error)) {
+        ogs_error("[ocs] Ro voice op read failed imsi=%s op=%s error=%s",
+                imsi, op_id, error.message);
+        rc = -1;
+    }
+    mongoc_cursor_destroy(cursor);
+    bson_destroy(query);
+    return rc;
+}
+
+int ocs_db_voice_op_begin(const char *imsi, const char *op_id,
+        int64_t old_reservation, int64_t used,
+        int64_t *stored_old_reservation, int64_t *stored_used)
+{
+    ocs_context_t *ctx = ocs_self();
+    bson_t *query = NULL;
+    bson_t *update = NULL;
+    bson_error_t error;
+    char f_old[96], f_used[96];
+    int64_t got_old = 0, got_used = 0;
+    int found = 0;
+
+    if (!db_state.initialized || !imsi || !op_id)
+        return OGS_ERROR;
+    ro_voice_field(f_old, sizeof(f_old), op_id, "old");
+    ro_voice_field(f_used, sizeof(f_used), op_id, "used");
+
+    query = BCON_NEW(
+            "imsi", BCON_UTF8(imsi),
+            f_old, "{", "$exists", BCON_BOOL(false), "}");
+    update = BCON_NEW(
+            "$set", "{",
+                f_old, BCON_INT64(old_reservation),
+                f_used, BCON_INT64(used),
+            "}");
+    ogs_thread_mutex_lock(&ctx->db_lock);
+    if (!mongoc_collection_update(
+            (mongoc_collection_t *)db_state.collection.balance,
+            MONGOC_UPDATE_NONE, query, update, NULL, &error)) {
+        ogs_error("[ocs] Ro voice op begin failed imsi=%s op=%s error=%s",
+                imsi, op_id, error.message);
+        ogs_thread_mutex_unlock(&ctx->db_lock);
+        bson_destroy(query);
+        bson_destroy(update);
+        return OGS_ERROR;
+    }
+    if (ro_voice_op_read_locked(imsi, op_id, &got_old, &got_used,
+                NULL, NULL, NULL, &found) != 0 || !found) {
+        ogs_thread_mutex_unlock(&ctx->db_lock);
+        bson_destroy(query);
+        bson_destroy(update);
+        return OGS_ERROR;
+    }
+    ogs_thread_mutex_unlock(&ctx->db_lock);
+    bson_destroy(query);
+    bson_destroy(update);
+    if (stored_old_reservation) *stored_old_reservation = got_old;
+    if (stored_used) *stored_used = got_used;
+    return OGS_OK;
+}
+
+int ocs_db_voice_op_debit_done(const char *imsi, const char *op_id)
+{
+    ocs_context_t *ctx = ocs_self();
+    int64_t after = 0;
+    int found = 0;
+
+    if (!db_state.initialized || !imsi || !op_id)
+        return 0;
+    ogs_thread_mutex_lock(&ctx->db_lock);
+    if (ro_voice_op_read_locked(imsi, op_id, NULL, NULL, &after,
+                NULL, NULL, &found) != 0) {
+        ogs_thread_mutex_unlock(&ctx->db_lock);
+        return 0;
+    }
+    ogs_thread_mutex_unlock(&ctx->db_lock);
+    return found && after > 0;
+}
+
+int ocs_db_voice_debit_op(const char *imsi, const char *op_id,
+        int64_t used, int64_t *used_after)
+{
+    ocs_context_t *ctx = ocs_self();
+    bson_t *query = NULL;
+    bson_t *update = NULL;
+    bson_error_t error;
+    char f_after[96];
+    int64_t stored_used = 0, after = 0, voice_used = 0;
+    int found = 0, matched;
+
+    if (!db_state.initialized || !imsi || !op_id)
+        return OGS_ERROR;
+    if (used_after) *used_after = 0;
+    if (used <= 0)
+        return OGS_OK;
+    ro_voice_field(f_after, sizeof(f_after), op_id, "after");
+
+    ogs_thread_mutex_lock(&ctx->db_lock);
+    if (ro_voice_op_read_locked(imsi, op_id, NULL, &stored_used, &after,
+                NULL, NULL, &found) != 0) {
+        ogs_thread_mutex_unlock(&ctx->db_lock);
+        return OGS_ERROR;
+    }
+    if (found && after > 0) {
+        ogs_thread_mutex_unlock(&ctx->db_lock);
+        if (stored_used != used) {
+            ogs_error("[ocs] Ro voice op used mismatch imsi=%s op=%s "
+                      "stored=%ld request=%ld", imsi, op_id,
+                    (long)stored_used, (long)used);
+            return OGS_ERROR;
+        }
+        if (used_after) *used_after = after;
+        return OGS_OK;
+    }
+
+    query = BCON_NEW("imsi", BCON_UTF8(imsi));
+    {
+        mongoc_cursor_t *c = mongoc_collection_find_with_opts(
+                (mongoc_collection_t *)db_state.collection.balance,
+                query, NULL, NULL);
+        const bson_t *doc = NULL;
+        if (mongoc_cursor_next(c, &doc)) {
+            bson_iter_t it;
+            if (bson_iter_init_find(&it, doc, "voice_used") &&
+                BSON_ITER_HOLDS_NUMBER(&it))
+                voice_used = bson_iter_as_int64(&it);
+        }
+        mongoc_cursor_destroy(c);
+    }
+    bson_destroy(query);
+    after = voice_used + used;
+
+    query = BCON_NEW(
+            "imsi", BCON_UTF8(imsi),
+            f_after, "{", "$exists", BCON_BOOL(false), "}");
+    update = BCON_NEW(
+            "$inc", "{",
+                "voice_used", BCON_INT64(used),
+                "voice_reserved", BCON_INT64(-used),
+            "}",
+            "$set", "{", f_after, BCON_INT64(after), "}");
+    matched = ocs_db_update_one_count(
+            (mongoc_collection_t *)db_state.collection.balance,
+            query, update, &error);
+    bson_destroy(query);
+    bson_destroy(update);
+    if (matched < 0) {
+        ogs_error("[ocs] Ro voice debit op failed imsi=%s op=%s error=%s",
+                imsi, op_id, error.message);
+        ogs_thread_mutex_unlock(&ctx->db_lock);
+        return OGS_ERROR;
+    }
+    if (matched == 0) {
+        int64_t got = 0;
+        if (ro_voice_op_read_locked(imsi, op_id, NULL, NULL, &got,
+                    NULL, NULL, &found) != 0 || !found || got <= 0) {
+            ogs_thread_mutex_unlock(&ctx->db_lock);
+            return OGS_ERROR;
+        }
+        after = got;
+    }
+    ogs_thread_mutex_unlock(&ctx->db_lock);
+    if (used_after) *used_after = after;
+    return OGS_OK;
+}
+
+int ocs_db_voice_swap_op(const char *imsi, const char *op_id,
+        int64_t old_remaining, int64_t new_grant, int64_t *actual_grant)
+{
+    ocs_context_t *ctx = ocs_self();
+    bson_t *query = NULL;
+    bson_t *update = NULL;
+    bson_error_t error;
+    char f_swap[96];
+    int64_t voice_available = 0;
+    int64_t actual = 0, delta = 0, stored = 0;
+    int found = 0, matched;
+
+    if (!db_state.initialized || !imsi || !op_id)
+        return OGS_ERROR;
+    if (actual_grant) *actual_grant = 0;
+    ro_voice_field(f_swap, sizeof(f_swap), op_id, "swap");
+
+    ogs_thread_mutex_lock(&ctx->db_lock);
+    if (ro_voice_op_read_locked(imsi, op_id, NULL, NULL, NULL,
+                &stored, NULL, &found) != 0) {
+        ogs_thread_mutex_unlock(&ctx->db_lock);
+        return OGS_ERROR;
+    }
+    if (found && stored > 0) {
+        ogs_thread_mutex_unlock(&ctx->db_lock);
+        if (actual_grant) *actual_grant = stored;
+        return OGS_OK;
+    }
+
+    query = BCON_NEW("imsi", BCON_UTF8(imsi));
+    {
+        mongoc_cursor_t *c = mongoc_collection_find_with_opts(
+                (mongoc_collection_t *)db_state.collection.balance,
+                query, NULL, NULL);
+        const bson_t *doc = NULL;
+        if (mongoc_cursor_next(c, &doc)) {
+            bson_iter_t it;
+            if (bson_iter_init_find(&it, doc, "voice_available") &&
+                BSON_ITER_HOLDS_NUMBER(&it))
+                voice_available = bson_iter_as_int64(&it);
+        }
+        mongoc_cursor_destroy(c);
+    }
+    bson_destroy(query);
+
+    actual = new_grant;
+    if (actual > voice_available + old_remaining)
+        actual = voice_available + old_remaining;
+    if (actual < 0)
+        actual = 0;
+    delta = actual - old_remaining;
+
+    if (delta > 0) {
+        query = BCON_NEW(
+                "imsi", BCON_UTF8(imsi),
+                "voice_available", "{", "$gte", BCON_INT64(delta), "}",
+                f_swap, "{", "$exists", BCON_BOOL(false), "}");
+    } else {
+        query = BCON_NEW(
+                "imsi", BCON_UTF8(imsi),
+                f_swap, "{", "$exists", BCON_BOOL(false), "}");
+    }
+    update = BCON_NEW(
+            "$inc", "{",
+                "voice_reserved", BCON_INT64(delta),
+                "voice_available", BCON_INT64(-delta),
+            "}",
+            "$set", "{", f_swap, BCON_INT64(actual), "}");
+    matched = ocs_db_update_one_count(
+            (mongoc_collection_t *)db_state.collection.balance,
+            query, update, &error);
+    bson_destroy(query);
+    bson_destroy(update);
+    if (matched < 0) {
+        ogs_error("[ocs] Ro voice swap op failed imsi=%s op=%s error=%s",
+                imsi, op_id, error.message);
+        ogs_thread_mutex_unlock(&ctx->db_lock);
+        return OGS_ERROR;
+    }
+    if (matched == 0) {
+        int64_t got = 0;
+        if (ro_voice_op_read_locked(imsi, op_id, NULL, NULL, NULL,
+                    &got, NULL, &found) != 0 || !found || got <= 0) {
+            ogs_thread_mutex_unlock(&ctx->db_lock);
+            return OGS_ERROR;
+        }
+        actual = got;
+    }
+    ogs_thread_mutex_unlock(&ctx->db_lock);
+    if (actual_grant) *actual_grant = actual;
+    return OGS_OK;
+}
+
+int ocs_db_voice_release_op(const char *imsi, const char *op_id,
+        int64_t remaining)
+{
+    ocs_context_t *ctx = ocs_self();
+    bson_t *query = NULL;
+    bson_t *update = NULL;
+    bson_error_t error;
+    char f_release[96];
+    int64_t stored = 0;
+    int found = 0, matched;
+
+    if (!db_state.initialized || !imsi || !op_id)
+        return OGS_ERROR;
+    if (remaining <= 0)
+        return OGS_OK;
+    ro_voice_field(f_release, sizeof(f_release), op_id, "release");
+
+    ogs_thread_mutex_lock(&ctx->db_lock);
+    if (ro_voice_op_read_locked(imsi, op_id, NULL, NULL, NULL, NULL,
+                &stored, &found) != 0) {
+        ogs_thread_mutex_unlock(&ctx->db_lock);
+        return OGS_ERROR;
+    }
+    if (found && stored > 0) {
+        ogs_thread_mutex_unlock(&ctx->db_lock);
+        return OGS_OK;
+    }
+
+    query = BCON_NEW(
+            "imsi", BCON_UTF8(imsi),
+            f_release, "{", "$exists", BCON_BOOL(false), "}");
+    update = BCON_NEW(
+            "$inc", "{",
+                "voice_reserved", BCON_INT64(-remaining),
+                "voice_available", BCON_INT64(remaining),
+            "}",
+            "$set", "{", f_release, BCON_INT64(remaining), "}");
+    matched = ocs_db_update_one_count(
+            (mongoc_collection_t *)db_state.collection.balance,
+            query, update, &error);
+    bson_destroy(query);
+    bson_destroy(update);
+    if (matched < 0) {
+        ogs_error("[ocs] Ro voice release op failed imsi=%s op=%s error=%s",
+                imsi, op_id, error.message);
+        ogs_thread_mutex_unlock(&ctx->db_lock);
+        return OGS_ERROR;
+    }
+    if (matched == 0) {
+        int64_t got = 0;
+        if (ro_voice_op_read_locked(imsi, op_id, NULL, NULL, NULL, NULL,
+                    &got, &found) != 0 || !found || got <= 0) {
+            ogs_thread_mutex_unlock(&ctx->db_lock);
+            return OGS_ERROR;
+        }
+    }
+    ogs_thread_mutex_unlock(&ctx->db_lock);
+    return OGS_OK;
+}
+
+int ocs_db_set_ro_session_used(const char *session_id, int64_t absolute_used)
+{
+    ocs_context_t *ctx = ocs_self();
+    bson_t *query = NULL;
+    bson_t *update = NULL;
+    bson_error_t error;
+    char timestamp[32];
+    int matched;
+
+    if (!db_state.initialized || !session_id)
+        return OGS_ERROR;
+    get_iso8601(timestamp, sizeof(timestamp));
+    query = BCON_NEW("session_id", BCON_UTF8(session_id));
+    update = BCON_NEW(
+            "$set", "{",
+                "used_seconds", BCON_INT64(absolute_used),
+                "last_update_at", BCON_UTF8(timestamp),
+            "}");
+    ogs_thread_mutex_lock(&ctx->db_lock);
+    matched = ocs_db_update_one_count(
+            (mongoc_collection_t *)db_state.collection.session,
+            query, update, &error);
+    ogs_thread_mutex_unlock(&ctx->db_lock);
+    bson_destroy(query);
+    bson_destroy(update);
+    if (matched != 1) {
+        ogs_error("[ocs] set Ro session used failed session=%s matched=%d "
+                  "error=%s", session_id, matched,
+                matched < 0 ? error.message : "not found");
+        return OGS_ERROR;
+    }
+    return OGS_OK;
+}
+
+/*
  * Debit voice: used_seconds += add_used, voice_reserved -= add_used,
  * voice_used += add_used.
  * Used by CCR-U and CCR-T to debit consumed seconds.

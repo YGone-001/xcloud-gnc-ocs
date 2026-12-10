@@ -37,6 +37,26 @@
 #define OCS_RO_DEFAULT_GRANT_SECONDS    60
 #define OCS_RO_DEFAULT_VALIDITY_TIME    60
 
+static void ro_voice_op_id(const char *imsi, const char *session_id,
+        int cc_request_type, int cc_request_number, char out[65])
+{
+    char canonical[768];
+    uint8_t digest[OGS_SHA256_DIGEST_SIZE];
+    ogs_sha256_ctx ctx;
+    int i;
+
+    snprintf(canonical, sizeof(canonical), "ro-voice|%s|%s|%d|%d",
+            imsi ? imsi : "", session_id ? session_id : "",
+            cc_request_type, cc_request_number);
+    ogs_sha256_init(&ctx);
+    ogs_sha256_update(&ctx, (const uint8_t *)canonical,
+            (uint32_t)strlen(canonical));
+    ogs_sha256_final(&ctx, digest);
+    for (i = 0; i < OGS_SHA256_DIGEST_SIZE; i++)
+        snprintf(out + i * 2, 3, "%02x", digest[i]);
+    out[64] = '\0';
+}
+
 /*
  * Remove duplicate Origin-Host and Origin-Realm AVPs from a message.
  *
@@ -1351,13 +1371,33 @@ int ocs_ro_handle_ccr(struct msg **msg, struct avp *avp,
                     int t1_ok = 0, t2_ok = 0, t3_ok = 0;
                     int compensation_failed = 0;
                     int64_t released_remaining = 0;
+                    char op_id[65];
+                    int64_t op_old_reservation = 0, op_used = 0;
                     int rc;
 
+                    ro_voice_op_id(imsi, sid ? (char *)sid : "",
+                            cc_request_type, cc_request_number, op_id);
+                    if (ocs_db_voice_op_begin(imsi, op_id,
+                                ro_sess.current_reservation,
+                                (int64_t)used_seconds,
+                                &op_old_reservation, &op_used) != OGS_OK ||
+                        op_used != (int64_t)used_seconds) {
+                        ogs_error("[ocs] Ro CCR-T operation begin failed or "
+                                  "used mismatch: imsi=%s session=%s op=%s",
+                                imsi, sid ? (char *)sid : "unknown", op_id);
+                        ogs_thread_mutex_unlock(slock);
+                        return ocs_ro_send_error_cca(msg,
+                                "DIAMETER_UNABLE_TO_COMPLY",
+                                cc_request_type, cc_request_number);
+                    }
+                    ro_sess.current_reservation = op_old_reservation;
+                    remaining = op_old_reservation - op_used;
                     if (remaining < 0) remaining = 0;
 
                     /* T1: debit voice_used */
                     if (used_seconds > 0 && imsi[0]) {
-                        rc = ocs_db_debit_voice(imsi, (int64_t)used_seconds);
+                        rc = ocs_db_voice_debit_op(imsi, op_id,
+                                (int64_t)used_seconds, NULL);
                         if (rc != OGS_OK) {
                             ogs_error("[ocs] Ro CCR-T T1 failed: "
                                       "imsi=%s used=%u",
@@ -1369,6 +1409,7 @@ int ocs_ro_handle_ccr(struct msg **msg, struct avp *avp,
                                     cc_request_type, cc_request_number);
                         }
                         t1_ok = 1;
+                        ocs_db_test_point("after-voice-debit");
                         ogs_info("[ocs] Ro CCR-T voice debited: "
                                  "imsi=%s used=%u",
                                 imsi, used_seconds);
@@ -1376,8 +1417,7 @@ int ocs_ro_handle_ccr(struct msg **msg, struct avp *avp,
 
                     /* T2: release remaining reservation */
                     if (imsi[0] && remaining > 0) {
-                        rc = ocs_db_release_voice_reservation(
-                                imsi, remaining);
+                        rc = ocs_db_voice_release_op(imsi, op_id, remaining);
                         if (rc != OGS_OK) {
                             ogs_error("[ocs] Ro CCR-T T2 failed: "
                                       "imsi=%s remaining=%ld",
@@ -1405,6 +1445,7 @@ int ocs_ro_handle_ccr(struct msg **msg, struct avp *avp,
                         }
                         t2_ok = 1;
                         released_remaining = remaining;
+                        ocs_db_test_point("after-voice-release");
                         ogs_info("[ocs] Ro CCR-T released reservation: "
                                  "imsi=%s remaining=%ld",
                                 imsi, (long)remaining);
@@ -1508,6 +1549,8 @@ int ocs_ro_handle_ccr(struct msg **msg, struct avp *avp,
                         }
                     }
 
+                    ocs_db_test_point("after-voice-usage");
+
                     /* T5: close session */
                     rc = ocs_db_close_ro_session(
                             sid ? (char *)sid : "", used_seconds);
@@ -1586,6 +1629,16 @@ int ocs_ro_handle_ccr(struct msg **msg, struct avp *avp,
                         OCS_METR_GLOB_CTR_RO_CCR_TERMINATE);
             }
             /* else: state=closed → normal replay, fall through to CCA */
+        }
+
+        /*
+         * A TERMINATION Usage row proves T1-T4 completed. If the daemon died
+         * before T5, the session is still active; finish the terminal close so
+         * a retry does not leave an active session without its reservation.
+         */
+        if (is_duplicate) {
+            (void)ocs_db_close_voice_reservation(sid ? (char *)sid : "");
+            (void)ocs_db_close_ro_session(sid ? (char *)sid : "", 0);
         }
 
         return ocs_ro_send_cca_terminate(
@@ -1685,13 +1738,35 @@ int ocs_ro_handle_ccr(struct msg **msg, struct avp *avp,
                     int rc;
                     int s1_ok = 0, s2_ok = 0, s3_ok = 0, s4_ok = 0;
                     int compensation_failed = 0;
+                    char op_id[65];
+                    int64_t op_old_reservation = 0, op_used = 0;
+                    int64_t op_used_after = 0;
+                    int debit_done = 0;
 
+                    ro_voice_op_id(imsi, sid ? (char *)sid : "",
+                            cc_request_type, cc_request_number, op_id);
+                    if (ocs_db_voice_op_begin(imsi, op_id,
+                                old_current_reservation,
+                                (int64_t)used_seconds_update,
+                                &op_old_reservation, &op_used) != OGS_OK ||
+                        op_used != (int64_t)used_seconds_update) {
+                        ogs_error("[ocs] Ro CCR-U operation begin failed or "
+                                  "used mismatch: imsi=%s session=%s op=%s",
+                                imsi, sid ? (char *)sid : "unknown", op_id);
+                        ogs_thread_mutex_unlock(slock);
+                        return ocs_ro_send_error_cca(msg,
+                                "DIAMETER_UNABLE_TO_COMPLY",
+                                cc_request_type, cc_request_number);
+                    }
+                    old_current_reservation = op_old_reservation;
+                    old_remaining = op_old_reservation - op_used;
                     if (old_remaining < 0) old_remaining = 0;
+                    debit_done = ocs_db_voice_op_debit_done(imsi, op_id);
 
                     /*
                      * S1: update session used_seconds
                      */
-                    if (used_seconds_update > 0) {
+                    if (!debit_done && used_seconds_update > 0) {
                         rc = ocs_db_update_ro_session_used(
                                 sid ? (char *)sid : "",
                                 used_seconds_update);
@@ -1712,8 +1787,9 @@ int ocs_ro_handle_ccr(struct msg **msg, struct avp *avp,
                      * S2: debit voice_used
                      */
                     if (used_seconds_update > 0 && imsi[0]) {
-                        rc = ocs_db_debit_voice(imsi,
-                                (int64_t)used_seconds_update);
+                        rc = ocs_db_voice_debit_op(imsi, op_id,
+                                (int64_t)used_seconds_update,
+                                &op_used_after);
                         if (rc != OGS_OK) {
                             ogs_error("[ocs] Ro CCR-U S2 failed: "
                                       "imsi=%s used=%u",
@@ -1743,6 +1819,7 @@ int ocs_ro_handle_ccr(struct msg **msg, struct avp *avp,
                                     cc_request_type, cc_request_number);
                         }
                         s2_ok = 1;
+                        ocs_db_test_point("after-voice-debit");
                     }
 
                     /*
@@ -1758,7 +1835,7 @@ int ocs_ro_handle_ccr(struct msg **msg, struct avp *avp,
                      * S3: swap reservation (atomic read+calc+update)
                      */
                     if (imsi[0]) {
-                        rc = ocs_db_reserve_voice_swap_session(imsi,
+                        rc = ocs_db_voice_swap_op(imsi, op_id,
                                 old_remaining,
                                 (int64_t)granted_seconds, &actual_granted);
                         if (rc != OGS_OK) {
@@ -1801,6 +1878,7 @@ int ocs_ro_handle_ccr(struct msg **msg, struct avp *avp,
                          * This is what was added to voice_reserved */
                         reservation_delta = actual_granted - old_remaining;
                         granted_seconds = (uint32_t)actual_granted;
+                        ocs_db_test_point("after-voice-swap");
                     }
 
                     /*
@@ -1931,6 +2009,8 @@ int ocs_ro_handle_ccr(struct msg **msg, struct avp *avp,
                                     cc_request_type, cc_request_number);
                         }
                     }
+
+                    ocs_db_test_point("after-voice-usage");
 
                     ogs_thread_mutex_unlock(slock);
                 }
