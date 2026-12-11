@@ -93,6 +93,14 @@ balance_line() {
     m "var b=db.ocs_balances.findOne({imsi:'$IMSI'});
        print(b.voice_used.toString()+' '+b.voice_reserved.toString()+' '+b.voice_available.toString());"
 }
+marker_count() {
+    m "var b=db.ocs_balances.findOne({imsi:'$IMSI'});
+       print(Object.keys(b).filter(function(k){
+           return k.indexOf('ro_voice_') === 0; }).length);"
+}
+archive_count() {
+    m "print(db.ocs_ro_voice_operation_archive.countDocuments({imsi:'$IMSI'}))"
+}
 
 echo ""
 echo "== Ro crash: shape=$SHAPE point=$POINT =="
@@ -102,6 +110,7 @@ m "
     db.ocs_sessions.deleteMany({imsi:'$IMSI'});
     db.ocs_reservations.deleteMany({imsi:'$IMSI'});
     db.ocs_usage_records.deleteMany({imsi:'$IMSI'});
+    db.ocs_ro_voice_operation_archive.deleteMany({imsi:'$IMSI'});
     db.ocs_tariff_plans.deleteMany({plan_id:'ro_crash_plan'});
     db.ocs_subscribers.insertOne({imsi:'$IMSI', msisdn:'999000000000',
         status:'active', plan_id:'ro_crash_plan'});
@@ -142,6 +151,12 @@ grep -q "point=$POINT" "$MARKER" 2>/dev/null \
 stop_daemon && pass "$POINT: crashed daemon is gone" \
     || fail "$POINT: daemon still runs"
 echo "  interrupted balance=$(balance_line) usage=$(m "print(db.ocs_usage_records.countDocuments({imsi:'$IMSI'}))")"
+if [ "$POINT" = "after-voice-debit" ]; then
+    EXP_MARKERS=3
+else
+    EXP_MARKERS=4
+fi
+eq "$(marker_count)" "$EXP_MARKERS" "$POINT: unresolved operation markers are preserved"
 
 start_daemon && pass "$POINT: fresh daemon started" \
     || fail "$POINT: restarted daemon not ready"
@@ -170,6 +185,13 @@ eq "$(m "print(db.ocs_reservations.countDocuments({session_id:'$SID',state:'acti
 eq "$(m "var b=db.ocs_balances.findOne({imsi:'$IMSI'});
        print((Number(b.voice_used)+Number(b.voice_reserved)+Number(b.voice_available))===Number(b.voice_total));")" \
     "true" "$POINT: voice invariant holds"
+eq "$(marker_count)" "0" "$POINT: recovered operation retired its markers"
+if [ "$SHAPE" = "update" ]; then
+    EXP_ARCHIVE=2
+else
+    EXP_ARCHIVE=1
+fi
+eq "$(archive_count)" "$EXP_ARCHIVE" "$POINT: completed operations are archived"
 
 if [ "$SHAPE" = "update" ]; then
     peer_run replay --skip-initial --update-used 30 --terminate-used 10 --start-number 1

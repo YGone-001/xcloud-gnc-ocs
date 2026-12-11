@@ -26,6 +26,7 @@
 
 #include "ogs-dbi.h"
 
+#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -75,6 +76,85 @@ static void ocs_main(void *data);
 static int initialized = 0;
 static int instance_lock_fd = -1;
 static int database_lock_fd = -1;
+
+/*
+ * Canonical key for the database writer lock.
+ *
+ * The lock must cover the same effective database even when two supported
+ * configurations spell the URI differently: case-insensitive host names,
+ * localhost versus 127.0.0.1, an explicit default port, credentials and query
+ * options. The key keeps only host, non-default port and database name. A
+ * deployment that reaches the same database through an unsupported alias (for
+ * example a DNS name that resolves to the same server) is outside the declared
+ * single-host scope; cross-host deployments still need an external guarantee.
+ */
+static void ocs_db_lock_key(const char *uri, char *out, size_t len)
+{
+    const char *scheme, *authority, *auth_end, *at, *hostpart, *host_end;
+    const char *colon = NULL, *path;
+    char host[256];
+    size_t hlen, i;
+    int port = 0;
+
+    if (!out || len == 0)
+        return;
+    out[0] = '\0';
+    if (!uri || !uri[0])
+        return;
+
+    scheme = strstr(uri, "://");
+    if (!scheme) {
+        snprintf(out, len, "%s", uri);
+        return;
+    }
+    authority = scheme + 3;
+    auth_end = authority;
+    while (*auth_end && *auth_end != '/' && *auth_end != '?')
+        auth_end++;
+
+    at = NULL;
+    for (const char *q = authority; q < auth_end; q++) {
+        if (*q == '@')
+            at = q;
+    }
+    hostpart = at ? at + 1 : authority;
+
+    if (hostpart < auth_end && *hostpart == '[') {
+        hostpart++;
+        host_end = memchr(hostpart, ']', (size_t)(auth_end - hostpart));
+        if (!host_end)
+            host_end = auth_end;
+        if (host_end + 1 < auth_end && host_end[1] == ':')
+            colon = host_end + 1;
+    } else {
+        for (const char *q = hostpart; q < auth_end; q++) {
+            if (*q == ':')
+                colon = q;
+        }
+        host_end = colon ? colon : auth_end;
+    }
+
+    hlen = (size_t)(host_end - hostpart);
+    if (hlen >= sizeof(host))
+        hlen = sizeof(host) - 1;
+    for (i = 0; i < hlen; i++)
+        host[i] = (char)tolower((unsigned char)hostpart[i]);
+    host[hlen] = '\0';
+    if (strcmp(host, "localhost") == 0 ||
+        strcmp(host, "::1") == 0 ||
+        strcmp(host, "0:0:0:0:0:0:0:1") == 0)
+        ogs_cpystrn(host, "127.0.0.1", sizeof(host));
+
+    if (colon)
+        port = atoi(colon + 1);
+
+    path = auth_end;
+    if (port > 0 && port != 27017)
+        snprintf(out, len, "%s:%d%.*s", host, port,
+                (int)strcspn(path, "?"), path);
+    else
+        snprintf(out, len, "%s%.*s", host, (int)strcspn(path, "?"), path);
+}
 
 /*
  * One OCS writer per configuration file (and therefore per host deployment).
@@ -132,11 +212,14 @@ static int ocs_acquire_instance_lock(void)
         ogs_sha256_ctx sha;
         uint8_t digest[OGS_SHA256_DIGEST_SIZE];
         char hex[OGS_SHA256_DIGEST_SIZE * 2 + 1];
+        char dbkey[512];
         int i;
 
+        ocs_db_lock_key(ogs_app()->db_uri, dbkey, sizeof(dbkey));
+        ogs_info("[ocs] database writer key: %s", dbkey);
         ogs_sha256_init(&sha);
-        ogs_sha256_update(&sha, (const uint8_t *)ogs_app()->db_uri,
-                (uint32_t)strlen(ogs_app()->db_uri));
+        ogs_sha256_update(&sha, (const uint8_t *)dbkey,
+                (uint32_t)strlen(dbkey));
         ogs_sha256_final(&sha, digest);
         for (i = 0; i < OGS_SHA256_DIGEST_SIZE; i++)
             snprintf(hex + i * 2, 3, "%02x", digest[i]);

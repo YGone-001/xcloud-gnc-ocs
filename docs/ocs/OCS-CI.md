@@ -42,6 +42,7 @@ crash-smoke additions, which add roughly 100–110 s.
 | `session-closure-race` | cleanup held between recount and close, concurrent CCR-U refused (15 s) |
 | `session-admission-race` | cleanup cannot claim a session with an outstanding durable admission (18 s) |
 | `multi-service-crash-smoke` | two multi-service durable boundaries (initial grant, update settlement) (~80 s) |
+| `sms-crash-smoke` | one real CCR-E crash boundary with ledger recovery and replay (~60 s) |
 
 A Fast failure blocks deployment of that candidate.
 
@@ -59,10 +60,11 @@ qualification milestones. It runs the complete matrix: the Fast subset plus
 `legacy-charged-path`, `reconciliation-harness`, `repair-cas`, `stale-worker`,
 `tariff-selection`, `gy-service-identity`, `gy-multi-exec`, `gy-fence-capacity`,
 `gy-fence-retirement`, `diameter-gy`, `reconciliation-suites`, `session-cleanup-crash`,
-`multi-service-crash-recovery`, `ro-crash-recovery`, `multi-service-usage`, `usage-schema-compat`,
-`usage-index-migration`, `quarantine-recovery`, `ro-crash-recovery`.
+`multi-service-crash-recovery`, `ro-crash-recovery`, `ro-marker-lifecycle`,
+`sms-crash-smoke`, `sms-crash-recovery`, `multi-service-usage`, `usage-schema-compat`,
+`usage-index-migration`, `quarantine-recovery`, `quarantine-update`.
 
-The registry currently holds 18 Fast and 33 Full entries. Multi-service financial suites
+The registry currently holds 19 Fast and 37 Full entries. Multi-service financial suites
 (`gy-multi-exec`, `diameter-gy`, `multi-service-*`) run with `OCS_TEST_USAGE_SCHEMA=service`;
 the compatibility suite deliberately runs `none`, `legacy`, `both`, `partial`, `wrong_order`
 and `extra_unique` to prove the fail-closed policy.

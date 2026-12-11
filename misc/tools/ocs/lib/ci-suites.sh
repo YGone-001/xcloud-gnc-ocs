@@ -27,6 +27,7 @@ CI_FAST_SUITES=(
     session-admission-race
     multi-service-crash-smoke
     multi-service-usage
+    sms-crash-smoke
 )
 
 # Full CI is the complete matrix: the fast subset plus every remaining suite.
@@ -58,10 +59,14 @@ CI_FULL_SUITES=(
     multi-service-crash-smoke
     multi-service-crash-recovery
     ro-crash-recovery
+    ro-marker-lifecycle
+    sms-crash-smoke
+    sms-crash-recovery
     multi-service-usage
     usage-schema-compat
     usage-index-migration
     quarantine-recovery
+    quarantine-update
     diameter-gy
     reconciliation-suites
 )
@@ -97,6 +102,10 @@ ci_suite_title() {
         multi-service-crash-smoke) echo "Multi-service daemon crash smoke (two boundaries)" ;;
         multi-service-crash-recovery) echo "Multi-service daemon crash recovery across boundaries" ;;
         ro-crash-recovery)      echo "Ro voice debit/swap/usage daemon crash recovery" ;;
+        ro-marker-lifecycle)    echo "Ro voice marker retirement and replay lifecycle" ;;
+        sms-crash-smoke)        echo "SMS EVENT daemon crash smoke" ;;
+        sms-crash-recovery)     echo "SMS EVENT daemon crash recovery across boundaries" ;;
+        quarantine-update)      echo "Quarantined Gy UPDATE settlement recovery" ;;
         multi-service-usage)    echo "Multi-service Usage persistence under the service-aware index" ;;
         usage-schema-compat)    echo "Multi-service refusal under incompatible Usage indexes" ;;
         usage-index-migration)  echo "Usage index preflight, migration and post-migration multi-service" ;;
@@ -218,6 +227,21 @@ ci_suite_run() {
             ./misc/tools/ocs/test-multi-service-crash-matrix.sh ;;
         ro-crash-recovery)
             ./misc/tools/ocs/test-ro-crash-matrix.sh ;;
+        ro-marker-lifecycle)
+            OCS_TEST_DIAMETER_PEER=1 \
+                ./misc/tools/ocs/run-recon-isolated.sh \
+                misc/tools/ocs/test-ro-marker-lifecycle.sh ;;
+        sms-crash-smoke)
+            OCS_SMS_CRASH_CASES="after-sms-usage" \
+                ./misc/tools/ocs/test-sms-crash-matrix.sh ;;
+        sms-crash-recovery)
+            ./misc/tools/ocs/test-sms-crash-matrix.sh ;;
+        quarantine-update)
+            OCS_TEST_DIAMETER_PEER=1 OCS_TEST_USAGE_SCHEMA=service \
+                OCS_TEST_FAULT_POINT=after-service-settle \
+                OCS_TEST_FAULT_ACTION=hold \
+                ./misc/tools/ocs/run-recon-isolated.sh \
+                misc/tools/ocs/test-quarantine-update.sh ;;
         reconciliation-suites)
             set -e
             for s in test-reconciliation.sh test-reconciliation-history.sh \

@@ -1551,6 +1551,13 @@ int ocs_ro_handle_ccr(struct msg **msg, struct avp *avp,
 
                     ocs_db_test_point("after-voice-usage");
 
+                    /* T4 is durable: the financial operation is complete and
+                     * its markers can move to the lossless archive. A T5
+                     * failure is recovered from the Usage row, not markers. */
+                    if (ocs_db_ro_voice_retire_op(imsi, op_id) != OGS_OK)
+                        ogs_warn("[ocs] Ro CCR-T marker retirement failed "
+                                 "imsi=%s op=%s", imsi, op_id);
+
                     /* T5: close session */
                     rc = ocs_db_close_ro_session(
                             sid ? (char *)sid : "", used_seconds);
@@ -1637,6 +1644,35 @@ int ocs_ro_handle_ccr(struct msg **msg, struct avp *avp,
          * a retry does not leave an active session without its reservation.
          */
         if (is_duplicate) {
+            char dup_op_id[65];
+            int64_t stored_used = 0, stored_granted = 0;
+            int found = 0;
+
+            ro_voice_op_id(imsi, sid ? (char *)sid : "",
+                    cc_request_type, cc_request_number, dup_op_id);
+            if (ocs_db_ro_usage_units(sid ? (char *)sid : "",
+                        "TERMINATION", cc_request_number, &stored_used,
+                        &stored_granted, &found) != OGS_OK || !found) {
+                ogs_error("[ocs] Ro CCR-T replay evidence unreadable: "
+                          "session=%s cc_request_number=%d",
+                        sid ? (char *)sid : "unknown", cc_request_number);
+                return ocs_ro_send_error_cca(msg,
+                        "DIAMETER_UNABLE_TO_COMPLY",
+                        cc_request_type, cc_request_number);
+            }
+            if (stored_used != (int64_t)used_seconds) {
+                ogs_error("[ocs] Ro CCR-T replay payload conflict: "
+                          "session=%s cc_request_number=%d stored_used=%ld "
+                          "request_used=%u",
+                        sid ? (char *)sid : "unknown", cc_request_number,
+                        (long)stored_used, used_seconds);
+                return ocs_ro_send_error_cca(msg,
+                        "DIAMETER_UNABLE_TO_COMPLY",
+                        cc_request_type, cc_request_number);
+            }
+            if (ocs_db_ro_voice_retire_op(imsi, dup_op_id) != OGS_OK)
+                ogs_warn("[ocs] Ro CCR-T replay marker retirement failed "
+                         "imsi=%s op=%s", imsi, dup_op_id);
             (void)ocs_db_close_voice_reservation(sid ? (char *)sid : "");
             (void)ocs_db_close_ro_session(sid ? (char *)sid : "", 0);
         }
@@ -2012,9 +2048,59 @@ int ocs_ro_handle_ccr(struct msg **msg, struct avp *avp,
 
                     ocs_db_test_point("after-voice-usage");
 
+                    /* S5 is durable: the operation is complete. Move the hot
+                     * markers to the lossless archive before releasing the
+                     * session lock. */
+                    if (ocs_db_ro_voice_retire_op(imsi, op_id) != OGS_OK)
+                        ogs_warn("[ocs] Ro CCR-U marker retirement failed "
+                                 "imsi=%s op=%s", imsi, op_id);
+
                     ogs_thread_mutex_unlock(slock);
                 }
             }
+        }
+
+        /*
+         * Idempotent replay: the Usage row is the authoritative completed
+         * evidence. Validate that the retransmission carries the same used
+         * seconds, replay the original grant instead of advertising a fresh
+         * default quota, and finish any marker retirement left by a crash.
+         */
+        if (is_duplicate) {
+            char dup_op_id[65];
+            int64_t stored_used = 0, stored_granted = 0;
+            int found = 0;
+
+            ro_voice_op_id(imsi, sid ? (char *)sid : "",
+                    cc_request_type, cc_request_number, dup_op_id);
+            if (ocs_db_ro_usage_units(sid ? (char *)sid : "", "UPDATE",
+                        cc_request_number, &stored_used, &stored_granted,
+                        &found) != OGS_OK || !found) {
+                ogs_error("[ocs] Ro CCR-U replay evidence unreadable: "
+                          "session=%s cc_request_number=%d",
+                        sid ? (char *)sid : "unknown", cc_request_number);
+                return ocs_ro_send_error_cca(msg,
+                        "DIAMETER_UNABLE_TO_COMPLY",
+                        cc_request_type, cc_request_number);
+            }
+            if (stored_used != (int64_t)used_seconds_update) {
+                ogs_error("[ocs] Ro CCR-U replay payload conflict: "
+                          "session=%s cc_request_number=%d stored_used=%ld "
+                          "request_used=%u",
+                        sid ? (char *)sid : "unknown", cc_request_number,
+                        (long)stored_used, used_seconds_update);
+                return ocs_ro_send_error_cca(msg,
+                        "DIAMETER_UNABLE_TO_COMPLY",
+                        cc_request_type, cc_request_number);
+            }
+            if (stored_granted < 0)
+                stored_granted = 0;
+            if (stored_granted > UINT32_MAX)
+                stored_granted = UINT32_MAX;
+            granted_seconds = (uint32_t)stored_granted;
+            if (ocs_db_ro_voice_retire_op(imsi, dup_op_id) != OGS_OK)
+                ogs_warn("[ocs] Ro CCR-U replay marker retirement failed "
+                         "imsi=%s op=%s", imsi, dup_op_id);
         }
 
         /* Determine FUI: if granted < quota_per_grant, low balance */
@@ -2111,15 +2197,20 @@ int ocs_ro_handle_ccr(struct msg **msg, struct avp *avp,
                     final_unit ? "true" : "false",
                     final_unit ? "TERMINATE" : "-");
 
-            /* Ro metrics */
-            ocs_metrics_inst_global_inc(OCS_METR_GLOB_CTR_RO_CCR_UPDATE);
-            ocs_metrics_inst_global_add(OCS_METR_GLOB_CTR_RO_VOICE_SECONDS_GRANTED,
-                    (int)granted_seconds);
-            if (used_seconds_update > 0)
-                ocs_metrics_inst_global_add(OCS_METR_GLOB_CTR_RO_VOICE_SECONDS_USED,
-                        (int)used_seconds_update);
-            if (final_unit)
-                ocs_metrics_inst_global_inc(OCS_METR_GLOB_CTR_RO_FUI_RETURNED);
+            /* Ro metrics (a replay did not grant or consume new quota) */
+            if (!is_duplicate) {
+                ocs_metrics_inst_global_inc(OCS_METR_GLOB_CTR_RO_CCR_UPDATE);
+                ocs_metrics_inst_global_add(
+                        OCS_METR_GLOB_CTR_RO_VOICE_SECONDS_GRANTED,
+                        (int)granted_seconds);
+                if (used_seconds_update > 0)
+                    ocs_metrics_inst_global_add(
+                            OCS_METR_GLOB_CTR_RO_VOICE_SECONDS_USED,
+                            (int)used_seconds_update);
+                if (final_unit)
+                    ocs_metrics_inst_global_inc(
+                            OCS_METR_GLOB_CTR_RO_FUI_RETURNED);
+            }
 
             CHECK_FCT(fd_msg_send(msg, NULL, NULL));
         }
@@ -2175,6 +2266,8 @@ int ocs_ro_handle_ccr(struct msg **msg, struct avp *avp,
             op.cc_request_type = (int)cc_request_type;
             op.cc_request_number = (int)cc_request_number;
             op.count = 1;
+            op.rating_group = (int)rating_group;
+            op.service_identifier = (int)service_identifier;
 
             if (ocs_sms_op_begin(&op, &how) != OGS_OK) {
                 ogs_thread_mutex_unlock(slock);

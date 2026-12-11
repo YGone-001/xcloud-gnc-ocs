@@ -33,6 +33,7 @@ static struct {
         void *reservation;  /* mongoc_collection_t* for ocs_reservations */
         void *outcome;      /* mongoc_collection_t* for ocs_gy_request_outcomes */
         void *archive;      /* mongoc_collection_t* for ocs_gy_operation_archive */
+        void *ro_archive;   /* mongoc_collection_t* for ocs_ro_voice_operation_archive */
         void *allocation;   /* mongoc_collection_t* for ocs_gy_allocations */
         void *event;        /* mongoc_collection_t* for ocs_events */
         void *config;       /* mongoc_collection_t* for ocs_config */
@@ -421,6 +422,14 @@ int ocs_db_init(void)
         return OGS_ERROR;
     }
 
+    db_state.collection.ro_archive =
+        mongoc_client_get_collection(client, ogs_mongoc()->name,
+                "ocs_ro_voice_operation_archive");
+    if (!db_state.collection.ro_archive) {
+        ogs_error("Failed to open ocs_ro_voice_operation_archive collection");
+        return OGS_ERROR;
+    }
+
     db_state.collection.reservation =
         mongoc_client_get_collection(client, ogs_mongoc()->name,
                 "ocs_reservations");
@@ -504,6 +513,9 @@ void ocs_db_final(void)
     if (db_state.collection.archive)
         mongoc_collection_destroy(
                 (mongoc_collection_t *)db_state.collection.archive);
+    if (db_state.collection.ro_archive)
+        mongoc_collection_destroy(
+                (mongoc_collection_t *)db_state.collection.ro_archive);
     if (db_state.collection.allocation)
         mongoc_collection_destroy(
                 (mongoc_collection_t *)db_state.collection.allocation);
@@ -3106,6 +3118,202 @@ int ocs_db_voice_release_op(const char *imsi, const char *op_id,
     }
     ogs_thread_mutex_unlock(&ctx->db_lock);
     return OGS_OK;
+}
+
+/*
+ * Retire a completed Ro voice operation's hot markers.
+ *
+ * Markers exist so a retry can tell which financial steps already happened.
+ * Once the Usage row is durable the operation is complete and replay is
+ * answered from that row, so the markers are no longer needed for recovery.
+ * They are moved into ocs_ro_voice_operation_archive (the lossless historical
+ * evidence) before the balance document fields are removed. A crash between
+ * the two writes leaves the markers in place and the next retirement retries
+ * idempotently; the archive is never overwritten by a later retirement.
+ */
+int ocs_db_ro_voice_retire_op(const char *imsi, const char *op_id)
+{
+    static const char *suffixes[5] = {
+        "old", "used", "after", "swap", "release"
+    };
+    ocs_context_t *ctx = ocs_self();
+    bson_t *query = NULL;
+    bson_t *update = NULL;
+    bson_t *archive = NULL;
+    bson_t child;
+    bson_error_t error;
+    mongoc_cursor_t *cursor = NULL;
+    const bson_t *doc = NULL;
+    char fields[5][96];
+    int64_t values[5] = { 0 };
+    int present[5] = { 0 };
+    int any = 0;
+    int i;
+    int matched;
+    char timestamp[32];
+
+    if (!db_state.initialized || !imsi || !op_id)
+        return OGS_ERROR;
+
+    for (i = 0; i < 5; i++)
+        ro_voice_field(fields[i], sizeof(fields[i]), op_id, suffixes[i]);
+
+    ogs_thread_mutex_lock(&ctx->db_lock);
+
+    query = BCON_NEW("imsi", BCON_UTF8(imsi));
+    cursor = mongoc_collection_find_with_opts(
+            (mongoc_collection_t *)db_state.collection.balance,
+            query, NULL, NULL);
+    if (!mongoc_cursor_next(cursor, &doc)) {
+        if (mongoc_cursor_error(cursor, &error)) {
+            ogs_error("[ocs] Ro retire read failed imsi=%s op=%s error=%s",
+                    imsi, op_id, error.message);
+            mongoc_cursor_destroy(cursor);
+            bson_destroy(query);
+            ogs_thread_mutex_unlock(&ctx->db_lock);
+            return OGS_ERROR;
+        }
+        mongoc_cursor_destroy(cursor);
+        bson_destroy(query);
+        ogs_thread_mutex_unlock(&ctx->db_lock);
+        return OGS_OK;
+    }
+    for (i = 0; i < 5; i++) {
+        bson_iter_t it;
+        if (bson_iter_init_find(&it, doc, fields[i]) &&
+            BSON_ITER_HOLDS_NUMBER(&it)) {
+            present[i] = 1;
+            values[i] = bson_iter_as_int64(&it);
+            any = 1;
+        }
+    }
+    mongoc_cursor_destroy(cursor);
+    bson_destroy(query);
+
+    if (!any) {
+        ogs_thread_mutex_unlock(&ctx->db_lock);
+        return OGS_OK;
+    }
+
+    get_iso8601(timestamp, sizeof(timestamp));
+
+    archive = bson_new();
+    bson_append_utf8(archive, "_id", -1, op_id, -1);
+    bson_append_utf8(archive, "imsi", -1, imsi, -1);
+    bson_append_utf8(archive, "interface_type", -1, "ro", -1);
+    for (i = 0; i < 5; i++) {
+        if (present[i])
+            bson_append_int64(archive, suffixes[i], -1, values[i]);
+    }
+
+    query = BCON_NEW("_id", BCON_UTF8(op_id));
+    update = bson_new();
+    bson_append_document_begin(update, "$setOnInsert", -1, &child);
+    bson_append_utf8(&child, "imsi", -1, imsi, -1);
+    bson_append_utf8(&child, "interface_type", -1, "ro", -1);
+    for (i = 0; i < 5; i++) {
+        if (present[i])
+            bson_append_int64(&child, suffixes[i], -1, values[i]);
+    }
+    bson_append_document_end(update, &child);
+    bson_append_document_begin(update, "$set", -1, &child);
+    bson_append_utf8(&child, "last_retired_at", -1, timestamp, -1);
+    bson_append_document_end(update, &child);
+
+    if (!mongoc_collection_update(
+            (mongoc_collection_t *)db_state.collection.ro_archive,
+            MONGOC_UPDATE_UPSERT, query, update, NULL, &error)) {
+        ogs_error("[ocs] Ro archive write failed imsi=%s op=%s error=%s",
+                imsi, op_id, error.message);
+        bson_destroy(archive);
+        bson_destroy(update);
+        bson_destroy(query);
+        ogs_thread_mutex_unlock(&ctx->db_lock);
+        return OGS_ERROR;
+    }
+    bson_destroy(archive);
+    bson_destroy(update);
+    bson_destroy(query);
+
+    query = BCON_NEW("imsi", BCON_UTF8(imsi));
+    update = bson_new();
+    bson_append_document_begin(update, "$unset", -1, &child);
+    for (i = 0; i < 5; i++) {
+        if (present[i])
+            bson_append_utf8(&child, fields[i], -1, "", -1);
+    }
+    bson_append_document_end(update, &child);
+    matched = ocs_db_update_one_count(
+            (mongoc_collection_t *)db_state.collection.balance,
+            query, update, &error);
+    bson_destroy(update);
+    bson_destroy(query);
+    ogs_thread_mutex_unlock(&ctx->db_lock);
+
+    if (matched < 0) {
+        ogs_error("[ocs] Ro marker retire failed imsi=%s op=%s error=%s",
+                imsi, op_id, error.message);
+        return OGS_ERROR;
+    }
+    return OGS_OK;
+}
+
+/*
+ * Read the durable Usage evidence for one Ro request. Used to validate a
+ * retransmission before it is treated as an idempotent replay and to replay
+ * the original grant instead of advertising a fresh default quota.
+ */
+int ocs_db_ro_usage_units(const char *session_id, const char *cc_request_type,
+        int cc_request_number, int64_t *used_seconds,
+        int64_t *granted_seconds, int *found)
+{
+    ocs_context_t *ctx = ocs_self();
+    bson_t *query = NULL;
+    bson_t *opts = NULL;
+    mongoc_cursor_t *cursor = NULL;
+    const bson_t *doc = NULL;
+    bson_error_t error;
+    int rc = OGS_OK;
+
+    if (found) *found = 0;
+    if (used_seconds) *used_seconds = 0;
+    if (granted_seconds) *granted_seconds = 0;
+    if (!db_state.initialized || !session_id || !cc_request_type)
+        return OGS_ERROR;
+
+    query = BCON_NEW(
+            "session_id", BCON_UTF8(session_id),
+            "cc_request_type", BCON_UTF8(cc_request_type),
+            "cc_request_number", BCON_INT32(cc_request_number),
+            "interface_type", BCON_UTF8("ro"));
+    opts = BCON_NEW("limit", BCON_INT64(1));
+
+    ogs_thread_mutex_lock(&ctx->db_lock);
+    cursor = mongoc_collection_find_with_opts(
+            (mongoc_collection_t *)db_state.collection.usage,
+            query, opts, NULL);
+    if (mongoc_cursor_next(cursor, &doc)) {
+        bson_iter_t it;
+        if (found) *found = 1;
+        if (used_seconds &&
+            bson_iter_init_find(&it, doc, "used_seconds") &&
+            BSON_ITER_HOLDS_NUMBER(&it))
+            *used_seconds = bson_iter_as_int64(&it);
+        if (granted_seconds &&
+            bson_iter_init_find(&it, doc, "granted_seconds") &&
+            BSON_ITER_HOLDS_NUMBER(&it))
+            *granted_seconds = bson_iter_as_int64(&it);
+    }
+    if (mongoc_cursor_error(cursor, &error)) {
+        ogs_error("[ocs] Ro usage evidence read failed session=%s error=%s",
+                session_id, error.message);
+        rc = OGS_ERROR;
+    }
+    mongoc_cursor_destroy(cursor);
+    ogs_thread_mutex_unlock(&ctx->db_lock);
+    bson_destroy(query);
+    bson_destroy(opts);
+    return rc;
 }
 
 int ocs_db_set_ro_session_used(const char *session_id, int64_t absolute_used)

@@ -1113,6 +1113,12 @@ int ocs_db_voice_swap_op(const char *imsi, const char *op_id,
         int64_t old_remaining, int64_t new_grant, int64_t *actual_grant);
 int ocs_db_voice_release_op(const char *imsi, const char *op_id,
         int64_t remaining);
+/* Move a completed operation's hot markers into the lossless archive. */
+int ocs_db_ro_voice_retire_op(const char *imsi, const char *op_id);
+/* Read used/granted seconds of one durable Ro Usage row. */
+int ocs_db_ro_usage_units(const char *session_id, const char *cc_request_type,
+        int cc_request_number, int64_t *used_seconds,
+        int64_t *granted_seconds, int *found);
 int ocs_db_set_ro_session_used(const char *session_id, int64_t absolute_used);
 
 /* Voice balance operations for Ro charging (Phase 27.3) */

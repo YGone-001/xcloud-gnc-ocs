@@ -106,6 +106,38 @@ fi
 grep -q 'another OCS instance already owns database' "$ALIAS_LOG" \
     && pass "the alias was refused by the database-scoped writer lock" \
     || fail "the alias was not refused by the database-scoped lock"
+
+# The same database reached through different supported URI spellings must be
+# refused too: host case, localhost versus 127.0.0.1, and query options do not
+# create a second financial writer.
+MONGO_PORT_ALIAS="$(printf '%s' "$OCS_TEST_MONGODB_URI" | \
+    sed -E 's|^[^:]+://([^@]*@)?[^:/]+:([0-9]+)/.*|\2|')"
+try_alias_uri() {
+    local label="$1" uri="$2"
+    cp "$YAML" "$WORK/uri-alias.yaml"
+    sed -i "s|^db_uri:.*|db_uri: $uri|" "$WORK/uri-alias.yaml"
+    URI_LOG="$WORK/uri-alias.log"
+    if timeout 10 "$ROOT_DIR/install-isolated/bin/ocsd" \
+            -c "$WORK/uri-alias.yaml" > "$URI_LOG" 2>&1; then
+        fail "a second writer using $label was allowed"
+    elif grep -q 'another OCS instance already owns database' "$URI_LOG"; then
+        pass "a second writer using $label was refused"
+    else
+        fail "a second writer using $label failed for an unexpected reason"
+    fi
+}
+if [ -n "$MONGO_PORT_ALIAS" ]; then
+    for HOST in localhost LOCALHOST; do
+        URI_VARIANT="$(printf '%s' "$OCS_TEST_MONGODB_URI" | \
+            sed -E "s|^[^:]+://([^@]*@)?[^:/]+:[0-9]+|mongodb://${HOST}:${MONGO_PORT_ALIAS}|")"
+        try_alias_uri "'${HOST}'" "$URI_VARIANT"
+    done
+    URI_VARIANT="$(printf '%s' "$OCS_TEST_MONGODB_URI" | \
+        sed -E "s|^[^:]+://([^@]*@)?[^:/]+:[0-9]+|mongodb://[::1]:${MONGO_PORT_ALIAS}|")"
+    try_alias_uri "IPv6 loopback" "$URI_VARIANT"
+    try_alias_uri "an explicit query option" \
+        "${OCS_TEST_MONGODB_URI}?retryWrites=false"
+fi
 if grep -E "^TLS_(Cred|CA)" "$CONF" | grep -vq "$WORK"; then
     fail "TLS material is outside the run directory"
 else

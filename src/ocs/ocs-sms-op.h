@@ -62,6 +62,9 @@ typedef struct {
     int cc_request_type;
     int cc_request_number;
     int64_t count;
+    int rating_group;           /* charging payload, for replay conflict checks */
+    int service_identifier;
+    char payload_hash[65];
     ocs_sms_op_state_t state;
     int64_t attempts;           /* generation */
 } ocs_sms_op_t;

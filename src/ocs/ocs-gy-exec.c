@@ -137,6 +137,27 @@ static void fill_pending_group(ocs_db_gy_group_t *dst,
             cc_request_type, cc_request_number, dst->usage_id);
 }
 
+/*
+ * Persist the Usage row of a settled UPDATE service that receives no new
+ * grant. Settlement is a durable financial effect; losing its Usage evidence
+ * because the follow-up authorization was refused (schema unavailable, zero
+ * quota, no balance, no tariff) would leave an unreconciled debit.
+ */
+static int gy_persist_update_usage(const char *session_id, const char *imsi,
+        const char *apn, uint32_t cc_request_type, uint32_t cc_request_number,
+        ocs_db_gy_group_t *row)
+{
+    return ocs_db_insert_usage_with_cca(session_id, imsi, apn,
+            (int)cc_request_type, (int)cc_request_number,
+            0, 0, (uint64_t)row->used_octets,
+            row->charging_type[0] ? row->charging_type : "data_volume",
+            (int)row->result_code, (uint64_t)row->granted_octets,
+            row->validity_time, row->final_unit, row->final_unit_action,
+            row->rating_group, row->rating_group_present,
+            row->service_identifier, row->service_identifier_present,
+            row->rule_id);
+}
+
 ocs_gy_exec_rc_t ocs_gy_execute_multi(const ocs_gy_request_t *req,
         const char *imsi, const char *session_id, const char *apn,
         uint32_t cc_request_type, uint32_t cc_request_number,
@@ -534,6 +555,12 @@ ocs_gy_exec_rc_t ocs_gy_execute_multi(const ocs_gy_request_t *req,
             } else {
                 row->result_code = 2001;
                 row->service_state = 2;
+                if (gy_persist_update_usage(session_id, imsi, apn,
+                            cc_request_type, cc_request_number, row)
+                        != OGS_OK) {
+                    usage_pending = 1;
+                    all_done = 0;
+                }
             }
             ogs_warn("[ocs] multi-service grant withheld: schema state=%d "
                      "imsi=%s session=%s service=%s type=%d",
@@ -596,6 +623,12 @@ ocs_gy_exec_rc_t ocs_gy_execute_multi(const ocs_gy_request_t *req,
                 row->service_state = 2;
                 row->final_unit = 1;
                 row->final_unit_action = 0;
+                if (gy_persist_update_usage(session_id, imsi, apn,
+                            cc_request_type, cc_request_number, row)
+                        != OGS_OK) {
+                    usage_pending = 1;
+                    all_done = 0;
+                }
             }
             row->granted_octets = 0;
             (void)ocs_db_gy_outcome_store_group(request_id, order[i], row);
@@ -616,6 +649,10 @@ ocs_gy_exec_rc_t ocs_gy_execute_multi(const ocs_gy_request_t *req,
             row->service_state = 3;
             row->granted_octets = 0;
             all_done = 0;
+            if (cc_request_type == 2 &&
+                gy_persist_update_usage(session_id, imsi, apn,
+                        cc_request_type, cc_request_number, row) != OGS_OK)
+                usage_pending = 1;
             (void)ocs_db_gy_outcome_store_group(request_id, order[i], row);
             continue;
         }
@@ -628,6 +665,10 @@ ocs_gy_exec_rc_t ocs_gy_execute_multi(const ocs_gy_request_t *req,
             row->service_state = 3;
             row->granted_octets = 0;
             all_done = 0;
+            if (cc_request_type == 2 &&
+                gy_persist_update_usage(session_id, imsi, apn,
+                        cc_request_type, cc_request_number, row) != OGS_OK)
+                usage_pending = 1;
             (void)ocs_db_gy_outcome_store_group(request_id, order[i], row);
             continue;
         }
@@ -671,6 +712,12 @@ ocs_gy_exec_rc_t ocs_gy_execute_multi(const ocs_gy_request_t *req,
             row->final_unit = 1;
             row->final_unit_action = 0;
             row->service_state = 2;
+            if (cc_request_type == 2 &&
+                gy_persist_update_usage(session_id, imsi, apn,
+                        cc_request_type, cc_request_number, row) != OGS_OK) {
+                usage_pending = 1;
+                all_done = 0;
+            }
             if (ocs_db_gy_outcome_store_group(request_id, order[i],
                         row) != OGS_OK)
                 all_done = 0;
@@ -682,6 +729,12 @@ ocs_gy_exec_rc_t ocs_gy_execute_multi(const ocs_gy_request_t *req,
             row->final_unit = 1;
             row->final_unit_action = 0;
             row->service_state = 2;
+            if (cc_request_type == 2 &&
+                gy_persist_update_usage(session_id, imsi, apn,
+                        cc_request_type, cc_request_number, row) != OGS_OK) {
+                usage_pending = 1;
+                all_done = 0;
+            }
             if (ocs_db_gy_outcome_store_group(request_id, order[i],
                         row) != OGS_OK)
                 all_done = 0;

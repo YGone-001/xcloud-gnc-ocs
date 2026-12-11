@@ -26,6 +26,7 @@
 #include "ocs-fault.h"
 #include "ocs-db.h"
 #include "ocs-gy-exec.h"
+#include "ocs-sms-op.h"
 
 static char fault_point[64];
 static char fault_action[16];
@@ -243,6 +244,7 @@ int ocs_fault_init(void)
     fault_armed = 1;
     ocs_db_set_test_hook(fault_point_hit);
     ocs_gy_exec_set_test_hook(fault_point_hit);
+    ocs_sms_op_set_test_hook(fault_point_hit);
 
     ogs_warn("[ocs-fault] armed point=%s action=%s skip=%d pid=%d config=%s",
             fault_point, fault_action, fault_skip, (int)getpid(), cfg);

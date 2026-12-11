@@ -37,6 +37,8 @@ static pthread_once_t op_coll_once = PTHREAD_ONCE_INIT;
 /* Harness-only synchronization hook; NULL in every production path. */
 static ocs_sms_test_hook_t sms_test_hook = NULL;
 
+static void sms_retire_markers(ocs_sms_op_t *op);
+
 void ocs_sms_op_set_test_hook(ocs_sms_test_hook_t hook)
 {
     sms_test_hook = hook;
@@ -134,6 +136,64 @@ void ocs_sms_op_make_marker(const ocs_sms_op_t *op,
 {
     snprintf(out, OCS_SMS_OP_MARKER_LEN, "%s:%ld",
             op->id, (long)op->attempts);
+}
+
+/*
+ * The operation identity covers the Diameter request identity only. Two
+ * requests with the same identity but a different charging payload (rating
+ * group / service identifier) must not be accepted as an ordinary replay, so
+ * the ledger stores a hash of the payload that was actually charged.
+ */
+static void sms_payload_hash(const ocs_sms_op_t *op, char out[65])
+{
+    ogs_sha256_ctx ctx;
+    uint8_t digest[OGS_SHA256_DIGEST_SIZE];
+    char key[1024];
+    int i;
+
+    snprintf(key, sizeof(key), "sms-payload|%s|%s|%d|%d|%ld|%d|%d",
+            op->imsi, op->session_id, op->cc_request_type,
+            op->cc_request_number, (long)op->count,
+            op->rating_group, op->service_identifier);
+    ogs_sha256_init(&ctx);
+    ogs_sha256_update(&ctx, (const uint8_t *)key, (uint32_t)strlen(key));
+    ogs_sha256_final(&ctx, digest);
+    for (i = 0; i < OGS_SHA256_DIGEST_SIZE; i++)
+        snprintf(out + i * 2, 3, "%02x", digest[i]);
+    out[64] = '\0';
+}
+
+/* Read the payload hash of an existing ledger document, if it has one. */
+static int op_payload_hash_read(const char *id, char out[65], int *present)
+{
+    ocs_context_t *ctx = ocs_self();
+    bson_t *query = NULL;
+    mongoc_cursor_t *cursor = NULL;
+    const bson_t *doc = NULL;
+    bson_iter_t it;
+    bson_error_t error;
+    int rc = OGS_OK;
+
+    out[0] = '\0';
+    *present = 0;
+    ogs_thread_mutex_lock(&ctx->db_lock);
+    query = BCON_NEW("_id", BCON_UTF8(id));
+    cursor = mongoc_collection_find_with_opts(op_coll(), query, NULL, NULL);
+    if (mongoc_cursor_next(cursor, &doc) &&
+        bson_iter_init_find(&it, doc, "payload_hash") &&
+        BSON_ITER_HOLDS_UTF8(&it)) {
+        ogs_cpystrn(out, bson_iter_utf8(&it, NULL), 65);
+        *present = 1;
+    }
+    if (mongoc_cursor_error(cursor, &error)) {
+        ogs_error("[sms-op] payload hash read failed id=%s error=%s",
+                id, error.message);
+        rc = OGS_ERROR;
+    }
+    mongoc_cursor_destroy(cursor);
+    bson_destroy(query);
+    ogs_thread_mutex_unlock(&ctx->db_lock);
+    return rc;
 }
 
 /* ------------------------------------------------------------------ */
@@ -373,6 +433,7 @@ int ocs_sms_op_begin(ocs_sms_op_t *op, ocs_sms_op_begin_t *how)
 
     ocs_sms_op_make_id(op->imsi, op->session_id, op->cc_request_type,
             op->cc_request_number, op->id);
+    sms_payload_hash(op, op->payload_hash);
 
     switch (op->cc_request_type) {
     case 1: type_str = "INITIAL"; break;
@@ -406,6 +467,7 @@ int ocs_sms_op_begin(ocs_sms_op_t *op, ocs_sms_op_begin_t *how)
                 "cc_request_type", BCON_UTF8(type_str),
                 "cc_request_number", BCON_INT32(op->cc_request_number),
                 "count", BCON_INT64(op->count),
+                "payload_hash", BCON_UTF8(op->payload_hash),
                 "state", BCON_UTF8("COMPLETE"),
                 "attempts", BCON_INT64(1),
                 "last_result", BCON_UTF8("adopted_legacy_usage"),
@@ -420,6 +482,7 @@ int ocs_sms_op_begin(ocs_sms_op_t *op, ocs_sms_op_begin_t *how)
                 "cc_request_type", BCON_UTF8(type_str),
                 "cc_request_number", BCON_INT32(op->cc_request_number),
                 "count", BCON_INT64(op->count),
+                "payload_hash", BCON_UTF8(op->payload_hash),
                 "state", BCON_UTF8("REGISTERED"),
                 "attempts", BCON_INT64(1),
                 "created_at", BCON_UTF8(timestamp),
@@ -433,6 +496,8 @@ int ocs_sms_op_begin(ocs_sms_op_t *op, ocs_sms_op_begin_t *how)
         op->state = usage_state == 1 ? OCS_SMS_OP_COMPLETE :
                 OCS_SMS_OP_REGISTERED;
         op->attempts = 1;
+        if (usage_state == 1)
+            sms_retire_markers(op);
         SET_HOW(usage_state == 1 ? OCS_SMS_OP_BEGIN_CHARGED :
                 OCS_SMS_OP_BEGIN_NEW);
         ogs_info("[sms-op] %s id=%s imsi=%s session=%s req=%d",
@@ -449,6 +514,23 @@ int ocs_sms_op_begin(ocs_sms_op_t *op, ocs_sms_op_begin_t *how)
         return OGS_ERROR;
     }
 
+    {
+        char stored[65];
+        int present = 0;
+
+        if (op_payload_hash_read(op->id, stored, &present) != OGS_OK)
+            return OGS_ERROR;
+        if (present && strcmp(stored, op->payload_hash) != 0) {
+            ogs_error("[sms-op] payload conflict id=%s imsi=%s "
+                      "session=%s req=%d — same event identity with a "
+                      "different charging payload",
+                    op->id, op->imsi, op->session_id,
+                    op->cc_request_number);
+            SET_HOW(OCS_SMS_OP_BEGIN_BLOCKED);
+            return OGS_OK;
+        }
+    }
+
     if (op_refresh(op) != OGS_OK) {
         ogs_error("[sms-op] cannot read existing operation id=%s", op->id);
         return OGS_ERROR;
@@ -456,6 +538,9 @@ int ocs_sms_op_begin(ocs_sms_op_t *op, ocs_sms_op_begin_t *how)
 
     switch (op->state) {
     case OCS_SMS_OP_COMPLETE:
+        /* A crash after COMPLETE but before marker cleanup leaves durable
+         * tokens behind. Retire them now; the operation stays terminal. */
+        sms_retire_markers(op);
         SET_HOW(OCS_SMS_OP_BEGIN_CHARGED);
         return OGS_OK;
 
@@ -531,6 +616,142 @@ int ocs_sms_op_begin(ocs_sms_op_t *op, ocs_sms_op_begin_t *how)
 static void claim_object_path(const char *op_id, char *out, size_t len)
 {
     snprintf(out, len, SMS_CLAIMS_FIELD ".%s", op_id);
+}
+
+/*
+ * Does the balance document still hold any durable token for this operation?
+ * A COMPLETE operation whose worker died before cleanup leaves one or more of
+ * these behind; a clean replay must not rewrite them on every retransmission.
+ */
+static int sms_markers_present(const char *imsi, const char *op_id,
+        const char *marker, int *present)
+{
+    ocs_context_t *ctx = ocs_self();
+    mongoc_collection_t *coll =
+            (mongoc_collection_t *)ocs_db_get_balance_coll();
+    bson_t *query = NULL;
+    mongoc_cursor_t *cursor = NULL;
+    const bson_t *doc = NULL;
+    bson_iter_t it;
+    bson_error_t error;
+    int rc = OGS_OK;
+
+    *present = 0;
+    ogs_thread_mutex_lock(&ctx->db_lock);
+    query = BCON_NEW("imsi", BCON_UTF8(imsi));
+    cursor = mongoc_collection_find_with_opts(coll, query, NULL, NULL);
+    if (mongoc_cursor_next(cursor, &doc)) {
+        bson_iter_t child;
+        const uint8_t *buf = NULL;
+        uint32_t len = 0;
+        bson_t sub;
+
+        if (bson_iter_init_find(&it, doc, SMS_CLAIMS_FIELD) &&
+            BSON_ITER_HOLDS_DOCUMENT(&it)) {
+            bson_iter_document(&it, &len, &buf);
+            bson_init_static(&sub, buf, len);
+            if (bson_iter_init_find(&child, &sub, op_id))
+                *present = 1;
+            bson_destroy(&sub);
+        }
+        if (!*present &&
+            bson_iter_init_find(&it, doc, SMS_RECEIPT_FIELD) &&
+            BSON_ITER_HOLDS_DOCUMENT(&it)) {
+            bson_iter_document(&it, &len, &buf);
+            bson_init_static(&sub, buf, len);
+            if (bson_iter_init_find(&child, &sub, op_id))
+                *present = 1;
+            bson_destroy(&sub);
+        }
+        if (!*present) {
+            const char *fields[2] = {
+                SMS_PENDING_FIELD, SMS_APPLIED_FIELD
+            };
+            int f;
+            for (f = 0; f < 2 && !*present; f++) {
+                if (!bson_iter_init_find(&it, doc, fields[f]) ||
+                    !BSON_ITER_HOLDS_ARRAY(&it))
+                    continue;
+                bson_iter_array(&it, &len, &buf);
+                bson_init_static(&sub, buf, len);
+                bson_iter_init(&child, &sub);
+                while (bson_iter_next(&child)) {
+                    if (BSON_ITER_HOLDS_UTF8(&child) &&
+                        strcmp(bson_iter_utf8(&child, NULL), marker) == 0) {
+                        *present = 1;
+                        break;
+                    }
+                }
+                bson_destroy(&sub);
+            }
+        }
+    }
+    if (mongoc_cursor_error(cursor, &error)) {
+        ogs_error("[sms-op] marker presence read failed imsi=%s id=%s "
+                  "error=%s", imsi, op_id, error.message);
+        rc = OGS_ERROR;
+    }
+    mongoc_cursor_destroy(cursor);
+    bson_destroy(query);
+    ogs_thread_mutex_unlock(&ctx->db_lock);
+    return rc;
+}
+
+/*
+ * Remove every durable token that belongs to this completed generation.
+ * Called after COMPLETE is durable and again on replay, so a crash between the
+ * terminal transition and cleanup cannot leak hot financial evidence.
+ */
+static void sms_retire_markers(ocs_sms_op_t *op)
+{
+    ocs_context_t *ctx = ocs_self();
+    mongoc_collection_t *coll =
+            (mongoc_collection_t *)ocs_db_get_balance_coll();
+    char marker[OCS_SMS_OP_MARKER_LEN];
+    char path[128];
+    char receipt_path[160];
+    bson_t *query = NULL;
+    bson_t *update = NULL;
+    bson_error_t error;
+    int present = 0;
+    int matched;
+
+    if (!op || !op->id[0] || !op->imsi[0])
+        return;
+
+    ocs_sms_op_make_marker(op, marker);
+    if (sms_markers_present(op->imsi, op->id, marker, &present) != OGS_OK)
+        return;
+    if (!present)
+        return;
+
+    claim_object_path(op->id, path, sizeof(path));
+    query = BCON_NEW("imsi", BCON_UTF8(op->imsi));
+    update = BCON_NEW("$pull", "{", SMS_PENDING_FIELD, BCON_UTF8(marker),
+            SMS_APPLIED_FIELD, BCON_UTF8(marker), "}",
+            "$unset", "{", path, "", "}");
+    ogs_thread_mutex_lock(&ctx->db_lock);
+    matched = ocs_db_update_one_count(coll, query, update, &error);
+    ogs_thread_mutex_unlock(&ctx->db_lock);
+    bson_destroy(query);
+    bson_destroy(update);
+    if (matched < 0)
+        ogs_warn("[sms-op] marker cleanup failed id=%s error=%s",
+                op->id, error.message);
+
+    snprintf(path, sizeof(path), SMS_RECEIPT_FIELD ".%s", op->id);
+    snprintf(receipt_path, sizeof(receipt_path), "%s", path);
+    query = BCON_NEW("imsi", BCON_UTF8(op->imsi),
+            receipt_path, BCON_UTF8(marker));
+    update = BCON_NEW("$unset", "{", path, "", "}");
+    ogs_thread_mutex_lock(&ctx->db_lock);
+    matched = ocs_db_update_one_count(coll, query, update, &error);
+    ogs_thread_mutex_unlock(&ctx->db_lock);
+    bson_destroy(query);
+    bson_destroy(update);
+    if (matched < 0)
+        ogs_warn("[sms-op] receipt cleanup failed id=%s error=%s",
+                op->id, error.message);
 }
 
 /* Read sms_claims.<op_id>.token without interpreting any other field. */
@@ -1093,6 +1314,8 @@ owner:
     }
 
     op->state = OCS_SMS_OP_DEBITED;
+    if (sms_test_hook)
+        sms_test_hook("after-sms-debit");
     return OGS_OK;
 }
 
@@ -1109,9 +1332,6 @@ static int usage_outcome(ocs_sms_op_t *op)
 static int finish_complete(ocs_sms_op_t *op)
 {
     ocs_context_t *ctx = ocs_self();
-    mongoc_collection_t *coll =
-            (mongoc_collection_t *)ocs_db_get_balance_coll();
-    char marker[OCS_SMS_OP_MARKER_LEN];
     bson_t *query = NULL;
     bson_t *update = NULL;
     bson_error_t error;
@@ -1160,49 +1380,14 @@ static int finish_complete(ocs_sms_op_t *op)
     }
     op->state = OCS_SMS_OP_COMPLETE;
 
-    /* Only now is it safe to retire the marker. */
-    ocs_sms_op_make_marker(op, marker);
-    {
-        char path[128];
+    if (sms_test_hook)
+        sms_test_hook("after-sms-complete-state");
 
-        claim_object_path(op->id, path, sizeof(path));
-        query = BCON_NEW("imsi", BCON_UTF8(op->imsi));
-        update = BCON_NEW("$pull", "{", SMS_PENDING_FIELD, BCON_UTF8(marker),
-                SMS_APPLIED_FIELD, BCON_UTF8(marker), "}",
-                "$unset", "{", path, "", "}");
-    }
-    ogs_thread_mutex_lock(&ctx->db_lock);
-    matched = ocs_db_update_one_count(coll, query, update, &error);
-    ogs_thread_mutex_unlock(&ctx->db_lock);
-    bson_destroy(query);
-    bson_destroy(update);
-    if (matched < 0)
-        ogs_warn("[sms-op] marker cleanup failed id=%s error=%s",
-                op->id, error.message);
+    /* Only now is it safe to retire the markers. */
+    sms_retire_markers(op);
 
-    /*
-     * Retire the applied receipt only when it is ours. A receipt that belongs
-     * to a different generation is left in place: it still proves that charge
-     * was applied and must not be recycled by this worker.
-     */
-    {
-        char path[128];
-        char receipt_path[160];
-
-        snprintf(path, sizeof(path), SMS_RECEIPT_FIELD ".%s", op->id);
-        snprintf(receipt_path, sizeof(receipt_path), "%s", path);
-        query = BCON_NEW("imsi", BCON_UTF8(op->imsi),
-                receipt_path, BCON_UTF8(marker));
-        update = BCON_NEW("$unset", "{", path, "", "}");
-        ogs_thread_mutex_lock(&ctx->db_lock);
-        matched = ocs_db_update_one_count(coll, query, update, &error);
-        ogs_thread_mutex_unlock(&ctx->db_lock);
-        bson_destroy(query);
-        bson_destroy(update);
-        if (matched < 0)
-            ogs_warn("[sms-op] receipt cleanup failed id=%s error=%s",
-                    op->id, error.message);
-    }
+    if (sms_test_hook)
+        sms_test_hook("after-sms-complete");
 
     return OGS_OK;
 }
@@ -1279,8 +1464,11 @@ int ocs_sms_op_complete_with_usage(ocs_sms_op_t *op,
     if (rc == OGS_OK || rc == OGS_DUPLICATE) {
         /* Confirm the authoritative record instead of trusting the return. */
         outcome = usage_outcome(op);
-        if (outcome == 1)
+        if (outcome == 1) {
+            if (sms_test_hook)
+                sms_test_hook("after-sms-usage");
             return finish_complete(op);
+        }
         if (outcome == -2) {
             ogs_error("[sms-op] usage identity conflict id=%s", op->id);
             (void)ocs_sms_op_mark_recovery_required(op, "usage_identity_conflict");
