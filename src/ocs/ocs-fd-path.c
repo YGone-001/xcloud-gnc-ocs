@@ -239,6 +239,57 @@ static int ocs_gy_send_cca_multi(struct msg **msg, os0_t sid,
  * Final-Unit-Indication. A CCR-T answer carries no MSCC, matching the
  * single-service contract.
  */
+/*
+ * Effective grant for a CCA group.
+ *
+ * A stored outcome keeps the historical grant. The CCA may advertise it only
+ * while this request still owns an active reservation (or the service is
+ * explicitly free) and the overall answer is success. A quarantined 5012, a
+ * replay after session closure and an older request superseded by a newer one
+ * must answer with grant 0 and Final-Unit-Indication TERMINATE instead of a
+ * stale usable Granted-Service-Unit.
+ */
+static void ocs_gy_effective_grant(const ocs_db_gy_outcome_t *o,
+        const ocs_db_gy_group_t *g, os0_t sid, const char *apn,
+        uint32_t cc_request_type, uint32_t cc_request_number,
+        int64_t *grant, int *final_unit, int *final_unit_action)
+{
+    int backed = 0;
+
+    *grant = g->granted_octets;
+    *final_unit = g->final_unit;
+    *final_unit_action = g->final_unit_action;
+
+    if (*grant > 0 && o->cca_result == 2001) {
+        if (strcmp(g->charging_type, "free") == 0) {
+            backed = 1;
+        } else if (cc_request_type ==
+                OGS_DIAM_GY_CC_REQUEST_TYPE_INITIAL_REQUEST ||
+                cc_request_type ==
+                OGS_DIAM_GY_CC_REQUEST_TYPE_UPDATE_REQUEST) {
+            int64_t reserved = 0;
+            int this_grant = 0;
+            const char *gtype = cc_request_type ==
+                    OGS_DIAM_GY_CC_REQUEST_TYPE_INITIAL_REQUEST ?
+                    "INITIAL" : "UPDATE";
+
+            if (ocs_db_active_reservation_granted_by(
+                        sid ? (char *)sid : "", apn,
+                        g->rating_group, g->rating_group_present,
+                        g->service_identifier, g->service_identifier_present,
+                        gtype, (int)cc_request_number,
+                        &reserved, &this_grant) == OGS_OK &&
+                this_grant && reserved > 0)
+                backed = 1;
+        }
+    }
+    if (*grant > 0 && !backed) {
+        *grant = 0;
+        *final_unit = 1;
+        *final_unit_action = OGS_DIAM_GY_FINAL_UNIT_ACTION_TERMINATE;
+    }
+}
+
 static int ocs_gy_send_cca_outcome(struct msg **msg, os0_t sid,
         const char *imsi, const char *apn, uint32_t cc_request_type,
         uint32_t cc_request_number, const ocs_db_gy_outcome_t *o,
@@ -276,6 +327,13 @@ static int ocs_gy_send_cca_outcome(struct msg **msg, os0_t sid,
             const ocs_db_gy_group_t *g = &o->groups[i];
             struct avp *mscc = NULL;
             struct avp *rc = NULL;
+            int64_t grant;
+            int final_unit;
+            int final_unit_action;
+
+            ocs_gy_effective_grant(o, g, sid, apn, cc_request_type,
+                    cc_request_number, &grant, &final_unit,
+                    &final_unit_action);
 
             CHECK_FCT(fd_msg_avp_new(ogs_diam_gy_multiple_services_cc, 0,
                     &mscc));
@@ -297,14 +355,14 @@ static int ocs_gy_send_cca_outcome(struct msg **msg, os0_t sid,
                 CHECK_FCT(fd_msg_avp_add(mscc, MSG_BRW_LAST_CHILD, si));
             }
 
-            if (g->granted_octets > 0) {
+            if (grant > 0) {
                 struct avp *gsu = NULL;
                 struct avp *oct = NULL;
 
                 CHECK_FCT(fd_msg_avp_new(Granted_Service_Unit, 0, &gsu));
                 CHECK_FCT(fd_msg_avp_new(ogs_diam_gy_cc_total_octets, 0,
                         &oct));
-                val.u64 = (uint64_t)g->granted_octets;
+                val.u64 = (uint64_t)grant;
                 CHECK_FCT(fd_msg_avp_setvalue(oct, &val));
                 CHECK_FCT(fd_msg_avp_add(gsu, MSG_BRW_LAST_CHILD, oct));
                 CHECK_FCT(fd_msg_avp_add(mscc, MSG_BRW_LAST_CHILD, gsu));
@@ -319,9 +377,9 @@ static int ocs_gy_send_cca_outcome(struct msg **msg, os0_t sid,
                 CHECK_FCT(fd_msg_avp_add(mscc, MSG_BRW_LAST_CHILD, vt));
             }
 
-            if (g->final_unit) {
+            if (final_unit) {
                 CHECK_FCT(ocs_gy_add_final_unit_indication(mscc,
-                        g->final_unit_action));
+                        final_unit_action));
             }
 
             if (ogs_diam_result_code) {
@@ -342,15 +400,23 @@ static int ocs_gy_send_cca_outcome(struct msg **msg, os0_t sid,
 
     for (i = 0; i < o->group_count; i++) {
         const ocs_db_gy_group_t *g = &o->groups[i];
+        int64_t grant;
+        int final_unit;
+        int final_unit_action;
+
+        ocs_gy_effective_grant(o, g, sid, apn, cc_request_type,
+                cc_request_number, &grant, &final_unit,
+                &final_unit_action);
 
         ogs_info("[ocs] CCA multi imsi=%s session=%s type=%u order=%d "
-                 "rg=%u si=%u rule=%s granted=%lld result=%u final_unit=%d",
+                 "rg=%u si=%u rule=%s granted=%lld stored=%lld result=%u "
+                 "final_unit=%d",
                 imsi && imsi[0] ? imsi : "unknown",
                 sid ? (char *)sid : "unknown", cc_request_type, i,
                 g->rating_group, g->service_identifier,
                 g->rule_id[0] ? g->rule_id : "-",
-                (long long)g->granted_octets, g->result_code,
-                g->final_unit);
+                (long long)grant, (long long)g->granted_octets,
+                g->result_code, final_unit);
     }
 
     CHECK_FCT(fd_msg_send(msg, NULL, NULL));

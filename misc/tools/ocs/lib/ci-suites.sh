@@ -60,6 +60,7 @@ CI_FULL_SUITES=(
     multi-service-crash-recovery
     ro-crash-recovery
     ro-marker-lifecycle
+    ro-archive-boundary
     sms-crash-smoke
     sms-crash-recovery
     multi-service-usage
@@ -103,6 +104,7 @@ ci_suite_title() {
         multi-service-crash-recovery) echo "Multi-service daemon crash recovery across boundaries" ;;
         ro-crash-recovery)      echo "Ro voice debit/swap/usage daemon crash recovery" ;;
         ro-marker-lifecycle)    echo "Ro voice marker retirement and replay lifecycle" ;;
+        ro-archive-boundary)    echo "Ro archive-before-unset interruption and replay" ;;
         sms-crash-smoke)        echo "SMS EVENT daemon crash smoke" ;;
         sms-crash-recovery)     echo "SMS EVENT daemon crash recovery across boundaries" ;;
         quarantine-update)      echo "Quarantined Gy UPDATE settlement recovery" ;;
@@ -231,6 +233,11 @@ ci_suite_run() {
             OCS_TEST_DIAMETER_PEER=1 \
                 ./misc/tools/ocs/run-recon-isolated.sh \
                 misc/tools/ocs/test-ro-marker-lifecycle.sh ;;
+        ro-archive-boundary)
+            OCS_TEST_DIAMETER_PEER=1 OCS_TEST_FAULT_POINT=after-ro-archive \
+                OCS_TEST_FAULT_ACTION=crash OCS_TEST_FAULT_SKIP=1 \
+                ./misc/tools/ocs/run-recon-isolated.sh \
+                misc/tools/ocs/test-ro-archive-boundary.sh ;;
         sms-crash-smoke)
             OCS_SMS_CRASH_CASES="after-sms-usage" \
                 ./misc/tools/ocs/test-sms-crash-matrix.sh ;;

@@ -83,6 +83,15 @@ start_daemon() {
     done
     return 1
 }
+peer_u_field() {
+    printf '%s\n' "$PEER_OUT" | awk -v f="$1" '
+        $1=="RESULT" && $2=="U" {
+            for (i=1;i<=NF;i++) if ($i ~ ("^" f "=")) {
+                sub(f "=", "", $i); print $i
+            }
+        }'
+}
+
 peer_run() { # name expect [args...]
     local name="$1" expect="$2"
     shift 2
@@ -174,6 +183,10 @@ m "
 wait "$PEER_PID"
 PEER_RC=$?
 eq "$PEER_RC" "0" "quarantined UPDATE was answered"
+eq "$(awk '$1=="RESULT" && $2=="U" {for(i=1;i<=NF;i++) if ($i ~ /^granted=/) {sub("granted=","",$i); print $i}}' "$WORK/quarantine-update-peer.log")" \
+    "0" "quarantined UPDATE advertises no usable grant"
+eq "$(awk '$1=="RESULT" && $2=="U" {for(i=1;i<=NF;i++) if ($i ~ /^gsu=/) {sub("gsu=","",$i); print $i}}' "$WORK/quarantine-update-peer.log")" \
+    "0" "quarantined UPDATE emits no GSU"
 
 eq "$(m "var b=db.ocs_balances.findOne({imsi:'$IMSI'}); print(b.data_used+' '+b.data_reserved);")" \
     "500 2000" "both settlements and the new grants are durable"
@@ -191,6 +204,7 @@ start_daemon && pass "daemon restarted on the same database" \
 
 peer_run legacy-retry 5012 --skip-initial --skip-terminate --update-used 0 \
     --mscc-u 1001:1:1000:200 --mscc-u 1002:1:1000:300 --start-number 1
+eq "$(peer_u_field gsu)" "0" "legacy retry emits no GSU"
 eq "$(m "var b=db.ocs_balances.findOne({imsi:'$IMSI'}); print(b.data_used.toString());")" \
     "500" "retry under legacy did not debit again"
 eq "$(m "print(db.ocs_usage_records.countDocuments({session_id:'$SID'}))")" \
@@ -214,6 +228,7 @@ eq "$(m "var s=db.ocs_sessions.findOne({session_id:'$SID'}); print(s.state);")" 
 
 peer_run closed-retry 5012 --skip-initial --skip-terminate --update-used 0 \
     --mscc-u 1001:1:1000:200 --mscc-u 1002:1:1000:300 --start-number 1
+eq "$(peer_u_field gsu)" "0" "closed-session retry emits no GSU"
 eq "$(m "var b=db.ocs_balances.findOne({imsi:'$IMSI'}); print(b.data_used+' '+b.data_reserved);")" \
     "500 0" "closed-session retry debited and reserved nothing"
 eq "$(m "print(db.ocs_reservations.countDocuments({session_id:'$SID',state:'active'}))")" \
@@ -229,6 +244,8 @@ m "
 
 peer_run restored 2001 --skip-initial --skip-terminate --update-used 0 \
     --mscc-u 1001:1:1000:200 --mscc-u 1002:1:1000:300 --start-number 1
+eq "$(peer_u_field granted)" "0" "restored closed-session UPDATE advertises no grant"
+eq "$(peer_u_field gsu)" "0" "restored closed-session UPDATE emits no GSU"
 eq "$(m "var b=db.ocs_balances.findOne({imsi:'$IMSI'}); print(b.data_used+' '+b.data_reserved);")" \
     "500 0" "recovery completed the evidence without a second debit or grant"
 eq "$(m "print(db.ocs_usage_records.countDocuments({session_id:'$SID'}))")" \
@@ -242,6 +259,8 @@ eq "$(m "var s=db.ocs_sessions.findOne({session_id:'$SID'}); print(s.state);")" 
 
 peer_run replay 2001 --skip-initial --skip-terminate --update-used 0 \
     --mscc-u 1001:1:1000:200 --mscc-u 1002:1:1000:300 --start-number 1
+eq "$(peer_u_field granted)" "0" "replay after recovery advertises no grant"
+eq "$(peer_u_field gsu)" "0" "replay after recovery emits no GSU"
 eq "$(m "print(db.ocs_usage_records.countDocuments({session_id:'$SID'}))")" \
     "3" "replay added no Usage row"
 eq "$(m "var b=db.ocs_balances.findOne({imsi:'$IMSI'}); print(b.data_used+' '+b.data_reserved);")" \

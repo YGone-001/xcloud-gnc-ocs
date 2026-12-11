@@ -57,6 +57,15 @@ peer_run() { # name sid [args...]
     [ "$PEER_RC" = "0" ] && pass "$name: peer completed" \
         || fail "$name: peer exit $PEER_RC"
 }
+peer_u_field() {
+    printf '%s\n' "$PEER_OUT" | awk -v f="$1" '
+        $1=="RESULT" && $2=="U" {
+            for (i=1;i<=NF;i++) if ($i ~ ("^" f "=")) {
+                sub(f "=", "", $i); print $i
+            }
+        }'
+}
+
 peer_expect_fail() {
     local name="$1" sid="$2"
     shift 2
@@ -143,6 +152,7 @@ eq "$(balance_line)" "40 0 3560" "replay after retirement changed no balance"
 eq "$(marker_count)" "0" "replay after retirement created no marker"
 eq "$(archive_count)" "2" "replay after retirement did not duplicate history"
 eq "$(usage_count)" "2" "replay after retirement added no Usage row"
+eq "$(peer_u_field granted)" "0" "closed-session replay advertises no usable grant"
 
 # The same operation identity with a different payload is not a replay.
 peer_expect_fail conflict "$SID" --skip-initial --skip-terminate \
@@ -156,6 +166,7 @@ peer_run replay-again "$SID" --skip-initial --skip-terminate \
     --update-used 30 --start-number 1
 eq "$(archive_count)" "2" "repeated replay left the archive unchanged"
 eq "$(marker_count)" "0" "repeated replay left the balance clean"
+eq "$(peer_u_field granted)" "0" "repeated replay advertises no usable grant"
 
 # Sustained charging must not grow the balance document.
 SIZE_BEFORE_STRESS="$(bson_size)"

@@ -61,10 +61,10 @@ qualification milestones. It runs the complete matrix: the Fast subset plus
 `tariff-selection`, `gy-service-identity`, `gy-multi-exec`, `gy-fence-capacity`,
 `gy-fence-retirement`, `diameter-gy`, `reconciliation-suites`, `session-cleanup-crash`,
 `multi-service-crash-recovery`, `ro-crash-recovery`, `ro-marker-lifecycle`,
-`sms-crash-smoke`, `sms-crash-recovery`, `multi-service-usage`, `usage-schema-compat`,
-`usage-index-migration`, `quarantine-recovery`, `quarantine-update`.
+`ro-archive-boundary`, `sms-crash-smoke`, `sms-crash-recovery`, `multi-service-usage`,
+`usage-schema-compat`, `usage-index-migration`, `quarantine-recovery`, `quarantine-update`.
 
-The registry currently holds 19 Fast and 37 Full entries. Multi-service financial suites
+The registry currently holds 19 Fast and 38 Full entries. Multi-service financial suites
 (`gy-multi-exec`, `diameter-gy`, `multi-service-*`) run with `OCS_TEST_USAGE_SCHEMA=service`;
 the compatibility suite deliberately runs `none`, `legacy`, `both`, `partial`, `wrong_order`
 and `extra_unique` to prove the fail-closed policy.

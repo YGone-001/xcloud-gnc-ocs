@@ -2097,7 +2097,24 @@ int ocs_ro_handle_ccr(struct msg **msg, struct avp *avp,
                 stored_granted = 0;
             if (stored_granted > UINT32_MAX)
                 stored_granted = UINT32_MAX;
-            granted_seconds = (uint32_t)stored_granted;
+            /*
+             * Replay the original grant only while it is still the session's
+             * current reservation. A closed session, or an older UPDATE
+             * superseded by a newer one, must not advertise stale usable
+             * CC-Time; answer grant 0 and let the FUI block terminate.
+             */
+            {
+                ocs_db_session_t dup_sess;
+                int replay_grant_ok = 0;
+
+                if (ocs_db_find_ro_session(sid ? (char *)sid : "",
+                            &dup_sess) == OGS_OK &&
+                    strcmp(dup_sess.state, "active") == 0 &&
+                    (int64_t)dup_sess.current_reservation == stored_granted)
+                    replay_grant_ok = 1;
+                granted_seconds = replay_grant_ok ?
+                        (uint32_t)stored_granted : 0;
+            }
             if (ocs_db_ro_voice_retire_op(imsi, dup_op_id) != OGS_OK)
                 ogs_warn("[ocs] Ro CCR-U replay marker retirement failed "
                          "imsi=%s op=%s", imsi, dup_op_id);

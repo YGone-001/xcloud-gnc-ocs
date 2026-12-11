@@ -3235,6 +3235,10 @@ int ocs_db_ro_voice_retire_op(const char *imsi, const char *op_id)
     bson_destroy(update);
     bson_destroy(query);
 
+    /* The archive is durable; a crash here must leave the hot markers for a
+     * retry to remove, never remove them without the archive. */
+    ocs_db_test_point("after-ro-archive");
+
     query = BCON_NEW("imsi", BCON_UTF8(imsi));
     update = bson_new();
     bson_append_document_begin(update, "$unset", -1, &child);
