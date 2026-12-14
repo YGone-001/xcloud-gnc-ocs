@@ -51,6 +51,7 @@
 #include "session-lifecycle.h"
 #include "repair-engine.h"
 #include "repair-review.h"
+#include "chf-context.h"
 
 #ifdef ENABLE_LIC
 #include <lic_access/LicenseAccessInterface.h>
@@ -260,6 +261,14 @@ int ocs_initialize(void)
     rv = ocs_context_parse_config();
     if (rv != OGS_OK) return rv;
 
+    /*
+     * CHF configuration is parsed before the database opens so a malformed
+     * listener cannot reach the first charging request. The listener itself
+     * starts only after startup recovery has completed.
+     */
+    rv = ocs_chf_parse_config();
+    if (rv != OGS_OK) return rv;
+
     rv = ocs_acquire_instance_lock();
     if (rv != OGS_OK) return rv;
 
@@ -331,6 +340,7 @@ int ocs_initialize(void)
     ogs_metrics_register_custom_ep_conn(ocs_dump_tariff_info, "/tariff-info");
     ogs_metrics_register_custom_ep_conn(ocs_dump_tariff_check, "/tariff-check");
     ogs_metrics_register_custom_ep_conn(ocs_dump_repair_review, "/repair-review");
+    ogs_metrics_register_custom_ep_conn(ocs_dump_chf_info, "/chf-info");
 
 
     /* Session lifecycle: init config and register endpoint */
@@ -340,6 +350,13 @@ int ocs_initialize(void)
     ocs_recon_scanner_init();
     ogs_metrics_register_custom_ep_conn(
             ocs_dump_session_lifecycle_info, "/session-lifecycle-info");
+
+    /*
+     * Start the CHF SBI listener only after startup allocation recovery, so no
+     * SBI request can race the recovery sweep. Disabled CHF is a no-op.
+     */
+    rv = ocs_chf_init();
+    if (rv != OGS_OK) return rv;
 
     rv = ocs_fd_init();
     if (rv != OGS_OK) return rv;
@@ -393,6 +410,7 @@ void ocs_terminate(void)
     ogs_thread_destroy(thread);
 
     ocs_fd_final();
+    ocs_chf_final();
     ogs_metrics_context_close(ogs_metrics_self());
     ocs_db_final();
     ogs_dbi_final();

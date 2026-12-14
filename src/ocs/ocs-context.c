@@ -116,7 +116,10 @@ int ocs_context_parse_config(void)
             while (ogs_yaml_iter_next(&ocs_iter)) {
                 const char *ocs_key = ogs_yaml_iter_key(&ocs_iter);
                 ogs_assert(ocs_key);
-                if (!strcmp(ocs_key, "freeDiameter")) {
+                if (!strcmp(ocs_key, "chf")) {
+                    /* parsed by ocs_chf_parse_config() */
+                    continue;
+                } else if (!strcmp(ocs_key, "freeDiameter")) {
                     yaml_node_t *node =
                         yaml_document_get_node(document, ocs_iter.pair->value);
                     ogs_assert(node);

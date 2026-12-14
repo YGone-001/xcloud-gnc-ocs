@@ -84,6 +84,7 @@ MONGO_START=""
 MONGO_PORT=0
 HTTP_PORT=0
 FD_PORT=0
+CHF_PORT=0
 CLEANED=0
 
 proc_start() {
@@ -279,6 +280,17 @@ for attempt in $(seq 1 60); do
     candidate=$((5000 + attempt))
     free_port "$candidate" && { FD_PORT=$candidate; break; }
 done
+if [ "${OCS_TEST_CHF:-0}" = "1" ]; then
+    for attempt in $(seq 1 60); do
+        candidate=$((7800 + attempt))
+        [ "$candidate" != "$HTTP_PORT" ] || continue
+        free_port "$candidate" && { CHF_PORT=$candidate; break; }
+    done
+    if [ "$CHF_PORT" = "0" ]; then
+        echo "ABORT: could not allocate a private CHF SBI port" >&2
+        exit 2
+    fi
+fi
 if [ "$HTTP_PORT" = "0" ] || [ "$FD_PORT" = "0" ]; then
     echo "ABORT: could not allocate private listener ports" >&2
     exit 2
@@ -372,6 +384,25 @@ LCEOF
 )"
 fi
 
+if [ "${OCS_TEST_CHF:-0}" = "1" ]; then
+    CHF_BLOCK="$(cat <<CHFEOF
+  chf:
+    enabled: true
+    max_request_bytes: 65536
+    max_services: 8
+    consumer_allowlist: []
+    sbi:
+      server:
+        - address: 127.0.0.1
+          port: $CHF_PORT
+          scheme: http
+CHFEOF
+)"
+else
+    # Explicitly absent: the listener must not exist in other suites.
+    CHF_BLOCK=""
+fi
+
 cat > "$WORK/ocs.yaml" <<EOF
 db_uri: $URI
 logger:
@@ -384,6 +415,7 @@ global:
 ocs:
   freeDiameter: $WORK/ocs.conf
 ${LIFECYCLE_BLOCK}
+${CHF_BLOCK}
   metrics:
     server:
       - address: 127.0.0.1
@@ -619,6 +651,12 @@ if ! wait_listener "$OCSD_PID" "$FD_PORT"; then
     echo "ABORT: ocsd does not own the Diameter port $FD_PORT" >&2
     exit 3
 fi
+if [ "${OCS_TEST_CHF:-0}" = "1" ]; then
+    if ! wait_listener "$OCSD_PID" "$CHF_PORT"; then
+        echo "ABORT: ocsd does not own the CHF SBI port $CHF_PORT" >&2
+        exit 3
+    fi
+fi
 if [ -n "${OCS_TEST_FAULT_POINT:-}" ]; then
     if ! grep -q '\[ocs-fault\] armed' "$WORK/ocsd.out"; then
         echo "ABORT: the daemon refused the requested failpoint" >&2
@@ -704,6 +742,10 @@ export OCS_TEST_ISOLATION_MANIFEST="$MANIFEST"
 export OCS_TEST_ISOLATION_CONFIRMED="$RUN_ID"
 export OCS_TEST_WORKDIR="$WORK"
 export OCS_TEST_DIAMETER_MODE="$PEER_MODE"
+if [ "$CHF_PORT" != "0" ]; then
+    export OCS_TEST_CHF_URL="http://127.0.0.1:$CHF_PORT"
+    export OCS_TEST_CHF_PORT="$CHF_PORT"
+fi
 if [ "$PEER_MODE" = "1" ]; then
     test -f "$WORK/peer.conf" || { echo "ABORT: peer.conf missing" >&2; exit 3; }
     export OCS_TEST_DIAMETER_PEER_CONF="$WORK/peer.conf"
@@ -718,6 +760,11 @@ fi
 echo "isolated run:    $RUN_ID"
 echo "isolated mongod: pid=$MONGO_PID port=$MONGO_PORT db=$TEST_DB"
 echo "isolated ocsd:   pid=$OCSD_PID http=127.0.0.1:$HTTP_PORT diameter=$IDENTITY:127.0.0.1:$FD_PORT"
+if [ "$CHF_PORT" != "0" ]; then
+    echo "chf sbi mode:    enabled http2=127.0.0.1:$CHF_PORT"
+else
+    echo "chf sbi mode:    disabled"
+fi
 if [ "$PEER_MODE" = "1" ]; then
     echo "test peer mode:  enabled id=$PEER_ID port=127.0.0.1:$PEER_PORT"
 else

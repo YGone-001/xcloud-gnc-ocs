@@ -43,6 +43,7 @@ crash-smoke additions, which add roughly 100–110 s.
 | `session-admission-race` | cleanup cannot claim a session with an outstanding durable admission (18 s) |
 | `multi-service-crash-smoke` | two multi-service durable boundaries (initial grant, update settlement) (~80 s) |
 | `sms-crash-smoke` | one real CCR-E crash boundary with ledger recovery and replay (~60 s) |
+| `chf-foundation` | real HTTP/2 Nchf Create/Update/Release, replay, conflict, sequence and validation (~25 s) |
 
 A Fast failure blocks deployment of that candidate.
 
@@ -62,9 +63,10 @@ qualification milestones. It runs the complete matrix: the Fast subset plus
 `gy-fence-retirement`, `diameter-gy`, `reconciliation-suites`, `session-cleanup-crash`,
 `multi-service-crash-recovery`, `ro-crash-recovery`, `ro-marker-lifecycle`,
 `ro-archive-boundary`, `sms-crash-smoke`, `sms-crash-recovery`, `multi-service-usage`,
-`usage-schema-compat`, `usage-index-migration`, `quarantine-recovery`, `quarantine-update`.
+`usage-schema-compat`, `usage-index-migration`, `quarantine-recovery`, `quarantine-update`,
+`chf-foundation`, `chf-disabled`, `chf-crash-recovery`.
 
-The registry currently holds 19 Fast and 38 Full entries. Multi-service financial suites
+The registry currently holds 20 Fast and 41 Full entries. Multi-service financial suites
 (`gy-multi-exec`, `diameter-gy`, `multi-service-*`) run with `OCS_TEST_USAGE_SCHEMA=service`;
 the compatibility suite deliberately runs `none`, `legacy`, `both`, `partial`, `wrong_order`
 and `extra_unique` to prove the fail-closed policy.
@@ -191,6 +193,9 @@ is not PASS, and a Fast pass is not a Full pass.
 | Session closure race with CCR-U | `session-closure-race` | yes | yes | yes |
 | Diameter Gy integration | `diameter-gy` | no | yes | yes |
 | reconciliation + repair (9 scripts) | `reconciliation-suites` | no | yes | yes |
+| Nchf SBI foundation | `chf-foundation` | yes | yes | yes |
+| CHF disabled default | `chf-disabled` | no | yes | yes |
+| Nchf Create crash recovery | `chf-crash-recovery` | no | yes | yes |
 
 ## 9. Measured performance
 
@@ -233,4 +238,3 @@ a fresh daemon recovers on the same database, the retransmitted request is answe
 one debit, one reservation per grant, one committed allocation intent, one usage record per request
 and a balance invariant. The closure race asserts a concurrent CCR-U is refused and no quota is
 stranded on the closed session.
-

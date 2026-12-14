@@ -428,6 +428,55 @@ scope:
 
 ---
 
+### ocs.chf
+
+Nchf 汇聚计费 SBI 监听器。默认关闭；关闭时不创建 SBI context，也不监听任何端口。
+只有显式配置并完成隔离资格后才应对外开放。
+
+```yaml
+ocs:
+  chf:
+    enabled: true
+    max_request_bytes: 65536
+    max_services: 8
+    consumer_allowlist: []
+    sbi:
+      server:
+        - address: 127.0.0.1
+          port: 7777
+          scheme: http
+    nrf:
+      enabled: false
+      uri: http://127.0.0.1:7777
+      heartbeat: 10
+```
+
+| 字段 | 类型 | 默认值 | 说明 |
+|------|------|--------|------|
+| `enabled` | bool | `false` | 是否启动 Nchf SBI 监听器 |
+| `max_request_bytes` | int | `65536` | ChargingDataRequest 最大字节数，范围 1024–16 MiB，超限返回 413 |
+| `max_services` | int | `8` | 单请求最大 Rating-Group 数，范围 1–8 |
+| `nf_instance_id` | string | 派生 | NF 实例标识；省略时按主机名/配置路径/数据库 URI 派生稳定 UUID |
+| `consumer_allowlist` | list | `[]` | 允许的 NF consumer 实例 id；空表示接受任何带 `nFName` 的请求 |
+| `sbi.server` | list | 无 | 复用标准 SBI server 配置（address/port/scheme/advertise/TLS） |
+| `nrf.enabled` | bool | `false` | 预留：NRF 注册尚未启动，见 OCS-CHF-NRF.md |
+| `nrf.uri` | string | 无 | NRF 地址（预留） |
+| `nrf.heartbeat` | int | `10` | 心跳间隔秒（预留） |
+
+实现路径：`POST /nchf-convergedcharging/v3/chargingdata`（Create）、
+`POST .../chargingdata/{ChargingDataRef}`（Update）、
+`POST .../chargingdata/{ChargingDataRef}/release`（Release）。
+只支持 PDU 会话数据计费的 volume 单位；时间/业务单位、SMS/IMS Nchf、通知、
+oneTimeEvent 尚未实现。
+
+`/chf-info` 只读端点返回启用状态、监听地址、限额、计数器与准备好的 NF profile，
+不提供任何财务变更操作。
+
+**安全边界**：OCS 不实现 OAuth2/mTLS 客户端认证；监听器默认应只绑定 loopback 或
+受信 SCP/TLS 边界，任何对外暴露都需要部署层认证。
+
+---
+
 ### ocs.metrics
 
 ```yaml

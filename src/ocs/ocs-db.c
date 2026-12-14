@@ -6113,6 +6113,58 @@ ocs_db_outcome_rc_t ocs_db_gy_outcome_load(const char *request_id,
     return found ? OCS_DB_OUTCOME_EXISTS : OCS_DB_OUTCOME_OK;
 }
 
+/*
+ * Highest invocation sequence already recorded for a charging session.
+ * CHF Update/Release use it to reject a stale invocation that would otherwise
+ * settle the reservation created by a newer request.
+ */
+int ocs_db_gy_outcome_max_number(const char *session_id, uint32_t *max_number)
+{
+    bson_t *query = NULL;
+    bson_t *opts = NULL;
+    mongoc_cursor_t *cursor = NULL;
+    const bson_t *doc = NULL;
+    bson_error_t error;
+    int result = OGS_OK;
+
+    if (!db_state.initialized || !session_id || !max_number)
+        return OGS_ERROR;
+
+    *max_number = 0;
+    query = BCON_NEW("session_id", BCON_UTF8(session_id));
+    opts = BCON_NEW(
+            "sort", "{", "cc_request_number", BCON_INT32(-1), "}",
+            "limit", BCON_INT64(1),
+            "projection", "{", "cc_request_number", BCON_INT32(1), "}");
+
+    ogs_thread_mutex_lock(&ocs_self()->db_lock);
+    cursor = mongoc_collection_find_with_opts(
+            (mongoc_collection_t *)db_state.collection.outcome,
+            query, opts, NULL);
+    if (mongoc_cursor_next(cursor, &doc)) {
+        bson_iter_t it;
+
+        if (bson_iter_init_find(&it, doc, "cc_request_number")) {
+            int64_t value = bson_iter_as_int64(&it);
+
+            if (value < 0 || value > (int64_t)UINT32_MAX)
+                result = OGS_ERROR;
+            else
+                *max_number = (uint32_t)value;
+        }
+    }
+    if (mongoc_cursor_error(cursor, &error)) {
+        ogs_error("[ocs] outcome sequence read failed: %s", error.message);
+        result = OGS_ERROR;
+    }
+    mongoc_cursor_destroy(cursor);
+    bson_destroy(query);
+    bson_destroy(opts);
+    ogs_thread_mutex_unlock(&ocs_self()->db_lock);
+
+    return result;
+}
+
 int ocs_db_gy_outcome_store_group(const char *request_id, int index,
         const ocs_db_gy_group_t *group)
 {

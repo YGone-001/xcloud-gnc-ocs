@@ -1,0 +1,296 @@
+# OCS Converged Charging (CHF) Architecture
+
+Status: initial SBI foundation implemented and isolated-tested; not exposed to
+the live core network. Local working evidence is kept under `reports/` and is
+not committed.
+
+## 1. Scope and position
+
+The OCS is a single-process, single-writer charging system. This document
+defines how a 5G CHF service-based interface (Nchf) is added **without** a second
+financial authority:
+
+```text
+EPC PGW-C / SMF            IMS charging producer           5GC SMF
+     |  Diameter Gy              |  Diameter Ro                  |  Nchf
+     v                           v                               v
+  Gy adapter                 Ro adapter                    CHF SBI adapter
+     \___________________________|_______________________________/
+                                 |
+                    Unified Charging Contract
+                    (service identity, units, request identity)
+                                 |
+                    Unified Financial Authority
+       Rating / Tariff / Balance / Reservation / Usage / Settlement
+                 Recovery / Replay / Reconciliation
+                                 |
+                      Existing MongoDB persistence
+```
+
+* One MongoDB database, one `ocsd` process, one authoritative writer. The
+  existing instance lock and database writer lock stay in force.
+* Protocol adapters are independent at the wire level. They do not own balances
+  and must not implement a second mutation engine.
+* CHF is disabled unless explicitly configured. The default `ocs.yaml` keeps
+  the listener absent, so existing Gy/Ro deployments are unchanged.
+
+## 2. Standards baseline
+
+| Item | Value | Evidence |
+|---|---|---|
+| API specification | 3GPP TS 32.291 V17.45.0 | `lib/sbi/support/r17-20260316-openapitools-7.20.0/standard/TS32291_Nchf_ConvergedCharging.yaml` |
+| OpenAPI document version | 3.1.12 | same file, `info.version` |
+| Service API version in URI | `v3` | `servers[0].url = {apiRoot}/nchf-convergedcharging/v3` |
+| Release baseline | Release 17 | the vendored OpenAPI set is the R17 set |
+| HTTP transport | HTTP/2 (SBI), JSON | TS 29.500 / TS 29.501 |
+| Architecture references | TS 32.240, TS 32.255, TS 32.290, TS 32.299, TS 23.501, TS 23.502, TS 29.244, TS 33.501 | design references, not implemented in full |
+
+The R17/v3 documents were selected because they are the authoritative set
+already vendored in this repository. The deployed 5GC network **does not
+implement an Nchf client** (section 7), so this selection is a foundation
+baseline, not a claim of live interoperability with the deployed SMF.
+
+Not implemented in this iteration: Nchf notifications, one-time events,
+SMS/IMS charging over Nchf, online/offline indicators other than the data
+session path, and OAuth2. See section 10.
+
+## 3. Protocol-neutral charging identity
+
+File: `src/ocs/chf-identity.c`.
+
+The identity is a length-delimited canonical string (`name=<length>:<value>|`)
+hashed with SHA-256. Length prefixes make an absent optional field
+distinguishable from an empty one, and field ordering is fixed.
+
+Fields: protocol namespace (`nchf-convergedcharging/v3`), operation
+(create/update/release), SUPI, NF consumer instance id, node functionality, PDU
+session id, charging id, DNN, S-NSSAI (presence, SST, SD), invocation sequence
+number, and — for Create only — the invocation timestamp.
+
+Rules:
+
+1. **No namespace collision.** Every persisted CHF session id is
+   `chf-<32 hex>`. A Gy Session-Id and an Nchf ChargingDataRef with identical
+   characters cannot address the same session, reservation, outcome or usage
+   row.
+2. **ChargingDataRef is not a Session-Id.** The reference identifies the
+   charging data resource; it is derived from Create identity and is returned in
+   the `Location` header. REQUEST identity inside the engine is
+   `sha256(imsi|session_id|cc_request_type|cc_request_number)` with the
+   namespaced `session_id`.
+3. **DNN is not APN by assumption.** The CHF adapter maps the request DNN into
+   the tariff lookup key because the current tariff model is APN-based. This is
+   an explicit adapter mapping, not an assertion that the two identifiers are
+   universally interchangeable. A future 5G-native tariff dimension needs its
+   own rule model.
+4. **Create reference excludes per-unit values.** A retransmission of the same
+   Create body returns the same resource and replays the committed response. A
+   changed body with the same Create identity is a payload conflict, not a new
+   session.
+5. **Integer widths.** Rating groups are `uint32`; volumes are `uint64` and are
+   converted to the persisted `int64` only after a range check. JSON numbers are
+   parsed through cJSON doubles, so values above 2^53-1 are rejected as
+   `VOLUME_EXCEEDS_PERSISTED_RANGE` instead of being rounded. Accepted volumes
+   are exact integers.
+
+## 4. Shared account and quota contract
+
+CHF and Gy operate on the same documents:
+
+| Concern | Collection | Owner |
+|---|---|---|
+| Subscriber and plan | `ocs_subscribers`, `ocs_tariff_plans` | shared |
+| Balance | `ocs_balances` | shared |
+| Session | `ocs_sessions` (`session_id = chf-...` for Nchf) | shared |
+| Reservation | `ocs_reservations` | shared |
+| Usage | `ocs_usage_records` (service-aware unique key) | shared |
+| Durable request outcome | `ocs_gy_request_outcomes` | shared |
+| Allocation intent | `ocs_gy_allocations` | shared |
+
+The invariant `total = used + reserved + available` is maintained by the same
+conditional updates for every adapter. There is no shadow CHF balance and no
+synchronisation step.
+
+Concurrent Gy and Nchf requests compete for the same `data_available` through
+the existing admission fence (see section 6). A granted unit always corresponds
+to a durable reservation; the CHF response never advertises quota that was not
+reserved.
+
+## 5. Financial authority reuse
+
+The adapter calls the existing service-level execution path instead of
+duplicating rating, balance or reservation logic:
+
+| Existing function | Use from CHF |
+|---|---|
+| `ocs_db_select_tariff_rule` | unchanged, inside `ocs_gy_execute_multi` |
+| `ocs_gy_execute_multi` | executes settle/grant per service with namespaced session id |
+| `ocs_gy_request_fingerprint` | payload conflict detection |
+| `ocs_db_gy_outcome_*` | durable whole-request outcome, replay and resume |
+| `ocs_db_reserve_quota_service` | allocation intent, admission, balance CAS |
+| `ocs_db_settle_remaining_session_reservations` | Release settles every remaining service |
+| `ocs_db_close_reservations_by_session`, `ocs_db_close_session` | Release closes the session |
+| `ocs_db_claim_session_termination` | Release claims the session before settling |
+| `ocs_db_insert_usage_with_cca` | Usage evidence per service and request |
+
+`ocs_gy_execute_multi` is **not** exposed as a CHF API. The CHF adapter owns
+HTTP parsing, validation, resource semantics, status codes and the mapping to
+the service-level call. The engine receives only protocol-neutral service data
+(IMSI, namespaced session, DNN-as-APN, request type/number, rating groups,
+units).
+
+Mapping:
+
+| Nchf | Engine |
+|---|---|
+| Create | `cc_request_type = 1` |
+| Update | `cc_request_type = 2` |
+| Release | `cc_request_type = 3` + settle remaining + close |
+| `invocationSequenceNumber` | `cc_request_number` |
+| `multipleUnitUsage[].ratingGroup` | service rating group (present) |
+| `requestedUnit.totalVolume` | requested octets |
+| `usedUnitContainer[].totalVolume` | summed used octets |
+| `pduSessionInformation.dnnId` | tariff lookup APN |
+
+## 6. SBI foundation
+
+Files: `src/ocs/chf-context.c`, `src/ocs/chf-path.c`.
+
+* Transport: the project's existing SBI HTTP/2 server (nghttp2 backend in
+  `lib/sbi`). No new HTTP stack and no second event loop; the listener is
+  polled by the OCS main loop.
+* Listener: configured under `ocs.chf.sbi.server` and parsed by the shared
+  `ogs_sbi_context_parse_server_config()`, so address, port, advertise, TLS
+  key/cert and client verification use the same semantics as other NFs.
+* Enable/disable: `ocs.chf.enabled`. Disabled means no SBI context and no
+  listener; `/chf-info` reports `enabled=false`, `started=false`, `port=0`.
+* Routing: exactly three POST resources:
+  * `POST /nchf-convergedcharging/v3/chargingdata`
+  * `POST /nchf-convergedcharging/v3/chargingdata/{ChargingDataRef}`
+  * `POST /nchf-convergedcharging/v3/chargingdata/{ChargingDataRef}/release`
+* Limits: `max_request_bytes` (default 65536, hard maximum 16 MiB) and
+  `max_services` (default 8). A larger body is answered `413` before parsing;
+  a larger rating-group count is `400`.
+* Validation: JSON object, required invocation timestamp/sequence,
+  `subscriberIdentifier` in `imsi-<digits>` form, NF consumer identification,
+  PDU session charging information with DNN and PDU session id, at least one
+  `multipleUnitUsage` entry, unique rating groups, volume units only.
+* Errors use `application/problem+json` ProblemDetails with a stable `cause`.
+* Consumer boundary: the request must carry `nfConsumerIdentification.nFName`;
+  an optional `consumer_allowlist` restricts which NF instance ids may charge.
+  OAuth2 and mTLS client authentication are **not** implemented; a deployment
+  that exposes the listener beyond a trusted SCP/TLS boundary must terminate
+  authentication in front of OCS (TS 33.501 scope).
+
+### HTTP and financial semantics
+
+| Operation | Success | Body |
+|---|---|---|
+| Create | `201` + `Location` | `ChargingDataResponse` with per-unit result codes |
+| Update | `200` | `ChargingDataResponse` with per-unit result codes |
+| Release | `204` | none |
+
+HTTP status describes the operation; `multipleUnitInformation[].resultCode`
+carries the charging result (2001, 5012, ...). They are not mechanically
+converted into each other.
+
+* Create with no authorized rating group answers `403` and a
+  `ChargingDataResponse` body, because no charging session was created.
+* A released resource answers `410` for a new invocation; a retransmission of
+  the committed invocation still replays (`204` for Release, `200` for Update).
+* An unknown reference is `404`; a stale sequence number is `400`; a reused
+  identity with a different payload is `400`
+  (`REQUEST_IDENTITY_CONFLICT`).
+
+## 7. Durable financial recovery
+
+The CHF path inherits every applied Gy fence:
+
+1. Create/Update/Release are keyed by namespaced session + request type +
+   sequence number in `ocs_gy_request_outcomes`.
+2. A completed outcome is replayed without any financial work. A different
+   fingerprint under the same identity is refused.
+3. Update and Release admission rejects an invocation number that is not
+   strictly newer than the highest recorded invocation for the session, unless
+   it is an exact replay. This prevents an older Update from settling a newer
+   reservation.
+4. Release claims the session (`ocs_db_claim_session_termination`) before
+   settling remaining reservations, so a lifecycle cleanup cannot settle the
+   same reservation.
+5. Grants use the durable allocation intent, admission token and balance
+   receipt fences. A crash between steps is completed by recovery, never by
+   recomputing a delta.
+6. Usage rows use the service-aware unique identity. A schema that cannot
+   represent the request refuses the grant (no financial effect) or quarantines
+   the Usage as the existing engine specifies.
+
+Known boundary: standalone MongoDB has no multi-document transaction. The
+sequence is intent -> balance receipt -> reservation state; a crash is
+converged by recovery and reconciliation, not by pretending the two writes are
+atomic.
+
+## 8. NRF foundation
+
+CHF builds a stable NF instance identity (derived from host, configuration path
+and database URI when not configured) and an `nfProfile` document:
+
+* `nfType = CHF`, `nfStatus = REGISTERED`
+* `nfServices[0].serviceName = nchf-convergedcharging`
+* `apiVersionInUri = v3`, `apiFullVersion = 3.1.12`
+* scheme/address/port from the configured listener
+
+The profile is exposed read-only at `/chf-info` and is **not registered** with
+the live NRF. Registration, heartbeat, deregistration and recovery are
+deliberately prepared but not started, because changing live service discovery
+requires separate owner authorization. See `docs/ocs/OCS-CHF-NRF.md`.
+
+The deployed NRF accepts NF profiles generically: it requires
+`nfInstanceId`, `nfType` and `nfStatus`, and resolves service names through the
+OpenAPI enum that already contains `nchf-convergedcharging`. It does not
+implement a CHF-specific discovery path for an SMF that has no Nchf client.
+
+## 9. SMF, UPF and IMS evolution
+
+See `docs/ocs/OCS-CHF-SMF-INTEGRATION.md` for the audited evidence and the
+concrete plan. Summary:
+
+* The deployed SMF (xcloud 2.8.0, `R50V208-7-g50bbd5f5f`) has **no Nchf
+  charging client**. Its charging is Diameter Gy over PFCP URR volume/time
+  quotas.
+* The UPF implements URR accumulation and quota/threshold reporting.
+* Enabling Nchf requires an SMF charging-client implementation and an explicit
+  per-session path selection. Running Gy and Nchf concurrently for one PDU
+  session without an interworking contract is forbidden.
+* Existing IMS Ro charging and the P-CSCF N5 policy interface are separate
+  state machines; future IMS Nchf work belongs to an IMS charging function
+  (IMS-GWF/CTF) per TS 32.260/32.275, not to the P-CSCF N5 path.
+
+## 10. Explicit limitations
+
+* Only PDU-session data charging with volume units is implemented.
+* One `multipleUnitUsage` entry per rating group; duplicate rating groups are
+  rejected rather than merged.
+* No Nchf notifications, `oneTimeEvent`, SMS/IMS charging, or non-volume units.
+* No NRF registration (profile only).
+* No OAuth2/mTLS consumer authentication; NF identification plus allowlist.
+* JSON volume values are exact only up to 2^53-1 (documented and enforced).
+* No live 5G SA charging claim: the deployed SMF cannot call Nchf.
+* No application-level per-request timeout on the SBI listener; the shared
+  nghttp2 transport handles connection liveness, and a stalled client stream is
+  bounded only by the peer/connection. A request timeout is a next-step item.
+
+## 11. Qualification
+
+* `chf-foundation` (Fast and Full): real HTTP/2 requests against a disposable
+  ocsd and MongoDB, covering Create/Update/Release financial effects, replay,
+  payload conflict, stale sequence, released resource, validation, method,
+  media type, size limit, unknown subscriber and the balance invariant.
+* `chf-disabled` (Full): default deployment has no listener and no advertised
+  profile; existing administrative endpoints are unaffected.
+* `chf-crash-recovery` (Full): a real daemon crash at `after-service-grant`
+  during an HTTP/2 Create; the retransmission after restart resumes the stored
+  outcome, reserves exactly once and Release settles one 400-octet debit.
+* All pre-existing Gy/Ro/SMS suites remain in the registry unchanged.
+
+These are isolated, B-grade (isolated runtime) evidence. They are not a
+Diameter-to-Nchf interworking test and not a live 5G charging acceptance.

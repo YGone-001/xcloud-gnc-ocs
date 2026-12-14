@@ -76,6 +76,29 @@ ocs:
 #      initial_periodic_delay: 300
 #      blocked_backoff: 3600
 
+  # Converged charging (Nchf) SBI listener. Disabled by default: an
+  # enabled listener is a standardized financial entry point and must only be
+  # qualified before it is exposed. Path: /nchf-convergedcharging/v3.
+#  chf:
+#    enabled: false
+#    max_request_bytes: 65536
+#    max_services: 8
+#    # Optional NF instance id; a stable id is derived when omitted.
+#    # nf_instance_id: 00000000-0000-4000-8000-000000000000
+#    # Empty list = any NF consumer that identifies itself.
+#    consumer_allowlist: []
+#    sbi:
+#      server:
+#        - address: 127.0.0.1
+#          port: 7777
+#          scheme: http
+#    # NRF registration is prepared but not started; see
+#    # docs/ocs/OCS-CHF-NRF.md.
+#    nrf:
+#      enabled: false
+#      uri: http://127.0.0.1:7777
+#      heartbeat: 10
+
   metrics:
     server:
       - address: 127.0.0.17

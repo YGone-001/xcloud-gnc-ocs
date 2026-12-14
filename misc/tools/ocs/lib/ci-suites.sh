@@ -28,6 +28,7 @@ CI_FAST_SUITES=(
     multi-service-crash-smoke
     multi-service-usage
     sms-crash-smoke
+    chf-foundation
 )
 
 # Full CI is the complete matrix: the fast subset plus every remaining suite.
@@ -68,6 +69,9 @@ CI_FULL_SUITES=(
     usage-index-migration
     quarantine-recovery
     quarantine-update
+    chf-foundation
+    chf-disabled
+    chf-crash-recovery
     diameter-gy
     reconciliation-suites
 )
@@ -114,6 +118,9 @@ ci_suite_title() {
         quarantine-recovery)    echo "Quarantined Usage recovery and idempotent retransmission" ;;
         diameter-gy)            echo "Diameter Gy integration" ;;
         reconciliation-suites)  echo "Reconciliation and repair suites" ;;
+        chf-foundation)         echo "Nchf_ConvergedCharging SBI foundation (HTTP/2, financial outcome)" ;;
+        chf-disabled)           echo "CHF disabled default and existing runtime isolation" ;;
+        chf-crash-recovery)     echo "Nchf Create daemon crash, durable recovery and replay" ;;
         *) echo "$1" ;;
     esac
 }
@@ -249,6 +256,14 @@ ci_suite_run() {
                 OCS_TEST_FAULT_ACTION=hold \
                 ./misc/tools/ocs/run-recon-isolated.sh \
                 misc/tools/ocs/test-quarantine-update.sh ;;
+        chf-foundation)
+            ./misc/tools/ocs/test-chf-foundation.sh ;;
+        chf-disabled)
+            ./misc/tools/ocs/run-recon-isolated.sh misc/tools/ocs/test-chf-disabled.sh ;;
+        chf-crash-recovery)
+            OCS_TEST_CHF=1 OCS_TEST_FAULT_POINT=after-service-grant \
+                OCS_TEST_FAULT_ACTION=crash \
+                ./misc/tools/ocs/test-chf-crash-recovery.sh ;;
         reconciliation-suites)
             set -e
             for s in test-reconciliation.sh test-reconciliation-history.sh \

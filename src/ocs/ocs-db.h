@@ -361,6 +361,10 @@ int ocs_db_gy_outcome_store_group(const char *request_id, int index,
 int ocs_db_gy_outcome_finish(const char *request_id, uint32_t cca_result,
         int state);
 
+/* Highest recorded invocation sequence for a charging session. */
+int ocs_db_gy_outcome_max_number(const char *session_id,
+        uint32_t *max_number);
+
 /* Tariff rule selection status. NO_MATCH and AMBIGUOUS are not errors in the
  * database sense; callers must distinguish them from a failed lookup. */
 typedef enum {
