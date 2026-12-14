@@ -459,7 +459,9 @@ ocs:
 | `nf_instance_id` | string | 派生 | NF 实例标识；省略时按主机名/配置路径/数据库 URI 派生稳定 UUID |
 | `consumer_allowlist` | list | `[]` | 允许的 NF consumer 实例 id；空表示接受任何带 `nFName` 的请求 |
 | `sbi.server` | list | 无 | 复用标准 SBI server 配置（address/port/scheme/advertise/TLS） |
-| `nrf.enabled` | bool | `false` | 预留：NRF 注册尚未启动，见 OCS-CHF-NRF.md |
+| `nrf.enabled` | bool | `false` | 是否启用 NRF 注册生命周期，见 OCS-CHF-NRF.md |
+| `nrf.mode` | string | `auto` | `direct`（直连 NRF）/ `scp`（经 SCP）/ `auto`（配置 scp.uri 则走 SCP，否则直连） |
+| `nrf.scp.uri` | string | 无 | SCP 端点；scp/auto 模式使用，禁止在 direct 模式同时配置 |
 | `nrf.uri` | string | 无 | NRF 地址（预留） |
 | `nrf.heartbeat` | int | `10` | 心跳间隔秒（预留） |
 

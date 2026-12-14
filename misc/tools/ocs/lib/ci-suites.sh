@@ -73,6 +73,7 @@ CI_FULL_SUITES=(
     chf-disabled
     chf-crash-recovery
     chf-nrf
+    chf-scp
     diameter-gy
     reconciliation-suites
 )
@@ -123,6 +124,7 @@ ci_suite_title() {
         chf-disabled)           echo "CHF disabled default and existing runtime isolation" ;;
         chf-crash-recovery)     echo "Nchf Create daemon crash, durable recovery and replay" ;;
         chf-nrf)                echo "CHF NRF registration, heartbeat, recovery and deregistration" ;;
+        chf-scp)                echo "CHF SBI routing through SCP (NRF management and Nchf)" ;;
         *) echo "$1" ;;
     esac
 }
@@ -268,6 +270,8 @@ ci_suite_run() {
                 ./misc/tools/ocs/test-chf-crash-recovery.sh ;;
         chf-nrf)
             ./misc/tools/ocs/test-chf-nrf.sh ;;
+        chf-scp)
+            ./misc/tools/ocs/test-chf-scp.sh ;;
         reconciliation-suites)
             set -e
             for s in test-reconciliation.sh test-reconciliation-history.sh \

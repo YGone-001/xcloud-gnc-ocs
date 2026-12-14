@@ -71,6 +71,14 @@ static size_t write_cb(void *ptr, size_t size, size_t nmemb, void *userdata)
     return len;
 }
 
+static CURL *nrf_curl;
+
+static const char *transport_base(void)
+{
+    return ocs_chf_nrf_uses_scp() ? ocs_chf_nrf_scp_uri() :
+        ocs_chf_nrf_uri();
+}
+
 static int http_call(const char *method, const char *url,
         const char *content_type, const char *body,
         long timeout_ms, long *status, char **response)
@@ -87,9 +95,17 @@ static int http_call(const char *method, const char *url,
     if (status) *status = 0;
     if (response) *response = NULL;
 
-    curl = curl_easy_init();
+    /*
+     * One persistent easy handle keeps the HTTP/2 connection (and its
+     * connection cache) across registration, heartbeat and deregistration;
+     * this is what makes SCP mode hold a real transport connection.
+     */
+    if (!nrf_curl)
+        nrf_curl = curl_easy_init();
+    curl = nrf_curl;
     if (!curl)
         return -1;
+    curl_easy_reset(curl);
 
     curl_easy_setopt(curl, CURLOPT_URL, url);
     curl_easy_setopt(curl, CURLOPT_HTTP_VERSION,
@@ -101,12 +117,25 @@ static int http_call(const char *method, const char *url,
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_cb);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &buf);
 
+    headers = curl_slist_append(headers, "User-Agent: CHF");
     if (content_type) {
         snprintf(hdr, sizeof(hdr), "Content-Type: %s", content_type);
         headers = curl_slist_append(headers, hdr);
         headers = curl_slist_append(headers, "Accept: application/json");
-        curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
     }
+    if (ocs_chf_nrf_uses_scp()) {
+        /*
+         * SCP routing contract from the deployed Open5GS SCP:
+         * User-Agent carries the requester NF type; discovery target/type and
+         * service name select the logical service and force the SCP to route
+         * Nnrf_NFManagement to the NRF.
+         */
+        headers = curl_slist_append(headers,
+                "3gpp-Sbi-Discovery-target-nf-type: NRF");
+        headers = curl_slist_append(headers,
+                "3gpp-Sbi-Discovery-service-names: nnrf-nfm");
+    }
+    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
     if (body) {
         curl_easy_setopt(curl, CURLOPT_POSTFIELDS, body);
         curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, (long)strlen(body));
@@ -131,7 +160,6 @@ static int http_call(const char *method, const char *url,
         (void)curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, status);
     if (headers)
         curl_slist_free_all(headers);
-    curl_easy_cleanup(curl);
 
     if (rc != CURLE_OK) {
         if (response && buf.data) {
@@ -185,7 +213,7 @@ static int do_register(void)
     char *response = NULL;
     long status = 0;
     int rc;
-    const char *uri = ocs_chf_nrf_uri();
+    const char *uri = transport_base();
     const char *id = ocs_chf_instance_id();
 
     if (!uri || !uri[0] || !id || !id[0])
@@ -227,7 +255,7 @@ static int do_heartbeat(void)
     char *response = NULL;
     long status = 0;
     int rc;
-    const char *uri = ocs_chf_nrf_uri();
+    const char *uri = transport_base();
     const char *id = ocs_chf_instance_id();
     const char *body =
         "[{\"op\":\"replace\",\"path\":\"/nfStatus\","
@@ -260,7 +288,7 @@ static void do_deregister(void)
 {
     char url[512];
     long status = 0;
-    const char *uri = ocs_chf_nrf_uri();
+    const char *uri = transport_base();
     const char *id = ocs_chf_instance_id();
 
     snprintf(url, sizeof(url), "%s/nnrf-nfm/%s/nf-instances/%s",
@@ -361,13 +389,44 @@ static void *nrf_thread(void *data)
                 nrf.last_error[0] = '\0';
                 pthread_mutex_unlock(&nrf.lock);
             } else if (rc == -2) {
-                pthread_mutex_lock(&nrf.lock);
-                nrf.registered = false;
-                nrf.failure_count++;
-                snprintf(nrf.state, sizeof(nrf.state), "RE_REGISTERING");
-                nrf.next_at = time(NULL);
-                pthread_mutex_unlock(&nrf.lock);
-                ogs_warn("[ocs-chf] NRF forgot the instance; re-registering");
+                /*
+                 * A 404 can be a missing NRF registration resource or an SCP
+                 * routing failure. Re-issue the registration through the same
+                 * transport; only a successful PUT proves the instance was
+                 * really missing. A routing failure stays in the failure path.
+                 */
+                if (do_register() == 0) {
+                    pthread_mutex_lock(&nrf.lock);
+                    nrf.register_count++;
+                    nrf.last_success_at = time(NULL);
+                    nrf.next_at = nrf.last_success_at +
+                        nrf.heartbeat_interval;
+                    snprintf(nrf.state, sizeof(nrf.state), "REGISTERED");
+                    nrf.last_error[0] = '\0';
+                    pthread_mutex_unlock(&nrf.lock);
+                    ogs_warn("[ocs-chf] NRF instance missing; re-registered "
+                             "via %s", ocs_chf_nrf_uses_scp() ? "SCP" : "NRF");
+                } else {
+                    time_t expiry;
+
+                    pthread_mutex_lock(&nrf.lock);
+                    nrf.failure_count++;
+                    expiry = nrf.last_success_at +
+                        3 * nrf.heartbeat_interval;
+                    if (time(NULL) >= expiry) {
+                        nrf.registered = false;
+                        snprintf(nrf.state, sizeof(nrf.state), "EXPIRED");
+                        nrf.next_at = time(NULL);
+                    } else {
+                        snprintf(nrf.state, sizeof(nrf.state), "DEGRADED");
+                        nrf.next_at = time(NULL) +
+                            ocs_chf_nrf_retry_interval();
+                    }
+                    pthread_mutex_unlock(&nrf.lock);
+                    ogs_warn("[ocs-chf] heartbeat 404 could not be cleared "
+                             "via %s: %s", ocs_chf_nrf_uses_scp() ?
+                             "SCP" : "NRF", nrf.last_error);
+                }
             } else {
                 time_t expiry;
 
@@ -445,6 +504,10 @@ void ocs_chf_nrf_stop(void)
     pthread_mutex_unlock(&nrf.lock);
 
     pthread_join(nrf.thread, NULL);
+    if (nrf_curl) {
+        curl_easy_cleanup(nrf_curl);
+        nrf_curl = NULL;
+    }
     nrf.running = false;
     pthread_cond_destroy(&nrf.cond);
     pthread_mutex_destroy(&nrf.lock);
@@ -456,6 +519,15 @@ void ocs_chf_nrf_get_info(ocs_chf_nrf_info_t *out)
         return;
     memset(out, 0, sizeof(*out));
     out->enabled = ocs_chf_nrf_is_enabled();
+    out->uses_scp = ocs_chf_nrf_uses_scp();
+    snprintf(out->routing_mode, sizeof(out->routing_mode), "%s",
+            ocs_chf_nrf_mode_name());
+    snprintf(out->scp_uri, sizeof(out->scp_uri), "%s",
+            ocs_chf_nrf_scp_uri() ? ocs_chf_nrf_scp_uri() : "");
+    snprintf(out->logical_nrf, sizeof(out->logical_nrf), "%s",
+            ocs_chf_nrf_uri() ? ocs_chf_nrf_uri() : "");
+    snprintf(out->transport_peer, sizeof(out->transport_peer), "%s",
+            out->uses_scp ? out->scp_uri : out->logical_nrf);
     if (!nrf.running) {
         snprintf(out->state, sizeof(out->state),
                 out->enabled ? "NOT_STARTED" : "DISABLED");

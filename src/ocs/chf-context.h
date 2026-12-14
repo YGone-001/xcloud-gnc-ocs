@@ -47,6 +47,9 @@ bool ocs_chf_is_started(void);
 /* NRF configuration accessors used by the control-plane thread. */
 bool ocs_chf_nrf_is_enabled(void);
 const char *ocs_chf_nrf_uri(void);
+bool ocs_chf_nrf_uses_scp(void);
+const char *ocs_chf_nrf_scp_uri(void);
+const char *ocs_chf_nrf_mode_name(void);
 const char *ocs_chf_nrf_api_version(void);
 int ocs_chf_nrf_heartbeat_default(void);
 int ocs_chf_nrf_retry_interval(void);

@@ -64,9 +64,9 @@ qualification milestones. It runs the complete matrix: the Fast subset plus
 `multi-service-crash-recovery`, `ro-crash-recovery`, `ro-marker-lifecycle`,
 `ro-archive-boundary`, `sms-crash-smoke`, `sms-crash-recovery`, `multi-service-usage`,
 `usage-schema-compat`, `usage-index-migration`, `quarantine-recovery`, `quarantine-update`,
-`chf-foundation`, `chf-disabled`, `chf-crash-recovery`, `chf-nrf`.
+`chf-foundation`, `chf-disabled`, `chf-crash-recovery`, `chf-nrf`, `chf-scp`.
 
-The registry currently holds 20 Fast and 42 Full entries. Multi-service financial suites
+The registry currently holds 20 Fast and 43 Full entries. Multi-service financial suites
 (`gy-multi-exec`, `diameter-gy`, `multi-service-*`) run with `OCS_TEST_USAGE_SCHEMA=service`;
 the compatibility suite deliberately runs `none`, `legacy`, `both`, `partial`, `wrong_order`
 and `extra_unique` to prove the fail-closed policy.
@@ -197,6 +197,7 @@ is not PASS, and a Fast pass is not a Full pass.
 | CHF disabled default | `chf-disabled` | no | yes | yes |
 | Nchf Create crash recovery | `chf-crash-recovery` | no | yes | yes |
 | CHF NRF registration lifecycle | `chf-nrf` | no | yes | yes |
+| CHF SBI routing through SCP | `chf-scp` | no | yes | yes |
 
 ## 9. Measured performance
 

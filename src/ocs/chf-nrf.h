@@ -19,6 +19,11 @@ extern "C" {
 typedef struct ocs_chf_nrf_info_s {
     bool enabled;
     bool registered;
+    bool uses_scp;
+    char routing_mode[8];
+    char scp_uri[256];
+    char logical_nrf[256];
+    char transport_peer[256];
     char state[24];
     char last_error[160];
     int heartbeat_interval;

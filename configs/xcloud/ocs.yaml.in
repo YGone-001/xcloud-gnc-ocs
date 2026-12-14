@@ -96,7 +96,13 @@ ocs:
 #    # docs/ocs/OCS-CHF-NRF.md.
 #    nrf:
 #      enabled: false
+#      # auto: SCP if scp.uri is set, otherwise direct NRF
+#      # direct: requires uri, forbids scp.uri
+#      # scp: requires scp.uri, never falls back to direct NRF
+#      mode: auto
 #      uri: http://127.0.0.1:7777
+#      # scp:
+#      #   uri: http://127.0.0.200:7777
 #      api_version: v1
 #      heartbeat: 10
 #      retry_interval: 5

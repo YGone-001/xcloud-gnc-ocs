@@ -88,6 +88,9 @@ CHF_PORT=0
 NRF_PORT=0
 NRF_PID=""
 NRF_START=""
+SCP_PORT=0
+SCP_PID=""
+SCP_START=""
 CLEANED=0
 
 proc_start() {
@@ -226,6 +229,18 @@ cleanup() {
         echo "WARN: not signalling NRF PID $NRF_PID (identity changed)" >&2
     fi
 
+    if [ -n "$SCP_PID" ] && [ -d "/proc/$SCP_PID" ] &&
+       [ "$(proc_start "$SCP_PID")" = "$SCP_START" ]; then
+        kill "$SCP_PID" 2>/dev/null
+        for _ in $(seq 1 50); do
+            [ -d "/proc/$SCP_PID" ] || break
+            sleep 0.1
+        done
+        [ -d "/proc/$SCP_PID" ] && kill -9 "$SCP_PID" 2>/dev/null
+    elif [ -n "$SCP_PID" ]; then
+        echo "WARN: not signalling SCP PID $SCP_PID (identity changed)" >&2
+    fi
+
     if [ -n "$MONGO_PID" ] && [ -d "/proc/$MONGO_PID" ] &&
        [ "$(proc_start "$MONGO_PID")" = "$MONGO_START" ]; then
         kill "$MONGO_PID" 2>/dev/null
@@ -315,6 +330,23 @@ if [ "${OCS_TEST_NRF:-0}" = "1" ]; then
     done
     if [ "$NRF_PORT" = "0" ]; then
         echo "ABORT: could not allocate a private NRF port" >&2
+        exit 2
+    fi
+fi
+if [ "${OCS_TEST_SCP:-0}" = "1" ]; then
+    if [ "${OCS_TEST_NRF:-0}" != "1" ]; then
+        echo "ABORT: SCP mode requires an isolated NRF" >&2
+        exit 2
+    fi
+    for attempt in $(seq 1 60); do
+        candidate=$((7700 + attempt))
+        [ "$candidate" != "$HTTP_PORT" ] || continue
+        [ "$candidate" != "$CHF_PORT" ] || continue
+        [ "$candidate" != "$NRF_PORT" ] || continue
+        free_port "$candidate" && { SCP_PORT=$candidate; break; }
+    done
+    if [ "$SCP_PORT" = "0" ]; then
+        echo "ABORT: could not allocate a private SCP port" >&2
         exit 2
     fi
 fi
@@ -413,18 +445,37 @@ fi
 
 if [ "${OCS_TEST_CHF:-0}" = "1" ]; then
     if [ "${OCS_TEST_NRF:-0}" = "1" ]; then
-        NRF_BLOCK="$(cat <<NRFEOF
+        if [ "${OCS_TEST_SCP:-0}" = "1" ]; then
+            NRF_MODE="${OCS_TEST_NRF_MODE:-scp}"
+            NRF_BLOCK="$(cat <<NRFEOF
+    nrf:
+      enabled: true
+      mode: $NRF_MODE
+      uri: http://127.0.0.1:$NRF_PORT
+      scp:
+        uri: http://127.0.0.1:$SCP_PORT
+      heartbeat: 2
+      retry_interval: 1
+      api_version: v1
+      fqdn: localhost
+      plmn_mcc: "460"
+      plmn_mnc: "02"
+NRFEOF
+)"
+        else
+            NRF_BLOCK="$(cat <<NRFEOF
     nrf:
       enabled: true
       uri: http://127.0.0.1:$NRF_PORT
       heartbeat: 2
       retry_interval: 1
       api_version: v1
-      fqdn: chf-$RUN_ID.localdomain
+      fqdn: localhost
       plmn_mcc: "460"
       plmn_mnc: "02"
 NRFEOF
 )"
+        fi
     else
         NRF_BLOCK=""
     fi
@@ -486,6 +537,48 @@ NRFCFG
     if [ "$nrf_ready" != "1" ]; then
         echo "ABORT: synthetic NRF did not listen on 127.0.0.1:$NRF_PORT" >&2
         tail -20 "$WORK/nrfd.out" >&2 || true
+        exit 3
+    fi
+fi
+
+# ── disposable synthetic SCP ─────────────────────────────────────────
+# The deployed SBI topology is NE -> SCP -> NRF; this isolated scpd forwards
+# to the isolated nrfd above. The live SCP/NRF endpoints are never used.
+if [ "$SCP_PORT" != "0" ]; then
+    SCPD_BIN="${SCPD_BIN:-/usr/local/src/xcloud-5gs/install/bin/scpd}"
+    if [ ! -x "$SCPD_BIN" ]; then
+        echo "ABORT: SCP mode requested but scpd is missing: $SCPD_BIN" >&2
+        exit 2
+    fi
+    cat > "$WORK/scp.yaml" <<SCPCFG
+logger:
+  file:
+    path: $WORK/scp.log
+  level: info
+global:
+  max:
+    ue: 16
+scp:
+  sbi:
+    server:
+      - address: 127.0.0.1
+        port: $SCP_PORT
+    client:
+      nrf:
+        - uri: http://127.0.0.1:$NRF_PORT
+SCPCFG
+    setsid "$SCPD_BIN" -c "$WORK/scp.yaml" > "$WORK/scpd.out" 2>&1 &
+    SCP_PID=$!
+    SCP_START="$(proc_start_wait "$SCP_PID")"
+    scp_ready=0
+    for _ in $(seq 1 60); do
+        ss -ltnp 2>/dev/null | grep -q "127.0.0.1:$SCP_PORT .*pid=$SCP_PID," && \
+            { scp_ready=1; break; }
+        sleep 0.2
+    done
+    if [ "$scp_ready" != "1" ]; then
+        echo "ABORT: synthetic SCP did not listen on 127.0.0.1:$SCP_PORT" >&2
+        tail -20 "$WORK/scpd.out" >&2 || true
         exit 3
     fi
 fi
@@ -833,6 +926,13 @@ if [ "$CHF_PORT" != "0" ]; then
     export OCS_TEST_CHF_URL="http://127.0.0.1:$CHF_PORT"
     export OCS_TEST_CHF_PORT="$CHF_PORT"
 fi
+if [ "$SCP_PORT" != "0" ]; then
+    export OCS_TEST_SCP_URI="http://127.0.0.1:$SCP_PORT"
+    export OCS_TEST_SCP_PORT="$SCP_PORT"
+    export OCS_TEST_SCP_CONFIG="$WORK/scp.yaml"
+    export OCS_TEST_SCP_PID="$SCP_PID"
+    export OCS_TEST_SCP_BIN="$SCPD_BIN"
+fi
 if [ "$NRF_PORT" != "0" ]; then
     export OCS_TEST_NRF_URI="http://127.0.0.1:$NRF_PORT"
     export OCS_TEST_NRF_PORT="$NRF_PORT"
@@ -863,6 +963,11 @@ if [ "$NRF_PORT" != "0" ]; then
     echo "nrf mode:        synthetic nrfd=127.0.0.1:$NRF_PORT"
 else
     echo "nrf mode:        disabled"
+fi
+if [ "$SCP_PORT" != "0" ]; then
+    echo "scp mode:        synthetic scpd=127.0.0.1:$SCP_PORT"
+else
+    echo "scp mode:        disabled"
 fi
 if [ "$PEER_MODE" = "1" ]; then
     echo "test peer mode:  enabled id=$PEER_ID port=127.0.0.1:$PEER_PORT"

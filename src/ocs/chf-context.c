@@ -32,7 +32,11 @@ static struct {
     int consumer_count;
 
     bool nrf_enabled;
+    bool nrf_uses_scp;
+    char nrf_mode[8];
+    char nrf_mode_name[8];
     char nrf_uri[256];
+    char nrf_scp_uri[256];
     char nrf_api_version[8];
     char nrf_fqdn[128];
     int nrf_heartbeat;
@@ -196,6 +200,21 @@ static int parse_chf_section(ogs_yaml_iter_t *ocs_iter)
                 } else if (!strcmp(nrf_key, "heartbeat")) {
                     const char *v = ogs_yaml_iter_value(&nrf_iter);
                     if (v) chf.nrf_heartbeat = atoi(v);
+                } else if (!strcmp(nrf_key, "mode")) {
+                    const char *v = ogs_yaml_iter_value(&nrf_iter);
+                    if (v) snprintf(chf.nrf_mode,
+                            sizeof(chf.nrf_mode), "%s", v);
+                } else if (!strcmp(nrf_key, "scp")) {
+                    ogs_yaml_iter_t scp_iter;
+                    ogs_yaml_iter_recurse(&nrf_iter, &scp_iter);
+                    while (ogs_yaml_iter_next(&scp_iter)) {
+                        const char *sk = ogs_yaml_iter_key(&scp_iter);
+                        if (!strcmp(sk, "uri")) {
+                            const char *v = ogs_yaml_iter_value(&scp_iter);
+                            if (v) snprintf(chf.nrf_scp_uri,
+                                    sizeof(chf.nrf_scp_uri), "%s", v);
+                        }
+                    }
                 } else if (!strcmp(nrf_key, "api_version")) {
                     const char *v = ogs_yaml_iter_value(&nrf_iter);
                     if (v) snprintf(chf.nrf_api_version,
@@ -246,9 +265,40 @@ static int parse_chf_section(ogs_yaml_iter_t *ocs_iter)
         ogs_error("[ocs-chf] enabled without sbi.server");
         return OGS_ERROR;
     }
-    if (chf.nrf_enabled && !chf.nrf_uri[0]) {
-        ogs_error("[ocs-chf] nrf.enabled without nrf.uri");
-        return OGS_ERROR;
+    if (chf.nrf_enabled) {
+        if (!strcmp(chf.nrf_mode, "direct")) {
+            if (chf.nrf_scp_uri[0]) {
+                ogs_error("[ocs-chf] nrf.mode=direct conflicts with nrf.scp.uri");
+                return OGS_ERROR;
+            }
+            if (!chf.nrf_uri[0]) {
+                ogs_error("[ocs-chf] nrf.mode=direct requires nrf.uri");
+                return OGS_ERROR;
+            }
+            chf.nrf_uses_scp = false;
+            snprintf(chf.nrf_mode_name, sizeof(chf.nrf_mode_name), "direct");
+        } else if (!strcmp(chf.nrf_mode, "scp")) {
+            if (!chf.nrf_scp_uri[0]) {
+                ogs_error("[ocs-chf] nrf.mode=scp requires nrf.scp.uri");
+                return OGS_ERROR;
+            }
+            chf.nrf_uses_scp = true;
+            snprintf(chf.nrf_mode_name, sizeof(chf.nrf_mode_name), "scp");
+        } else if (!strcmp(chf.nrf_mode, "auto") || !chf.nrf_mode[0]) {
+            if (chf.nrf_scp_uri[0]) {
+                chf.nrf_uses_scp = true;
+                snprintf(chf.nrf_mode_name, sizeof(chf.nrf_mode_name), "scp");
+            } else if (chf.nrf_uri[0]) {
+                chf.nrf_uses_scp = false;
+                snprintf(chf.nrf_mode_name, sizeof(chf.nrf_mode_name), "direct");
+            } else {
+                ogs_error("[ocs-chf] nrf.enabled requires nrf.uri or nrf.scp.uri");
+                return OGS_ERROR;
+            }
+        } else {
+            ogs_error("[ocs-chf] unknown nrf.mode '%s'", chf.nrf_mode);
+            return OGS_ERROR;
+        }
     }
     if (strcmp(chf.nrf_api_version, "v1") != 0) {
         ogs_error("[ocs-chf] unsupported nrf.api_version '%s' "
@@ -279,6 +329,7 @@ int ocs_chf_parse_config(void)
     chf.max_services = OCS_GY_MAX_SERVICE_GROUPS;
     chf.nrf_heartbeat = 10;
     chf.nrf_retry = 5;
+    snprintf(chf.nrf_mode, sizeof(chf.nrf_mode), "auto");
     snprintf(chf.nrf_api_version, sizeof(chf.nrf_api_version), "v1");
     snprintf(chf.scheme, sizeof(chf.scheme), "http");
 
@@ -360,10 +411,12 @@ int ocs_chf_init(void)
     chf.started = true;
 
     ogs_info("[ocs-chf] enabled nf_instance=%s listener=%s://%s:%u "
-             "services=%d max_body=%zu consumers=%d nrf=%s",
+             "services=%d max_body=%zu consumers=%d nrf=%s mode=%s peer=%s",
             chf.nf_instance_id, chf.scheme, chf.address, chf.port,
             chf.max_services, chf.max_request_bytes,
-            chf.consumer_count, chf.nrf_enabled ? "configured" : "disabled");
+            chf.consumer_count, chf.nrf_enabled ? "configured" : "disabled",
+            chf.nrf_mode_name[0] ? chf.nrf_mode_name : "disabled",
+            chf.nrf_enabled ? (chf.nrf_uses_scp ? chf.nrf_scp_uri : chf.nrf_uri) : "-");
 
     if (ocs_chf_nrf_start() != 0) {
         /* Discovery failure must not disable a working charging listener. */
@@ -407,6 +460,21 @@ bool ocs_chf_nrf_is_enabled(void)
 const char *ocs_chf_nrf_uri(void)
 {
     return chf.nrf_uri;
+}
+
+bool ocs_chf_nrf_uses_scp(void)
+{
+    return chf.nrf_uses_scp;
+}
+
+const char *ocs_chf_nrf_scp_uri(void)
+{
+    return chf.nrf_scp_uri;
+}
+
+const char *ocs_chf_nrf_mode_name(void)
+{
+    return chf.nrf_mode_name;
 }
 
 const char *ocs_chf_nrf_api_version(void)
@@ -546,6 +614,28 @@ static cJSON *build_nf_profile(void)
     if (chf.nrf_fqdn[0])
         cJSON_AddStringToObject(service, "fqdn", chf.nrf_fqdn);
     {
+        /*
+         * Open5GS discovery derives the target endpoint from ipEndPoints
+         * (scheme host/port); without it the SCP falls back to the FQDN and
+         * default HTTP port 80. Advertise the real CHF listener address.
+         */
+        cJSON *endpoints = cJSON_CreateArray();
+        cJSON *ep = cJSON_CreateObject();
+
+        if (endpoints && ep) {
+            cJSON_AddStringToObject(ep, "ipv4Address",
+                    chf.address[0] ? chf.address : "127.0.0.1");
+            cJSON_AddStringToObject(ep, "transport", "TCP");
+            cJSON_AddNumberToObject(ep, "port",
+                    chf.port ? chf.port : OCS_CHF_DEFAULT_PORT);
+            cJSON_AddItemToArray(endpoints, ep);
+            cJSON_AddItemToObject(service, "ipEndPoints", endpoints);
+        } else {
+            if (ep) cJSON_Delete(ep);
+            if (endpoints) cJSON_Delete(endpoints);
+        }
+    }
+    {
         cJSON *allowed = cJSON_CreateArray();
 
         if (allowed) {
@@ -613,6 +703,21 @@ size_t ocs_dump_chf_info(struct MHD_Connection *connection,
         ocs_chf_nrf_get_info(&ni);
         cJSON_AddBoolToObject(info, "nrfRegistration", ni.registered);
         cJSON_AddStringToObject(info, "nrfRegistrationState", ni.state);
+        cJSON_AddStringToObject(info, "nrfRoutingMode", ni.routing_mode);
+        cJSON_AddBoolToObject(info, "nrfUsesScp", ni.uses_scp);
+        cJSON_AddStringToObject(info, "nrfLogicalTarget", ni.logical_nrf);
+        cJSON_AddStringToObject(info, "nrfScpEndpoint", ni.scp_uri);
+        cJSON_AddStringToObject(info, "nrfTransportPeer", ni.transport_peer);
+        if (ni.last_success_at > 0) {
+            char ts[32];
+            struct tm tm;
+
+            gmtime_r(&ni.last_success_at, &tm);
+            strftime(ts, sizeof(ts), "%Y-%m-%dT%H:%M:%SZ", &tm);
+            cJSON_AddStringToObject(info, "nrfLastSuccessAt", ts);
+        } else {
+            cJSON_AddStringToObject(info, "nrfLastSuccessAt", "");
+        }
         cJSON_AddStringToObject(info, "nrfLastError", ni.last_error);
         cJSON_AddNumberToObject(info, "nrfHeartbeatSeconds",
                 ni.heartbeat_interval);

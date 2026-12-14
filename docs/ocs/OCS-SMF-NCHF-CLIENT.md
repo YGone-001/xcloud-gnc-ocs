@@ -71,6 +71,21 @@ smf:
       rating_group: 0
 ```
 
+## 5.1 SCP routing contract for the next SMF iteration
+
+The qualified topology is `SMF -> SCP -> CHF`. The next SMF client must not be
+designed around a mandatory direct CHF URI:
+
+* Discovery/initial Create: `User-Agent: SMF`,
+  `3gpp-Sbi-Discovery-target-nf-type: CHF`,
+  `3gpp-Sbi-Discovery-service-names: nchf-convergedcharging`.
+* Subsequent Update/Release: bind to the producer via
+  `3gpp-Sbi-Target-apiRoot` (from the discovered CHF profile) or
+  `3gpp-Sbi-Discovery-target-nf-instance-id` plus the same target/service
+  headers; do not run a new producer selection per request. The SCP returns
+  `3gpp-Sbi-Producer-Id` on discovered responses.
+* The CHF profile advertises `ipEndPoints` with its real listener port.
+
 ## 6. Qualification status
 
 * Open5GS builds with the client (`ninja -C build`) and `meson test --suite unit`
