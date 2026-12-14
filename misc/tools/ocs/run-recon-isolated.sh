@@ -85,6 +85,9 @@ MONGO_PORT=0
 HTTP_PORT=0
 FD_PORT=0
 CHF_PORT=0
+NRF_PORT=0
+NRF_PID=""
+NRF_START=""
 CLEANED=0
 
 proc_start() {
@@ -211,6 +214,18 @@ cleanup() {
         echo "reaped test daemon: pid=$pid"
     done
 
+    if [ -n "$NRF_PID" ] && [ -d "/proc/$NRF_PID" ] &&
+       [ "$(proc_start "$NRF_PID")" = "$NRF_START" ]; then
+        kill "$NRF_PID" 2>/dev/null
+        for _ in $(seq 1 50); do
+            [ -d "/proc/$NRF_PID" ] || break
+            sleep 0.1
+        done
+        [ -d "/proc/$NRF_PID" ] && kill -9 "$NRF_PID" 2>/dev/null
+    elif [ -n "$NRF_PID" ]; then
+        echo "WARN: not signalling NRF PID $NRF_PID (identity changed)" >&2
+    fi
+
     if [ -n "$MONGO_PID" ] && [ -d "/proc/$MONGO_PID" ] &&
        [ "$(proc_start "$MONGO_PID")" = "$MONGO_START" ]; then
         kill "$MONGO_PID" 2>/dev/null
@@ -288,6 +303,18 @@ if [ "${OCS_TEST_CHF:-0}" = "1" ]; then
     done
     if [ "$CHF_PORT" = "0" ]; then
         echo "ABORT: could not allocate a private CHF SBI port" >&2
+        exit 2
+    fi
+fi
+if [ "${OCS_TEST_NRF:-0}" = "1" ]; then
+    for attempt in $(seq 1 60); do
+        candidate=$((7600 + attempt))
+        [ "$candidate" != "$HTTP_PORT" ] || continue
+        [ "$candidate" != "$CHF_PORT" ] || continue
+        free_port "$candidate" && { NRF_PORT=$candidate; break; }
+    done
+    if [ "$NRF_PORT" = "0" ]; then
+        echo "ABORT: could not allocate a private NRF port" >&2
         exit 2
     fi
 fi
@@ -385,6 +412,22 @@ LCEOF
 fi
 
 if [ "${OCS_TEST_CHF:-0}" = "1" ]; then
+    if [ "${OCS_TEST_NRF:-0}" = "1" ]; then
+        NRF_BLOCK="$(cat <<NRFEOF
+    nrf:
+      enabled: true
+      uri: http://127.0.0.1:$NRF_PORT
+      heartbeat: 2
+      retry_interval: 1
+      api_version: v1
+      fqdn: chf-$RUN_ID.localdomain
+      plmn_mcc: "460"
+      plmn_mnc: "02"
+NRFEOF
+)"
+    else
+        NRF_BLOCK=""
+    fi
     CHF_BLOCK="$(cat <<CHFEOF
   chf:
     enabled: true
@@ -396,11 +439,55 @@ if [ "${OCS_TEST_CHF:-0}" = "1" ]; then
         - address: 127.0.0.1
           port: $CHF_PORT
           scheme: http
+$NRF_BLOCK
 CHFEOF
 )"
 else
     # Explicitly absent: the listener must not exist in other suites.
     CHF_BLOCK=""
+fi
+
+# ── disposable synthetic NRF ─────────────────────────────────────────
+# A real nrfd from the local Open5GS tree on loopback is the synthetic NRF.
+# The live NRF at its production address is never used.
+if [ "$NRF_PORT" != "0" ]; then
+    NRFD_BIN="${NRFD_BIN:-/usr/local/src/xcloud-5gs/install/bin/nrfd}"
+    if [ ! -x "$NRFD_BIN" ]; then
+        echo "ABORT: NRF mode requested but nrfd is missing: $NRFD_BIN" >&2
+        exit 2
+    fi
+    cat > "$WORK/nrf.yaml" <<NRFCFG
+logger:
+  file:
+    path: $WORK/nrf.log
+  level: info
+global:
+  max:
+    ue: 16
+nrf:
+  serving:
+    - plmn_id:
+        mcc: 460
+        mnc: 02
+  sbi:
+    server:
+      - address: 127.0.0.1
+        port: $NRF_PORT
+NRFCFG
+    setsid "$NRFD_BIN" -c "$WORK/nrf.yaml" > "$WORK/nrfd.out" 2>&1 &
+    NRF_PID=$!
+    NRF_START="$(proc_start_wait "$NRF_PID")"
+    nrf_ready=0
+    for _ in $(seq 1 60); do
+        ss -ltnp 2>/dev/null | grep -q "127.0.0.1:$NRF_PORT .*pid=$NRF_PID," && \
+            { nrf_ready=1; break; }
+        sleep 0.2
+    done
+    if [ "$nrf_ready" != "1" ]; then
+        echo "ABORT: synthetic NRF did not listen on 127.0.0.1:$NRF_PORT" >&2
+        tail -20 "$WORK/nrfd.out" >&2 || true
+        exit 3
+    fi
 fi
 
 cat > "$WORK/ocs.yaml" <<EOF
@@ -746,6 +833,13 @@ if [ "$CHF_PORT" != "0" ]; then
     export OCS_TEST_CHF_URL="http://127.0.0.1:$CHF_PORT"
     export OCS_TEST_CHF_PORT="$CHF_PORT"
 fi
+if [ "$NRF_PORT" != "0" ]; then
+    export OCS_TEST_NRF_URI="http://127.0.0.1:$NRF_PORT"
+    export OCS_TEST_NRF_PORT="$NRF_PORT"
+    export OCS_TEST_NRF_CONFIG="$WORK/nrf.yaml"
+    export OCS_TEST_NRF_PID="$NRF_PID"
+    export OCS_TEST_NRF_BIN="$NRFD_BIN"
+fi
 if [ "$PEER_MODE" = "1" ]; then
     test -f "$WORK/peer.conf" || { echo "ABORT: peer.conf missing" >&2; exit 3; }
     export OCS_TEST_DIAMETER_PEER_CONF="$WORK/peer.conf"
@@ -764,6 +858,11 @@ if [ "$CHF_PORT" != "0" ]; then
     echo "chf sbi mode:    enabled http2=127.0.0.1:$CHF_PORT"
 else
     echo "chf sbi mode:    disabled"
+fi
+if [ "$NRF_PORT" != "0" ]; then
+    echo "nrf mode:        synthetic nrfd=127.0.0.1:$NRF_PORT"
+else
+    echo "nrf mode:        disabled"
 fi
 if [ "$PEER_MODE" = "1" ]; then
     echo "test peer mode:  enabled id=$PEER_ID port=127.0.0.1:$PEER_PORT"

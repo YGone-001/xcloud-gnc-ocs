@@ -12,6 +12,7 @@
 #include "sbi/openapi/external/cJSON.h"
 
 #include "chf-context.h"
+#include "chf-nrf.h"
 #include "chf-path.h"
 
 #define OCS_CHF_DEFAULT_PORT        7777
@@ -32,7 +33,16 @@ static struct {
 
     bool nrf_enabled;
     char nrf_uri[256];
+    char nrf_api_version[8];
+    char nrf_fqdn[128];
     int nrf_heartbeat;
+    int nrf_retry;
+    char nrf_tls_cacert[256];
+    char nrf_tls_cert[256];
+    char nrf_tls_key[256];
+    bool nrf_insecure;
+    char nrf_mcc[4];
+    char nrf_mnc[4];
 
     bool sbi_context_ready;
     bool started;
@@ -42,6 +52,8 @@ static struct {
 } chf;
 
 static ocs_chf_stats_t stats;
+
+static cJSON *build_nf_profile(void);
 
 static void derive_instance_id(void)
 {
@@ -184,6 +196,45 @@ static int parse_chf_section(ogs_yaml_iter_t *ocs_iter)
                 } else if (!strcmp(nrf_key, "heartbeat")) {
                     const char *v = ogs_yaml_iter_value(&nrf_iter);
                     if (v) chf.nrf_heartbeat = atoi(v);
+                } else if (!strcmp(nrf_key, "api_version")) {
+                    const char *v = ogs_yaml_iter_value(&nrf_iter);
+                    if (v) snprintf(chf.nrf_api_version,
+                            sizeof(chf.nrf_api_version), "%s", v);
+                } else if (!strcmp(nrf_key, "retry_interval")) {
+                    const char *v = ogs_yaml_iter_value(&nrf_iter);
+                    if (v) chf.nrf_retry = atoi(v);
+                } else if (!strcmp(nrf_key, "fqdn")) {
+                    const char *v = ogs_yaml_iter_value(&nrf_iter);
+                    if (v) snprintf(chf.nrf_fqdn,
+                            sizeof(chf.nrf_fqdn), "%s", v);
+                } else if (!strcmp(nrf_key, "plmn_mcc")) {
+                    const char *v = ogs_yaml_iter_value(&nrf_iter);
+                    if (v) snprintf(chf.nrf_mcc, sizeof(chf.nrf_mcc), "%s", v);
+                } else if (!strcmp(nrf_key, "plmn_mnc")) {
+                    const char *v = ogs_yaml_iter_value(&nrf_iter);
+                    if (v) snprintf(chf.nrf_mnc, sizeof(chf.nrf_mnc), "%s", v);
+                } else if (!strcmp(nrf_key, "tls")) {
+                    ogs_yaml_iter_t tls_iter;
+                    ogs_yaml_iter_recurse(&nrf_iter, &tls_iter);
+                    while (ogs_yaml_iter_next(&tls_iter)) {
+                        const char *tls_key = ogs_yaml_iter_key(&tls_iter);
+                        if (!strcmp(tls_key, "cacert")) {
+                            const char *v = ogs_yaml_iter_value(&tls_iter);
+                            if (v) snprintf(chf.nrf_tls_cacert,
+                                    sizeof(chf.nrf_tls_cacert), "%s", v);
+                        } else if (!strcmp(tls_key, "client_cert")) {
+                            const char *v = ogs_yaml_iter_value(&tls_iter);
+                            if (v) snprintf(chf.nrf_tls_cert,
+                                    sizeof(chf.nrf_tls_cert), "%s", v);
+                        } else if (!strcmp(tls_key, "client_key")) {
+                            const char *v = ogs_yaml_iter_value(&tls_iter);
+                            if (v) snprintf(chf.nrf_tls_key,
+                                    sizeof(chf.nrf_tls_key), "%s", v);
+                        } else if (!strcmp(tls_key, "insecure_skip_verify")) {
+                            chf.nrf_insecure =
+                                ogs_yaml_iter_bool(&tls_iter);
+                        }
+                    }
                 }
             }
         } else {
@@ -197,6 +248,19 @@ static int parse_chf_section(ogs_yaml_iter_t *ocs_iter)
     }
     if (chf.nrf_enabled && !chf.nrf_uri[0]) {
         ogs_error("[ocs-chf] nrf.enabled without nrf.uri");
+        return OGS_ERROR;
+    }
+    if (strcmp(chf.nrf_api_version, "v1") != 0) {
+        ogs_error("[ocs-chf] unsupported nrf.api_version '%s' "
+                  "(only v1 is implemented)", chf.nrf_api_version);
+        return OGS_ERROR;
+    }
+    if (chf.nrf_heartbeat < 2 || chf.nrf_heartbeat > 3600) {
+        ogs_error("[ocs-chf] nrf.heartbeat must be 2..3600");
+        return OGS_ERROR;
+    }
+    if (chf.nrf_retry < 1 || chf.nrf_retry > 600) {
+        ogs_error("[ocs-chf] nrf.retry_interval must be 1..600");
         return OGS_ERROR;
     }
 
@@ -214,6 +278,8 @@ int ocs_chf_parse_config(void)
     chf.max_request_bytes = OCS_CHF_DEFAULT_MAX_BODY;
     chf.max_services = OCS_GY_MAX_SERVICE_GROUPS;
     chf.nrf_heartbeat = 10;
+    chf.nrf_retry = 5;
+    snprintf(chf.nrf_api_version, sizeof(chf.nrf_api_version), "v1");
     snprintf(chf.scheme, sizeof(chf.scheme), "http");
 
     if (!document)
@@ -299,15 +365,17 @@ int ocs_chf_init(void)
             chf.max_services, chf.max_request_bytes,
             chf.consumer_count, chf.nrf_enabled ? "configured" : "disabled");
 
-    if (chf.nrf_enabled)
-        ogs_warn("[ocs-chf] NRF registration is prepared but not started; "
-                 "see docs/ocs/OCS-CHF-NRF.md");
+    if (ocs_chf_nrf_start() != 0) {
+        /* Discovery failure must not disable a working charging listener. */
+        ogs_error("[ocs-chf] NRF control thread failed to start");
+    }
 
     return OGS_OK;
 }
 
 void ocs_chf_final(void)
 {
+    ocs_chf_nrf_stop();
     if (chf.started) {
         ogs_sbi_server_graceful_shutdown_all();
         ogs_sbi_server_stop_all();
@@ -324,6 +392,57 @@ void ocs_chf_final(void)
 bool ocs_chf_is_enabled(void)
 {
     return chf.enabled;
+}
+
+bool ocs_chf_is_started(void)
+{
+    return chf.started;
+}
+
+bool ocs_chf_nrf_is_enabled(void)
+{
+    return chf.enabled && chf.nrf_enabled;
+}
+
+const char *ocs_chf_nrf_uri(void)
+{
+    return chf.nrf_uri;
+}
+
+const char *ocs_chf_nrf_api_version(void)
+{
+    return chf.nrf_api_version;
+}
+
+int ocs_chf_nrf_heartbeat_default(void)
+{
+    return chf.nrf_heartbeat;
+}
+
+int ocs_chf_nrf_retry_interval(void)
+{
+    return chf.nrf_retry;
+}
+
+void ocs_chf_nrf_tls(const char **cacert, const char **cert,
+        const char **key, bool *insecure)
+{
+    if (cacert) *cacert = chf.nrf_tls_cacert[0] ? chf.nrf_tls_cacert : NULL;
+    if (cert) *cert = chf.nrf_tls_cert[0] ? chf.nrf_tls_cert : NULL;
+    if (key) *key = chf.nrf_tls_key[0] ? chf.nrf_tls_key : NULL;
+    if (insecure) *insecure = chf.nrf_insecure;
+}
+
+char *ocs_chf_profile_alloc(void)
+{
+    cJSON *profile = build_nf_profile();
+    char *json;
+
+    if (!profile)
+        return NULL;
+    json = cJSON_PrintUnformatted(profile);
+    cJSON_Delete(profile);
+    return json;
 }
 
 const char *ocs_chf_instance_id(void)
@@ -374,9 +493,26 @@ static cJSON *build_nf_profile(void)
     if (!profile)
         return NULL;
 
-    cJSON_AddStringToObject(profile, "nfInstanceID", chf.nf_instance_id);
+    cJSON_AddStringToObject(profile, "nfInstanceId", chf.nf_instance_id);
     cJSON_AddStringToObject(profile, "nfType", "CHF");
     cJSON_AddStringToObject(profile, "nfStatus", "REGISTERED");
+    cJSON_AddNumberToObject(profile, "heartBeatTimer", chf.nrf_heartbeat);
+    if (chf.nrf_fqdn[0])
+        cJSON_AddStringToObject(profile, "fqdn", chf.nrf_fqdn);
+    if (chf.nrf_mcc[0] && chf.nrf_mnc[0]) {
+        cJSON *plmn_list = cJSON_CreateArray();
+        cJSON *plmn = cJSON_CreateObject();
+
+        if (plmn_list && plmn) {
+            cJSON_AddStringToObject(plmn, "mcc", chf.nrf_mcc);
+            cJSON_AddStringToObject(plmn, "mnc", chf.nrf_mnc);
+            cJSON_AddItemToArray(plmn_list, plmn);
+            cJSON_AddItemToObject(profile, "plmnList", plmn_list);
+        } else {
+            if (plmn) cJSON_Delete(plmn);
+            if (plmn_list) cJSON_Delete(plmn_list);
+        }
+    }
 
     addresses = cJSON_CreateArray();
     if (addresses) {
@@ -399,13 +535,24 @@ static cJSON *build_nf_profile(void)
             chf.port ? chf.port : OCS_CHF_DEFAULT_PORT,
             OCS_CHF_API_VERSION_URI);
 
-    cJSON_AddStringToObject(service, "serviceInstanceID",
+    cJSON_AddStringToObject(service, "serviceInstanceId",
             "nchf-convergedcharging-1");
     cJSON_AddStringToObject(service, "serviceName",
             "nchf-convergedcharging");
     cJSON_AddStringToObject(service, "scheme", chf.scheme);
-    cJSON_AddStringToObject(service, "nfServiceStatus", "REGISTERED");
+    cJSON_AddStringToObject(service, "nfServiceStatus",
+            chf.started ? "REGISTERED" : "SUSPENDED");
     cJSON_AddStringToObject(service, "apiPrefix", uri);
+    if (chf.nrf_fqdn[0])
+        cJSON_AddStringToObject(service, "fqdn", chf.nrf_fqdn);
+    {
+        cJSON *allowed = cJSON_CreateArray();
+
+        if (allowed) {
+            cJSON_AddItemToArray(allowed, cJSON_CreateString("SMF"));
+            cJSON_AddItemToObject(service, "allowedNfTypes", allowed);
+        }
+    }
 
     versions = cJSON_CreateArray();
     version = cJSON_CreateObject();
@@ -460,9 +607,24 @@ size_t ocs_dump_chf_info(struct MHD_Connection *connection,
             (double)chf.max_request_bytes);
     cJSON_AddNumberToObject(info, "maxServices", chf.max_services);
     cJSON_AddNumberToObject(info, "consumers", chf.consumer_count);
-    cJSON_AddBoolToObject(info, "nrfRegistration", false);
-    cJSON_AddStringToObject(info, "nrfRegistrationState",
-            chf.nrf_enabled ? "PREPARED_NOT_STARTED" : "DISABLED");
+    {
+        ocs_chf_nrf_info_t ni;
+
+        ocs_chf_nrf_get_info(&ni);
+        cJSON_AddBoolToObject(info, "nrfRegistration", ni.registered);
+        cJSON_AddStringToObject(info, "nrfRegistrationState", ni.state);
+        cJSON_AddStringToObject(info, "nrfLastError", ni.last_error);
+        cJSON_AddNumberToObject(info, "nrfHeartbeatSeconds",
+                ni.heartbeat_interval);
+        cJSON_AddNumberToObject(info, "nrfRegisterCount",
+                (double)ni.register_count);
+        cJSON_AddNumberToObject(info, "nrfHeartbeatCount",
+                (double)ni.heartbeat_count);
+        cJSON_AddNumberToObject(info, "nrfDeregisterCount",
+                (double)ni.deregister_count);
+        cJSON_AddNumberToObject(info, "nrfFailureCount",
+                (double)ni.failure_count);
+    }
 
     {
         cJSON *s = cJSON_CreateObject();

@@ -61,6 +61,7 @@ libocs_sources = files('''
     ocs-fault.h
     chf-context.h
     chf-identity.h
+    chf-nrf.h
     chf-path.h
 
     ocs-init.c
@@ -74,6 +75,7 @@ libocs_sources = files('''
     ocs-fault.c
     chf-context.c
     chf-identity.c
+    chf-nrf.c
     chf-path.c
     ocs-fd-path.c
     ocs-ro-path.c

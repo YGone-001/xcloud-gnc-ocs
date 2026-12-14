@@ -97,7 +97,17 @@ ocs:
 #    nrf:
 #      enabled: false
 #      uri: http://127.0.0.1:7777
+#      api_version: v1
 #      heartbeat: 10
+#      retry_interval: 5
+#      fqdn: chf.localdomain
+#      plmn_mcc: "460"
+#      plmn_mnc: "02"
+#      # tls:
+#      #   cacert: /etc/xcloud/tls/ca.crt
+#      #   client_cert: /etc/xcloud/tls/chf.crt
+#      #   client_key: /etc/xcloud/tls/chf.key
+#      #   insecure_skip_verify: false
 
   metrics:
     server:

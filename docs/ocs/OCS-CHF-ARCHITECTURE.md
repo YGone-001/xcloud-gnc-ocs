@@ -239,10 +239,12 @@ and database URI when not configured) and an `nfProfile` document:
 * `apiVersionInUri = v3`, `apiFullVersion = 3.1.12`
 * scheme/address/port from the configured listener
 
-The profile is exposed read-only at `/chf-info` and is **not registered** with
-the live NRF. Registration, heartbeat, deregistration and recovery are
-deliberately prepared but not started, because changing live service discovery
-requires separate owner authorization. See `docs/ocs/OCS-CHF-NRF.md`.
+The profile is registered by `src/ocs/chf-nrf.c` when `ocs.chf.nrf.enabled`
+is true: NFRegister (PUT), heartbeat (PATCH with `application/json-patch+json`),
+NFDeregister (DELETE), expiry and re-registration after an NRF restart. The
+registration is opt-in; the default and live configuration keeps it disabled.
+See `docs/ocs/OCS-CHF-NRF.md` for the contract and the 23-assertion
+`chf-nrf` suite against a disposable nrfd.
 
 The deployed NRF accepts NF profiles generically: it requires
 `nfInstanceId`, `nfType` and `nfStatus`, and resolves service names through the
@@ -271,7 +273,8 @@ concrete plan. Summary:
 * One `multipleUnitUsage` entry per rating group; duplicate rating groups are
   rejected rather than merged.
 * No Nchf notifications, `oneTimeEvent`, SMS/IMS charging, or non-volume units.
-* No NRF registration (profile only).
+* NRF NFStatusSubscribe is not implemented (no CHF subscriptions are needed);
+  invalid response bodies and mTLS to a live NRF are not exercised.
 * No OAuth2/mTLS consumer authentication; NF identification plus allowlist.
 * JSON volume values are exact only up to 2^53-1 (documented and enforced).
 * No live 5G SA charging claim: the deployed SMF cannot call Nchf.
@@ -290,6 +293,9 @@ concrete plan. Summary:
 * `chf-crash-recovery` (Full): a real daemon crash at `after-service-grant`
   during an HTTP/2 Create; the retransmission after restart resumes the stored
   outcome, reserves exactly once and Release settles one 400-octet debit.
+* `chf-nrf` (Full): 23 assertions for NFRegister, discovery, heartbeat,
+  restart idempotency, NRF loss and recovery, graceful deregistration and
+  unsupported API version rejection against a disposable loopback nrfd.
 * All pre-existing Gy/Ro/SMS suites remain in the registry unchanged.
 
 These are isolated, B-grade (isolated runtime) evidence. They are not a

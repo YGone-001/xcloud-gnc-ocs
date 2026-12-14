@@ -42,6 +42,19 @@ int ocs_chf_init(void);
 void ocs_chf_final(void);
 
 bool ocs_chf_is_enabled(void);
+bool ocs_chf_is_started(void);
+
+/* NRF configuration accessors used by the control-plane thread. */
+bool ocs_chf_nrf_is_enabled(void);
+const char *ocs_chf_nrf_uri(void);
+const char *ocs_chf_nrf_api_version(void);
+int ocs_chf_nrf_heartbeat_default(void);
+int ocs_chf_nrf_retry_interval(void);
+void ocs_chf_nrf_tls(const char **cacert, const char **cert,
+        const char **key, bool *insecure);
+
+/* Registered NF profile JSON (caller frees with cJSON_free). */
+char *ocs_chf_profile_alloc(void);
 
 const char *ocs_chf_instance_id(void);
 

@@ -1,87 +1,78 @@
-# CHF NRF Integration Foundation
+# CHF NRF Integration
 
-Status: NF profile prepared and exposed read-only; registration **not started**.
-Live NRF service discovery must not be changed without separate owner
-authorization.
+Status: implemented for Release 17 / NRF API v1. NRF registration is opt-in and
+remains disabled in the default and live configuration.
 
-## 1. Identity
+## 1. Lifecycle
 
-The CHF NF instance id is stable across restarts:
+`src/ocs/chf-nrf.c` runs one control-plane thread per process:
 
-* `ocs.chf.nf_instance_id` when configured; otherwise derived from
-  `sha256(hostname | ocs.yaml path | db_uri)` and formatted as a UUID.
-* NF type: `CHF`.
-* NF status: `REGISTERED` in the prepared profile.
-* Service: `nchf-convergedcharging`, API `v3`, full version `3.1.12`.
+| Operation | HTTP | Behaviour |
+|---|---|---|
+| NFRegister | `PUT {nrf}/nnrf-nfm/v1/nf-instances/{id}` | full NF profile; 200/201 success; `heartBeatTimer` read from the response |
+| NFUpdate / heartbeat | `PATCH .../nf-instances/{id}` with `application/json-patch+json` | `[{"op":"replace","path":"/nfStatus","value":"REGISTERED"},{"op":"replace","path":"/load","value":0}]` |
+| NFDeregister | `DELETE .../nf-instances/{id}` | sent on graceful shutdown; failure is logged, not fatal |
+| Recovery | register retry with `retry_interval` | 404 on heartbeat triggers immediate re-registration; unreachable NRF expires the registration after 3 heartbeat intervals |
 
-## 2. Prepared NF profile
+The NF instance id is stable across restarts (configured, or derived from
+host/config path/database URI). A restart therefore updates the same NRF
+instance instead of creating a duplicate.
 
-`GET /chf-info` (administrative endpoint, never a financial mutation path)
-returns the profile when CHF is enabled:
+## 2. Service availability
 
-```json
-{
-  "nfInstanceID": "<stable uuid>",
-  "nfType": "CHF",
-  "nfStatus": "REGISTERED",
-  "ipv4Addresses": ["127.0.0.1"],
-  "nfServices": [{
-    "serviceInstanceID": "nchf-convergedcharging-1",
-    "serviceName": "nchf-convergedcharging",
-    "scheme": "http",
-    "nfServiceStatus": "REGISTERED",
-    "apiPrefix": "http://127.0.0.1:7777/nchf-convergedcharging/v3",
-    "versions": [{
-      "apiVersionInUri": "v3",
-      "apiFullVersion": "3.1.12"
-    }]
-  }]
-}
+* Registration starts only after the Nchf listener is running.
+* If the NRF is unavailable, the listener keeps serving configured consumers;
+  the state becomes `DEGRADED`/`EXPIRED`, and registration resumes when the
+  NRF returns.
+* A failed registration never disables financial execution.
+* No service is advertised when the listener is not started; the profile marks
+  `nfServiceStatus` as SUSPENDED in that case.
+
+## 3. Profile
+
+The profile contains `nfInstanceId`, `nfType`, `nfStatus`, optional FQDN,
+IPv4 addresses, PLMN list, `heartBeatTimer`, and one `nchf-convergedcharging`
+service with `apiVersionInUri = v3`, `apiFullVersion = 3.1.12`,
+`allowedNfTypes = ["SMF"]`, scheme and `apiPrefix`. Only implemented
+operations are advertised; notification and SMS/IMS Nchf are not.
+
+## 4. Configuration
+
+```yaml
+ocs:
+  chf:
+    enabled: true
+    sbi:
+      server:
+        - address: 127.0.0.1
+          port: 7777
+    nrf:
+      enabled: true
+      uri: http://127.0.0.1:7777
+      api_version: v1
+      heartbeat: 10
+      retry_interval: 5
+      fqdn: chf.localdomain
+      plmn_mcc: "460"
+      plmn_mnc: "02"
+      tls:
+        cacert: /etc/xcloud/tls/ca.crt
+        client_cert: /etc/xcloud/tls/chf.crt
+        client_key: /etc/xcloud/tls/chf.key
 ```
 
-## 3. Registration contract (to implement)
+Only `api_version: v1` is accepted; any other value fails startup. TLS fields
+are optional for an isolated loopback test and required before exposing the
+registration outside a trusted boundary.
 
-| Operation | HTTP | Purpose |
-|---|---|---|
-| Register / replace | `PUT {nrf}/nnrf-nfm/v1/nf-instances/{nfInstanceId}` | create or refresh the profile |
-| Heartbeat | `PATCH {nrf}/nnrf-nfm/v1/nf-instances/{nfInstanceId}` with `{"nfStatus":"REGISTERED"}` | keep the profile alive |
-| Deregister | `DELETE {nrf}/nnrf-nfm/v1/nf-instances/{nfInstanceId}` | remove on graceful shutdown |
+## 5. Qualification
 
-Requirements before enabling:
+`chf-nrf` starts a disposable `nrfd` on loopback and verifies 23 assertions:
+registration, discovery by an SMF-shaped query, profile fields, heartbeat
+counts, graceful deregistration, CHF restart (same instance id, no duplicate),
+NRF restart with re-registration, registration expiry while charging continues,
+recovery after the NRF returns, and rejection of an unsupported API version.
 
-1. HTTP/2 to the NRF with SBI JSON encoding and TLS per deployment.
-2. Registration retry and recovery after NRF restart; deregistration only on
-   graceful shutdown.
-3. Heartbeat interval from `ocs.chf.nrf.heartbeat` (default 10 s), never
-   shorter than the NRF validity expectation.
-4. Failure must not disable the charging listener: discovery is a control-plane
-   concern; financial service continues.
-5. Do not advertise operations that are not implemented. Only
-   `nchf-convergedcharging` Create/Update/Release are implemented; the profile
-   does not claim notification or SMS/IMS services.
-
-## 4. Deployed NRF observations
-
-The deployed NRF (`127.0.0.10:7777`) validates NF profiles generically: it
-requires `nfInstanceId`, `nfType` and `nfStatus`, stores the NF instance and
-resolves service names through `OpenAPI_service_name`, which already contains
-`nchf-convergedcharging`. There is no CHF-specific registration path, and no
-SMF in the deployed network performs Nchf discovery.
-
-Therefore registration would succeed technically but would advertise a service
-no consumer uses, while changing live service discovery — which is outside the
-current authorization. It is intentionally left as
-`PREPARED_NOT_STARTED`.
-
-## 5. Test plan (isolated only)
-
-1. Synthetic NRF on loopback: assert PUT body, path, content type and NF
-   instance id; return 201 then 200.
-2. Heartbeat: assert PATCH and that a transient failure is retried.
-3. Deregistration on graceful shutdown: assert DELETE exactly once.
-4. Restart: assert the same NF instance id and a repeat PUT, not a new
-   registration.
-5. Failure isolation: NRF unreachable does not stop the SBI listener or
-   financial execution.
-
-These tests must use a disposable NRF/synthetic peer, never the live NRF.
+Not exercised in this environment: NFStatusSubscribe (not required for a CHF
+that has no subscriptions), invalid NRF response bodies, and TLS client
+authentication against a live NRF.

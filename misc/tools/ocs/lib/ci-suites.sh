@@ -72,6 +72,7 @@ CI_FULL_SUITES=(
     chf-foundation
     chf-disabled
     chf-crash-recovery
+    chf-nrf
     diameter-gy
     reconciliation-suites
 )
@@ -121,6 +122,7 @@ ci_suite_title() {
         chf-foundation)         echo "Nchf_ConvergedCharging SBI foundation (HTTP/2, financial outcome)" ;;
         chf-disabled)           echo "CHF disabled default and existing runtime isolation" ;;
         chf-crash-recovery)     echo "Nchf Create daemon crash, durable recovery and replay" ;;
+        chf-nrf)                echo "CHF NRF registration, heartbeat, recovery and deregistration" ;;
         *) echo "$1" ;;
     esac
 }
@@ -264,6 +266,8 @@ ci_suite_run() {
             OCS_TEST_CHF=1 OCS_TEST_FAULT_POINT=after-service-grant \
                 OCS_TEST_FAULT_ACTION=crash \
                 ./misc/tools/ocs/test-chf-crash-recovery.sh ;;
+        chf-nrf)
+            ./misc/tools/ocs/test-chf-nrf.sh ;;
         reconciliation-suites)
             set -e
             for s in test-reconciliation.sh test-reconciliation-history.sh \
