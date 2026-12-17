@@ -29,6 +29,7 @@ CI_FAST_SUITES=(
     multi-service-usage
     sms-crash-smoke
     chf-foundation
+    chf-final-usage
 )
 
 # Full CI is the complete matrix: the fast subset plus every remaining suite.
@@ -70,8 +71,11 @@ CI_FULL_SUITES=(
     quarantine-recovery
     quarantine-update
     chf-foundation
+    chf-final-usage
     chf-disabled
     chf-crash-recovery
+    chf-final-usage-crash
+    chf-missing-final-usage
     chf-nrf
     chf-scp
     diameter-gy
@@ -125,6 +129,9 @@ ci_suite_title() {
         chf-crash-recovery)     echo "Nchf Create daemon crash, durable recovery and replay" ;;
         chf-nrf)                echo "CHF NRF registration, heartbeat, recovery and deregistration" ;;
         chf-scp)                echo "CHF SBI routing through SCP (NRF management and Nchf)" ;;
+        chf-final-usage)        echo "Nchf termination hold, final usage settlement and release identity" ;;
+        chf-final-usage-crash)  echo "Nchf final usage crash recovery at every financial write" ;;
+        chf-missing-final-usage) echo "Nchf HOLD bounded cleanup when final Release is missing" ;;
         *) echo "$1" ;;
     esac
 }
@@ -272,6 +279,12 @@ ci_suite_run() {
             ./misc/tools/ocs/test-chf-nrf.sh ;;
         chf-scp)
             ./misc/tools/ocs/test-chf-scp.sh ;;
+        chf-final-usage)
+            ./misc/tools/ocs/test-nchf-final-usage.sh ;;
+        chf-final-usage-crash)
+            ./misc/tools/ocs/test-nchf-final-usage-crash.sh ;;
+        chf-missing-final-usage)
+            ./misc/tools/ocs/test-nchf-hold-missing-usage.sh ;;
         reconciliation-suites)
             set -e
             for s in test-reconciliation.sh test-reconciliation-history.sh \
