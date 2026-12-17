@@ -33,6 +33,9 @@ extern "C" {
 #define OCS_DB_SETTLE_OK              OGS_OK
 #define OCS_DB_SETTLE_ALREADY_SETTLED 2   /* no active reservation found */
 #define OCS_DB_SETTLE_ERROR           OGS_ERROR  /* real DB error */
+#define OCS_DB_SETTLE_UNMATCHED_TAIL  8   /* positive usage without coverage */
+#define OCS_DB_SETTLE_CONFLICT        9   /* same operation, different coverage */
+#define OCS_DB_SETTLE_UNCOVERED_OVERUSE 10 /* strict tail exceeds available */
 
 #define OCS_DB_INSERT_OK              OGS_OK
 #define OCS_DB_INSERT_DUPLICATE       3   /* exact duplicate (idempotent) */
@@ -316,6 +319,8 @@ typedef struct ocs_db_gy_group_s {
     char unit[16];
     char mutation_id[OCS_GY_OUTCOME_ID_LEN];
     char usage_id[OCS_GY_OUTCOME_ID_LEN];
+    char usage_fingerprint[OCS_GY_OUTCOME_ID_LEN];
+    char outcome_note[64];
 
     int64_t requested_octets;
     int requested_present;
@@ -329,6 +334,9 @@ typedef struct ocs_db_gy_group_s {
 
     int64_t settled_used;
     int64_t settled_debit;
+    int64_t held_octets;
+    char hold_target_reservation_id[25];
+    int64_t settled_overuse;
     int service_state;   /* 0 pending, 1 settled, 2 authorized, 3 failed */
 } ocs_db_gy_group_t;
 
@@ -671,6 +679,26 @@ int ocs_db_settle_active_reservation_by_service(const char *imsi,
         uint32_t service_identifier, int service_identifier_present,
         uint64_t used_octets,
         int64_t *new_available, int *exhausted);
+
+/*
+ * Identity-aware settlement for the Nchf/Gy Update and Release path.
+ *
+ * operation_id and usage_fingerprint prove which request is being settled.
+ * With hold_mode set (termination Update), the reported usage is debited and
+ * any unspent entitlement is transferred to a linked HOLD reservation instead
+ * of being returned to available; the final Release then settles that hold.
+ * Positive usage with no matching active reservation or matching stored
+ * receipt returns OCS_DB_SETTLE_UNMATCHED_TAIL and never fabricates a debit.
+ */
+int ocs_db_settle_active_reservation_by_service_identified(const char *imsi,
+        const char *session_id, const char *apn,
+        uint32_t rating_group, int rating_group_present,
+        uint32_t service_identifier, int service_identifier_present,
+        uint64_t used_octets,
+        const char *operation_id, const char *usage_fingerprint,
+        int hold_mode,
+        int64_t *new_available, int *exhausted,
+        int64_t *held_octets, char *hold_target_id, size_t hold_target_len);
 
 /*
  * Read the service-scoped active reservation (session + APN + service

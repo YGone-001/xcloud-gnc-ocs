@@ -135,6 +135,11 @@ static void fill_pending_group(ocs_db_gy_group_t *dst,
             cc_request_type, cc_request_number, dst->mutation_id);
     ocs_gy_usage_id(imsi, session_id, &src->service,
             cc_request_type, cc_request_number, dst->usage_id);
+    (void)ocs_gy_usage_fingerprint(imsi, session_id, &src->service,
+            cc_request_type, cc_request_number,
+            src->used_total, src->used_total_present ? 1 : 0,
+            src->requested_octets, src->requested_present ? 1 : 0,
+            dst->usage_fingerprint);
 }
 
 /*
@@ -480,16 +485,115 @@ ocs_gy_exec_rc_t ocs_gy_execute_multi(const ocs_gy_request_t *req,
 
         /* 1. Settle the previous reservation of this service, if any. */
         if (!settled_already && (cc_request_type == 2 || cc_request_type == 3)) {
-            settle_rc = ocs_db_settle_active_reservation_by_service(
-                    imsi, session_id, apn,
-                    g->service.rating_group,
-                    g->service.rating_group_present,
-                    g->service.service_identifier,
-                    g->service.service_identifier_present,
-                    g->used_total, &new_available, &exhausted);
-            if (settle_rc == OCS_DB_SETTLE_ERROR) {
+            int hold_mode = 0;
+
+            /*
+             * Nchf termination hold.  When an Update will not be able to
+             * authorize a positive grant (policy/schema/session refusal), the
+             * unspent entitlement must stay reserved as a bounded non-forwarding
+             * HOLD until the terminating Release reports final usage instead of
+             * being returned to available for another session.
+             */
+            if (req->chf_identified && cc_request_type == 2) {
+                int can_grant = 1;
+                char sstate[24] = "";
+                ocs_db_tariff_rule_t pre_rule;
+                ocs_db_tariff_decision_t pre_dec;
+                ocs_gy_grant_policy_t pre_policy;
+                ocs_tariff_select_status_t pre_sel;
+
+                if (req->count > 1 && !ocs_db_usage_multi_ready())
+                    can_grant = 0;
+                if (can_grant &&
+                    (ocs_db_get_session_state(session_id, sstate,
+                         sizeof(sstate)) != OGS_OK ||
+                     strcmp(sstate, "active") != 0))
+                    can_grant = 0;
+                if (can_grant && plan_ok) {
+                    pre_sel = ocs_db_select_tariff_rule_u32(subscriber.plan_id,
+                            g->service.apn, g->service.rating_group,
+                            g->service.rating_group_present,
+                            g->service.service_identifier,
+                            g->service.service_identifier_present,
+                            &pre_rule, &pre_dec);
+                    if (pre_sel != OCS_TARIFF_SELECT_OK)
+                        can_grant = 0;
+                    else if (strcmp(pre_rule.charging_type, "data_volume") != 0)
+                        can_grant = 0;
+                    else {
+                        pre_policy = ocs_gy_resolve_grant(&plan, &pre_rule,
+                                pre_dec.rule_quota_present ? true : false,
+                                pre_dec.rule_validity_present ? true : false);
+                        if (!pre_policy.valid || pre_policy.grant <= 0)
+                            can_grant = 0;
+                    }
+                } else if (can_grant) {
+                    can_grant = 0;
+                }
+                if (!can_grant)
+                    hold_mode = 1;
+            }
+
+            if (req->chf_identified) {
+                int64_t held_out = 0;
+                char hold_target[25] = "";
+
+                settle_rc = ocs_db_settle_active_reservation_by_service_identified(
+                        imsi, session_id, apn,
+                        g->service.rating_group,
+                        g->service.rating_group_present,
+                        g->service.service_identifier,
+                        g->service.service_identifier_present,
+                        g->used_total,
+                        row->mutation_id, row->usage_fingerprint,
+                        hold_mode, &new_available, &exhausted,
+                        &held_out, hold_target, sizeof(hold_target));
+                if (settle_rc == OCS_DB_SETTLE_OK && held_out > 0) {
+                    row->held_octets = held_out;
+                    ogs_cpystrn(row->hold_target_reservation_id,
+                            hold_target,
+                            sizeof(row->hold_target_reservation_id));
+                    ogs_cpystrn(row->outcome_note, "hold_created",
+                            sizeof(row->outcome_note));
+                }
+            } else {
+                settle_rc = ocs_db_settle_active_reservation_by_service(
+                        imsi, session_id, apn,
+                        g->service.rating_group,
+                        g->service.rating_group_present,
+                        g->service.service_identifier,
+                        g->service.service_identifier_present,
+                        g->used_total, &new_available, &exhausted);
+            }
+            if (settle_rc == OCS_DB_SETTLE_ERROR ||
+                settle_rc == OCS_DB_SETTLE_UNMATCHED_TAIL ||
+                settle_rc == OCS_DB_SETTLE_CONFLICT ||
+                settle_rc == OCS_DB_SETTLE_UNCOVERED_OVERUSE) {
                 row->service_state = 3;
                 row->result_code = 5012;
+                if (settle_rc == OCS_DB_SETTLE_UNMATCHED_TAIL)
+                    ogs_cpystrn(row->outcome_note,
+                            "unmatched_positive_tail",
+                            sizeof(row->outcome_note));
+                else if (settle_rc == OCS_DB_SETTLE_CONFLICT)
+                    ogs_cpystrn(row->outcome_note,
+                            "settlement_identity_conflict",
+                            sizeof(row->outcome_note));
+                else if (settle_rc == OCS_DB_SETTLE_UNCOVERED_OVERUSE)
+                    ogs_cpystrn(row->outcome_note,
+                            "uncovered_overuse",
+                            sizeof(row->outcome_note));
+                else
+                    ogs_cpystrn(row->outcome_note,
+                            "settlement_error",
+                            sizeof(row->outcome_note));
+                if (settle_rc != OCS_DB_SETTLE_ERROR)
+                    ogs_error("[ocs] unresolved final usage imsi=%s session=%s "
+                              "service=%s type=%d number=%d used=%llu note=%s",
+                            imsi, session_id, row->service_key,
+                            (int)cc_request_type, (int)cc_request_number,
+                            (unsigned long long)g->used_total,
+                            row->outcome_note);
                 all_done = 0;
                 (void)ocs_db_gy_outcome_store_group(request_id,
                         order[i], row);

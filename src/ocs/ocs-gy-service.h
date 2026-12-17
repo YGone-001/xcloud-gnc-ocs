@@ -67,6 +67,7 @@ typedef struct ocs_gy_service_group_s {
 } ocs_gy_service_group_t;
 
 typedef struct ocs_gy_request_s {
+    bool chf_identified;       /* Nchf call: strict identity + final hold */
     int count;                 /* decoded groups kept (<= MAX) */
     int total;                 /* MSCC occurrences found in the message */
     bool oversized;            /* total > MAX */
@@ -125,6 +126,14 @@ int ocs_gy_mutation_id(const char *imsi, const char *session_id,
 int ocs_gy_usage_id(const char *imsi, const char *session_id,
         const ocs_gy_service_id_t *service,
         uint32_t cc_request_type, uint32_t cc_request_number,
+        char out[OCS_GY_SERVICE_ID_LEN]);
+
+/* Canonical fingerprint of the reported usage for one service operation. */
+int ocs_gy_usage_fingerprint(const char *imsi, const char *session_id,
+        const ocs_gy_service_id_t *service,
+        uint32_t cc_request_type, uint32_t cc_request_number,
+        uint64_t used_octets, int used_present,
+        uint64_t requested_octets, int requested_present,
         char out[OCS_GY_SERVICE_ID_LEN]);
 
 /*

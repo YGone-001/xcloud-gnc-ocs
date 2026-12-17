@@ -300,3 +300,38 @@ concrete plan. Summary:
 
 These are isolated, B-grade (isolated runtime) evidence. They are not a
 Diameter-to-Nchf interworking test and not a live 5G charging acceptance.
+## 15. Final usage hold and identity-aware Release settlement (2026-12-17)
+
+When a CHF Update terminates service (zero/absent grant with Final-Unit TERMINATE) the
+unspent entitlement is retained as a bounded non-forwarding HOLD reservation instead of being
+returned to available immediately:
+
+- The source reservation is settled with protocol 4 (`GY_MUTATION_PROTOCOL_HOLD`, plan fields
+  `settle_held`, `settle_hold_target`, `settle_hold_operation_id`,
+  `settle_hold_usage_fingerprint`). Debit is actual usage; the remaining entitlement is
+  transferred into an active `grant_cc_request_type="HOLD"` reservation (deterministic _id
+  derived from source reservation, operation identity and canonical usage fingerprint) while
+  `data_reserved` stays unchanged for that remainder.
+- The terminating Release settles the HOLD reservation with its final usage (totalVolume or
+  uplink+downlink). Example: grant 1800, Update 1575, final Release 80UL+104DL = 184 gives
+  total debit 1759, returned 41, zero outstanding reservation. Zero tail returns all 225;
+  exact 225 closes with 0 returned; a 1-octet excess is charged as bounded overuse only when
+  available funds cover it (no negative availability, no impact on other reservations).
+- Identity-aware settlement uses the reservation identity, operation identity (`settle_` /
+  `release` mutation id) and canonical usage fingerprint. A replay backed by the matching
+  durable reservation/receipt is idempotent; the same operation with a different usage
+  fingerprint is a conflict (HTTP 400); positive usage with no active reservation or matching
+  receipt is UNMATCHED_TAIL and persists a visible unresolved outcome (HTTP 500
+  FINAL_USAGE_UNRESOLVED) instead of returning 204 or recording a zero debit.
+- Uncovered overuse (availability insufficient) fails closed before any claim/plan write with
+  `uncovered_overuse`; the HOLD remains active and the outcome is visibly refused.
+- Crash recovery: an active reservation carrying a pending protocol-4 plan resumes the source
+  reservation, not the HOLD reservation created by its interrupted plan; the HOLD creation
+  is idempotent by deterministic _id. All claim/delta/finalise/usage/outcome crash boundaries
+  are covered by `test-nchf-final-usage-crash.sh`.
+- Bounded missing-final-report route: stale-session lifecycle cleanup settles a HOLD with zero
+  usage, returns the unspent entitlement and records `hold_state=released_without_final_usage`
+  and `final_usage_missing=true` with a warning, retaining evidence of unresolved exposure.
+- Schema evolution is additive: hold fields are optional, old reservations without them keep
+  default zero/empty values, and protocol-3 plans/records continue to follow the existing
+  contracts.

@@ -179,6 +179,27 @@ int ocs_gy_usage_id(const char *imsi, const char *session_id,
             cc_request_type, cc_request_number, out);
 }
 
+int ocs_gy_usage_fingerprint(const char *imsi, const char *session_id,
+        const ocs_gy_service_id_t *service,
+        uint32_t cc_request_type, uint32_t cc_request_number,
+        uint64_t used_octets, int used_present,
+        uint64_t requested_octets, int requested_present,
+        char out[OCS_GY_SERVICE_ID_LEN])
+{
+    char key[OCS_GY_SERVICE_KEY_LEN];
+    char canonical[1024];
+
+    if (!service || ocs_gy_service_id_key(service, key, sizeof(key)) != 0)
+        return -1;
+    snprintf(canonical, sizeof(canonical),
+            "gy.usagefp|%s|%s|%s|%u|%u|used:%d:%llu|req:%d:%llu",
+            imsi ? imsi : "", session_id ? session_id : "", key,
+            cc_request_type, cc_request_number,
+            used_present ? 1 : 0, (unsigned long long)used_octets,
+            requested_present ? 1 : 0, (unsigned long long)requested_octets);
+    return hash_identity(canonical, out);
+}
+
 /* ------------------------------------------------------------------ */
 /* Grant policy                                                        */
 /* ------------------------------------------------------------------ */

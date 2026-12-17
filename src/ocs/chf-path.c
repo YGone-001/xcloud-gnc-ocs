@@ -580,6 +580,7 @@ static int build_gy_request(const ocs_chf_request_t *cr,
     int i;
 
     memset(req, 0, sizeof(*req));
+    req->chf_identified = true;
     req->count = cr->service_count;
     req->total = cr->service_count;
     for (i = 0; i < cr->service_count; i++) {
@@ -813,8 +814,50 @@ static int execute_charging(const ocs_chf_request_t *cr, ocs_chf_op_t op,
         return -1;
     }
     if (rc != OCS_GY_EXEC_OK && rc != OCS_GY_EXEC_REPLAY) {
+        ocs_db_gy_outcome_t failed;
+        char rid[OCS_GY_OUTCOME_ID_LEN];
+        int k;
+
         *status = 500;
         *cause = "CHARGING_EXECUTION_FAILED";
+        if (ocs_gy_request_id(cr->imsi, session_id, type,
+                    cr->invocation_sequence, rid) == 0 &&
+            ocs_db_gy_outcome_load(rid, &failed) == OCS_DB_OUTCOME_EXISTS) {
+            for (k = 0; k < failed.group_count; k++) {
+                if (!strcmp(failed.groups[k].outcome_note,
+                            "unmatched_positive_tail") ||
+                    !strcmp(failed.groups[k].outcome_note,
+                            "uncovered_overuse")) {
+                    *cause = "FINAL_USAGE_UNRESOLVED";
+                    break;
+                }
+                if (!strcmp(failed.groups[k].outcome_note,
+                            "settlement_identity_conflict")) {
+                    *cause = "FINAL_USAGE_IDENTITY_CONFLICT";
+                    break;
+                }
+            }
+        }
+        return -1;
+    }
+    if (outcome->cca_result != 2001) {
+        int k;
+        *status = 500;
+        *cause = "CHARGING_EXECUTION_REFUSED";
+        for (k = 0; k < outcome->group_count; k++) {
+            if (!strcmp(outcome->groups[k].outcome_note,
+                        "unmatched_positive_tail") ||
+                !strcmp(outcome->groups[k].outcome_note,
+                        "uncovered_overuse")) {
+                *cause = "FINAL_USAGE_UNRESOLVED";
+                break;
+            }
+            if (!strcmp(outcome->groups[k].outcome_note,
+                        "settlement_identity_conflict")) {
+                *cause = "FINAL_USAGE_IDENTITY_CONFLICT";
+                break;
+            }
+        }
         return -1;
     }
 
