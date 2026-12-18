@@ -452,14 +452,27 @@ ocs_gy_exec_rc_t ocs_gy_execute_multi(const ocs_gy_request_t *req,
         if (resuming) {
             int64_t existing_reserved = 0;
             int granted_by_this = 0;
+            int renew_pending = 0;
 
             /*
-             * Adopt only a reservation this request granted. An active
-             * reservation of the same service created by an earlier request is
-             * the one this CCR-U still has to settle; adopting it would skip
-             * the settlement and the new grant.
+             * A protocol-5 renewal may have created its target reservation
+             * before the source finish/crash boundary. Resume the source
+             * settlement through the renewal path; adopting the target here
+             * would strand the source receipt and the renewal admission.
              */
-            if (ocs_db_active_reservation_granted_by(session_id, apn,
+            if (cc_request_type == 2) {
+                renew_pending = ocs_db_gy_renew_operation_present(imsi,
+                        session_id, apn,
+                        g->service.rating_group,
+                        g->service.rating_group_present,
+                        g->service.service_identifier,
+                        g->service.service_identifier_present,
+                        row->mutation_id, row->usage_fingerprint);
+                if (renew_pending < 0)
+                    return OCS_GY_EXEC_ERROR;
+            }
+            if (!renew_pending &&
+                ocs_db_active_reservation_granted_by(session_id, apn,
                         g->service.rating_group,
                         g->service.rating_group_present,
                         g->service.service_identifier,
@@ -624,7 +637,34 @@ ocs_gy_exec_rc_t ocs_gy_execute_multi(const ocs_gy_request_t *req,
                     gy_exec_point("after-service-settle");
                     continue;
                 }
-                settle_rc = renew_rc;
+                if (renew_rc == OCS_DB_SETTLE_NOT_ADMITTED) {
+                    /*
+                     * Cleanup or termination already owns this session.  Do
+                     * not renew or create a new reservation; settle the usage
+                     * reported by this request against the existing source (if
+                     * still claimable) and let the state gate withhold any
+                     * grant below.
+                     */
+                    ogs_warn("[ocs] renewal refused by session ownership: "
+                             "imsi=%s session=%s service=%s type=%d number=%d",
+                            imsi, session_id, row->service_key,
+                            (int)cc_request_type, (int)cc_request_number);
+                    settle_rc =
+                        ocs_db_settle_active_reservation_by_service_identified(
+                            imsi, session_id, apn,
+                            g->service.rating_group,
+                            g->service.rating_group_present,
+                            g->service.service_identifier,
+                            g->service.service_identifier_present,
+                            g->used_total,
+                            row->mutation_id, row->usage_fingerprint,
+                            hold_mode, &new_available, &exhausted,
+                            NULL, NULL, 0);
+                    ogs_cpystrn(row->outcome_note, "renewal_not_admitted",
+                            sizeof(row->outcome_note));
+                } else {
+                    settle_rc = renew_rc;
+                }
             } else if (req->chf_identified) {
                 int64_t held_out = 0;
                 char hold_target[25] = "";

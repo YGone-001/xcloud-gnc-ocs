@@ -17,4 +17,10 @@ int ocs_fault_init(void);
 /* True when a failpoint is armed for this process. */
 int ocs_fault_active(void);
 
+/*
+ * Explicit fault point for code paths without a registered callback hook.
+ * Returns 1 only when action=fail matched and fired; crash exits, hold waits.
+ */
+int ocs_fault_test_point(const char *point);
+
 #endif /* OCS_FAULT_H */

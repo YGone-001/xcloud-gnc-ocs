@@ -46,6 +46,8 @@ crash-smoke additions, which add roughly 100–110 s.
 | `chf-foundation` | real HTTP/2 Nchf Create/Update/Release, replay, conflict, sequence and validation (~25 s) |
 | `chf-final-usage` | real Nchf termination HOLD, 184/0/225/226-octet final tails, replay/conflict, competing reservation and two services |
 | `chf-late-release` | late nonzero/zero/missing Release after cleanup, replay/restart/conflict and Gy isolation |
+| `renewal-ownership` | protocol-5 renewal durable admission vs cleanup, Gy and Nchf barriers, cleanup-first refusal |
+| `nchf-late-outcome-failure` | late outcome begin/group/finish failure and crash honesty, resume/replay/conflict |
 
 A Fast failure blocks deployment of that candidate.
 
@@ -70,7 +72,7 @@ qualification milestones. It runs the complete matrix: the Fast subset plus
 `chf-final-usage-crash`, `chf-missing-final-usage`, `chf-late-release`,
 `gy-nchf-shared-account`, `gy-nchf-mixed-crash`, `chf-nrf`, `chf-scp`.
 
-The registry currently holds 22 Fast and 49 Full entries. Multi-service financial suites
+The registry currently holds 24 Fast and 51 Full entries. Multi-service financial suites
 (`gy-multi-exec`, `diameter-gy`, `multi-service-*`) run with `OCS_TEST_USAGE_SCHEMA=service`;
 the compatibility suite deliberately runs `none`, `legacy`, `both`, `partial`, `wrong_order`
 and `extra_unique` to prove the fail-closed policy.
@@ -193,7 +195,7 @@ is not PASS, and a Fast pass is not a Full pass.
 | session lifecycle cleanup | `session-lifecycle` | yes | yes | yes |
 | Diameter protocol smoke (Gy, Ro voice, Ro SMS) | `diameter-smoke` | yes | yes | yes |
 | Daemon crash at two boundaries | `daemon-crash-smoke` | yes | yes | yes |
-| Daemon crash at every durable boundary (15) | `daemon-crash-recovery` | no | yes | yes |
+| Daemon crash at every durable boundary (17) | `daemon-crash-recovery` | no | yes | yes |
 | Session closure race with CCR-U | `session-closure-race` | yes | yes | yes |
 | Diameter Gy integration | `diameter-gy` | no | yes | yes |
 | reconciliation + repair (9 scripts) | `reconciliation-suites` | no | yes | yes |
@@ -202,6 +204,8 @@ is not PASS, and a Fast pass is not a Full pass.
 | Nchf final usage crash boundaries | `chf-final-usage-crash` | no | yes | yes |
 | Nchf HOLD missing final Release cleanup | `chf-missing-final-usage` | no | yes | yes |
 | Late Release after resource cleanup | `chf-late-release` | yes | yes | yes |
+| Protocol-5 renewal vs cleanup ownership | `renewal-ownership` | yes | yes | yes |
+| Late outcome persistence failure/crash honesty | `nchf-late-outcome-failure` | yes | yes | yes |
 | Gy+Nchf shared-account concurrency | `gy-nchf-shared-account` | no | yes | yes |
 | Mixed-protocol crash recovery | `gy-nchf-mixed-crash` | no | yes | yes |
 | CHF disabled default | `chf-disabled` | no | yes | yes |
@@ -234,16 +238,19 @@ is not PASS, and a Fast pass is not a Full pass.
 
 Any failure logs a refusal and leaves the daemon unarmed; a stray variable in production cannot arm
 it. The action is `crash` (`_exit(90)`: no shutdown path, durable state exactly as the boundary
-wrote it) or `hold` (wait for a release file, to open a race window deterministically).
-`OCS_TEST_FAULT_SKIP` skips the first N matches, so a point shared by CCR-I and CCR-U can be reached
-on the later request.
+wrote it), `hold` (wait for a release file, to open a race window deterministically), or
+`fail` (explicit internal fault points return an operation failure without exiting; callers
+must not treat an unpersisted write as success). `OCS_TEST_FAULT_SKIP` skips the first N
+matches, so a point shared by CCR-I and CCR-U can be reached on the later request.
 
 Boundaries: `after-outcome-begin`, `after-alloc-intent`, `after-alloc-claim`,
 `after-alloc-balance`, `before-alloc-activate`, `after-alloc-activate`,
 `after-alloc-commit`, `after-service-grant`, `before-outcome-finish`,
 `after-outcome-finish`, `after-settle-claim`, `after-settle-delta`,
 `before-settle-finalise`, `after-service-settle`, `after-archive`,
-`session-cleanup`, `session-cleanup-remaining`, `before-session-close`.
+`session-cleanup`, `session-cleanup-remaining`, `before-session-close`, `after-renew-admit`,
+and the late-outcome persistence boundaries `late-outcome-begin`, `late-outcome-group`,
+`late-outcome-finish`, `late-outcome-after-finish`.
 
 Each crash scenario asserts: the marker exists, the daemon is gone, the interrupted durable state,
 a fresh daemon recovers on the same database, the retransmitted request is answered once, exactly
@@ -261,4 +268,11 @@ stranded on the closed session.
 - `gy-nchf-mixed-crash` (Full): isolated OCS crash at renewal/HOLD commit boundaries while
   the peer session stays active; replay resumes exactly once.
 
-Registry: Fast 22 / Full 49.
+- `renewal-ownership` (Fast+Full): protocol-5 renewal durable admission barrier
+  (`after-renew-admit`), cleanup blocked while renewal owns the session, Nchf serialized
+  renewal barrier, and cleanup-first refusal with no new reservation/grant.
+- `nchf-late-outcome-failure` (Fast+Full): begin/group/finish bounded fail and daemon crash;
+  no 410/404 before state=1 persists; partial state=0 resumed by same identity/fingerprint;
+  replay/conflict preserve usage and balance.
+
+Registry: Fast 24 / Full 51.

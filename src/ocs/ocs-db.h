@@ -36,6 +36,7 @@ extern "C" {
 #define OCS_DB_SETTLE_UNMATCHED_TAIL  8   /* positive usage without coverage */
 #define OCS_DB_SETTLE_CONFLICT        9   /* same operation, different coverage */
 #define OCS_DB_SETTLE_UNCOVERED_OVERUSE 10 /* strict tail exceeds available */
+#define OCS_DB_SETTLE_NOT_ADMITTED     11 /* renewal admission refused: cleanup/termination owns session */
 
 #define OCS_DB_INSERT_OK              OGS_OK
 #define OCS_DB_INSERT_DUPLICATE       3   /* exact duplicate (idempotent) */
@@ -734,6 +735,11 @@ typedef struct ocs_db_renew_result_s {
     int replayed;
 } ocs_db_renew_result_t;
 
+int ocs_db_gy_renew_operation_present(const char *imsi,
+        const char *session_id, const char *apn,
+        uint32_t rating_group, int rating_group_present,
+        uint32_t service_identifier, int service_identifier_present,
+        const char *operation_id, const char *usage_fingerprint);
 int ocs_db_renew_active_reservation_by_service_identified(
         const char *imsi, const char *session_id, const char *apn,
         uint32_t rating_group, int rating_group_present,

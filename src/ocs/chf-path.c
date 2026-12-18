@@ -25,6 +25,7 @@
 #include "chf-identity.h"
 #include "chf-path.h"
 
+#include "ocs-fault.h"
 #include "ocs-db.h"
 #include "ocs-gy-exec.h"
 
@@ -727,6 +728,32 @@ static int chf_late_fill_group(ocs_db_gy_group_t *dst,
     return 0;
 }
 
+static const char *chf_late_note_from_outcome(
+        const ocs_db_gy_outcome_t *o)
+{
+    int i;
+
+    if (!o)
+        return NULL;
+    for (i = 0; i < o->group_count && i < OCS_GY_OUTCOME_MAX_GROUPS; i++) {
+        int status = 0;
+        const char *cause = NULL;
+        const char *note = o->groups[i].outcome_note;
+
+        if (chf_late_outcome_disposition(note, &status, &cause))
+            return note;
+    }
+    return NULL;
+}
+
+/*
+ * Persist the late-invocation outcome completely before any disposition
+ * implies a durable receipt.  begin/store_group/finish failures and crashes
+ * leave the outcome in state 0 (never completed); the same request identity
+ * and fingerprint resume that partial record, while a conflicting payload is
+ * rejected without overwrite.  Returns 0 only after state=1 is durable,
+ * -2 on identity conflict, -1 on persistence failure.
+ */
 static int chf_persist_late_outcome(const ocs_chf_request_t *cr,
         const ocs_gy_request_t *gy_req, const char *session_id,
         uint32_t type, const char *note, uint32_t cca_result)
@@ -763,26 +790,68 @@ static int chf_persist_late_outcome(const ocs_chf_request_t *cr,
         pending.groups[i].result_code = (uint32_t)cca_result;
     }
 
+    if (ocs_fault_test_point("late-outcome-begin"))
+        return -1;
     orc = ocs_db_gy_outcome_begin(&pending);
     if (orc == OCS_DB_OUTCOME_EXISTS) {
         ocs_db_gy_outcome_t existing;
+
         if (ocs_db_gy_outcome_load(request_id, &existing) !=
                 OCS_DB_OUTCOME_EXISTS)
             return -1;
         if (strcmp(existing.fingerprint, fingerprint) != 0)
             return -2;
-        return 0;
-    }
-    if (orc != OCS_DB_OUTCOME_OK)
+        if (existing.state == 1)
+            return 0;
+        if (existing.state != 0)
+            return -1;
+        /* Partial record from an interrupted begin/group/finish: resume it. */
+    } else if (orc != OCS_DB_OUTCOME_OK) {
         return -1;
+    }
+
     for (i = 0; i < gy_req->count; i++) {
+        if (ocs_fault_test_point("late-outcome-group"))
+            return -1;
         if (ocs_db_gy_outcome_store_group(request_id, i,
                     &pending.groups[i]) != OGS_OK)
             return -1;
     }
+    if (ocs_fault_test_point("late-outcome-finish"))
+        return -1;
     if (ocs_db_gy_outcome_finish(request_id, cca_result, 1) != OGS_OK)
         return -1;
+    if (ocs_fault_test_point("late-outcome-after-finish"))
+        return -1;
     return 0;
+}
+
+static int chf_late_persist_and_refuse(const ocs_chf_request_t *cr,
+        const ocs_gy_request_t *gy_req, const char *session_id,
+        uint32_t type, const char *note, int *status, const char **cause)
+{
+    int prc = chf_persist_late_outcome(cr, gy_req, session_id, type,
+            note, 5012);
+
+    if (prc == -2) {
+        *status = 400;
+        *cause = "REQUEST_IDENTITY_CONFLICT";
+        return -1;
+    }
+    if (prc != 0) {
+        ogs_error("[ocs-chf] late outcome persistence failed imsi=%s "
+                  "session=%s type=%u seq=%u note=%s",
+                cr->imsi, session_id, type, cr->invocation_sequence,
+                note ? note : "");
+        *status = 503;
+        *cause = "LATE_USAGE_OUTCOME_PERSIST_FAILED";
+        return -1;
+    }
+    if (!chf_late_outcome_disposition(note, status, cause)) {
+        *status = 500;
+        *cause = "LATE_OUTCOME_DISPOSITION_FAILED";
+    }
+    return -1;
 }
 
 static cJSON *build_charging_response(const ocs_chf_request_t *cr,
@@ -897,24 +966,32 @@ static int execute_charging(const ocs_chf_request_t *cr, ocs_chf_op_t op,
                 return -1;
             }
             if (orc == OCS_DB_OUTCOME_EXISTS) {
+                const char *late_note =
+                        chf_late_note_from_outcome(&existing);
+
                 if (strcmp(existing.fingerprint, fp) != 0) {
                     *status = 400;
                     *cause = "REQUEST_IDENTITY_CONFLICT";
                     return -1;
                 }
-                if (existing.state >= 1) {
-                    int k;
-                    for (k = 0; k < existing.group_count; k++) {
-                        int late_status = 0;
-                        const char *late_cause = NULL;
-                        if (chf_late_outcome_disposition(
-                                    existing.groups[k].outcome_note,
-                                    &late_status, &late_cause)) {
-                            *status = late_status;
-                            *cause = late_cause;
-                            return -1;
-                        }
+                if (late_note) {
+                    int late_status = 0;
+                    const char *late_cause = NULL;
+
+                    if (existing.state == 1 &&
+                        chf_late_outcome_disposition(late_note,
+                            &late_status, &late_cause)) {
+                        *status = late_status;
+                        *cause = late_cause;
+                        return -1;
                     }
+                    if (existing.state == 0)
+                        return chf_late_persist_and_refuse(cr, &gy_req,
+                                session_id, type, late_note,
+                                status, cause);
+                    *status = 500;
+                    *cause = "OUTCOME_RECOVERY_REQUIRED";
+                    return -1;
                 }
                 /* Committed/in-progress outcome: let normal replay/resume run. */
             } else {
@@ -923,16 +1000,8 @@ static int execute_charging(const ocs_chf_request_t *cr, ocs_chf_op_t op,
                     "final_usage_unresolved_after_release" :
                     "resource_missing_zero_tail";
 
-                (void)chf_persist_late_outcome(cr, &gy_req, session_id,
-                        type, note, 5012);
-                if (reported > 0) {
-                    *status = 410;
-                    *cause = "FINAL_USAGE_UNRESOLVED_AFTER_RELEASE";
-                } else {
-                    *status = 404;
-                    *cause = "CHARGING_DATA_REF_NOT_FOUND";
-                }
-                return -1;
+                return chf_late_persist_and_refuse(cr, &gy_req,
+                        session_id, type, note, status, cause);
             }
         }
 
@@ -960,20 +1029,28 @@ static int execute_charging(const ocs_chf_request_t *cr, ocs_chf_op_t op,
             if (ocs_gy_request_id(cr->imsi, session_id, type,
                         cr->invocation_sequence, request_id) == 0 &&
                 ocs_db_gy_outcome_load(request_id, &existing) ==
-                    OCS_DB_OUTCOME_EXISTS &&
-                existing.state >= 1) {
-                int late_status = 0;
-                const char *late_cause = NULL;
-                int k;
+                    OCS_DB_OUTCOME_EXISTS) {
+                const char *late_note =
+                        chf_late_note_from_outcome(&existing);
 
-                for (k = 0; k < existing.group_count; k++) {
-                    if (chf_late_outcome_disposition(
-                                existing.groups[k].outcome_note,
-                                &late_status, &late_cause)) {
+                if (late_note) {
+                    int late_status = 0;
+                    const char *late_cause = NULL;
+
+                    if (existing.state == 1 &&
+                        chf_late_outcome_disposition(late_note,
+                            &late_status, &late_cause)) {
                         *status = late_status;
                         *cause = late_cause;
                         return -1;
                     }
+                    if (existing.state == 0)
+                        return chf_late_persist_and_refuse(cr, &gy_req,
+                                session_id, type, late_note,
+                                status, cause);
+                    *status = 500;
+                    *cause = "OUTCOME_RECOVERY_REQUIRED";
+                    return -1;
                 }
             }
         }
@@ -991,16 +1068,8 @@ static int execute_charging(const ocs_chf_request_t *cr, ocs_chf_op_t op,
                 "final_usage_unresolved_after_release" :
                 "resource_released_zero_tail";
 
-            (void)chf_persist_late_outcome(cr, &gy_req, session_id,
-                    type, note, 5012);
-            if (reported > 0) {
-                *status = 410;
-                *cause = "FINAL_USAGE_UNRESOLVED_AFTER_RELEASE";
-            } else {
-                *status = 410;
-                *cause = "CHARGING_DATA_RESOURCE_RELEASED";
-            }
-            return -1;
+            return chf_late_persist_and_refuse(cr, &gy_req,
+                    session_id, type, note, status, cause);
         }
     }
 

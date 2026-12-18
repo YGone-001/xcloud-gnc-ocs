@@ -31,6 +31,8 @@ CI_FAST_SUITES=(
     chf-foundation
     chf-final-usage
     chf-late-release
+    renewal-ownership
+    nchf-late-outcome-failure
 )
 
 # Full CI is the complete matrix: the fast subset plus every remaining suite.
@@ -74,6 +76,8 @@ CI_FULL_SUITES=(
     chf-foundation
     chf-final-usage
     chf-late-release
+    renewal-ownership
+    nchf-late-outcome-failure
     gy-nchf-shared-account
     gy-nchf-mixed-crash
     chf-disabled
@@ -137,6 +141,8 @@ ci_suite_title() {
         chf-final-usage-crash)  echo "Nchf final usage crash recovery at every financial write" ;;
         chf-missing-final-usage) echo "Nchf HOLD bounded cleanup when final Release is missing" ;;
         chf-late-release)       echo "Late Release after resource cleanup, nonzero/zero/missing and Gy isolation" ;;
+        renewal-ownership)      echo "Protocol-5 renewal admission versus cleanup ownership" ;;
+        nchf-late-outcome-failure) echo "Late outcome persistence failure/crash honesty and resume" ;;
         gy-nchf-shared-account) echo "Gy+Nchf shared-account concurrency, renewal carry and unit isolation" ;;
         gy-nchf-mixed-crash)    echo "Mixed-protocol crash recovery for renewal and HOLD" ;;
         *) echo "$1" ;;
@@ -294,6 +300,10 @@ ci_suite_run() {
             ./misc/tools/ocs/test-nchf-hold-missing-usage.sh ;;
         chf-late-release)
             ./misc/tools/ocs/test-nchf-late-release.sh ;;
+        renewal-ownership)
+            ./misc/tools/ocs/test-renewal-ownership.sh ;;
+        nchf-late-outcome-failure)
+            ./misc/tools/ocs/test-nchf-late-outcome-failure.sh ;;
         gy-nchf-shared-account)
             ./misc/tools/ocs/test-gy-nchf-shared-account.sh ;;
         gy-nchf-mixed-crash)

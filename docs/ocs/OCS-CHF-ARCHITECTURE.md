@@ -386,3 +386,43 @@ returned to available immediately:
   with identical apparent request identifiers remain financially isolated.
 - CI registry now contains Fast 22 / Full 49 entries, including `chf-late-release`,
   `gy-nchf-shared-account` and `gy-nchf-mixed-crash`.
+
+## 17. Dual-repo release gate closure: renewal ownership and honest late outcome (2026-12-18)
+
+### 17.1 Renewal vs cleanup/termination ownership
+- Protocol-5 renewal now installs a durable session admission token through
+  `ocs_db_session_admit()` (deterministic id derived from session/service/operation/fingerprint)
+  before any source settlement or target reservation mutation. Cleanup and termination claims
+  use the existing conditional update requiring `admission_count == 0`, so a renewal winner
+  cannot be prematurely claimed while its source/target mutation is in flight.
+- If cleanup or termination already claimed the session (state not active), renewal admission
+  fails with `OCS_DB_SETTLE_NOT_ADMITTED`. The execution path then settles reported usage
+  against the existing source without renewing, and the session state gate withholds any new
+  grant (5012/no grant); no target reservation is created. A renewal winner releases its
+  admission after the atomic source/target settlement returns; crash at `after-renew-admit`
+  leaves the durable token to be adopted by the same request identity on retry (or reclaimed by
+  the bounded stale-admission sweep after an incarnation change).
+- The new `renewal-ownership` suite (Fast+Full) drives real Gy and Nchf protocol-5 renewals to
+  `after-renew-admit` hold, proves cleanup cannot claim, verifies the atomic contract
+  (`before release: 0/800/9200/1` for Gy; `0/1000/9000/1` for Nchf; no target reservation),
+  releases and verifies one carried target settlement; a cleanup-first case proves a late CCR-U
+  returns 5012 with no grant and no target reservation. The legacy `session-admission-race`
+  suite remains on the legacy UPDATE allocation path with its original deterministic assertions
+  (18/18).
+
+### 17.2 Late usage outcome persistence must precede any receipt-like disposition
+- `chf_persist_late_outcome()` returns success only after begin + all group writes + finish
+  have durably produced state=1. An existing state=0 record with the same request identity and
+  fingerprint is resumed; a different fingerprint returns conflict (-2 -> HTTP 400
+  `REQUEST_IDENTITY_CONFLICT`) without overwrite. Persistence failure returns -1 and the
+  handler responds HTTP 503 cause `LATE_USAGE_OUTCOME_PERSIST_FAILED`, never 404/410 as if a
+  durable closure/unresolved receipt existed. A completed state=1 record replays its durable
+  410 disposition with no new financial effect.
+- Explicit isolated fault points `late-outcome-begin`, `late-outcome-group`,
+  `late-outcome-finish`, `late-outcome-after-finish` support bounded `fail` and daemon
+  `crash` injection. The new `nchf-late-outcome-failure` suite (Fast+Full) proves begin/group/
+  finish failures and begin/group/finish crashes never fabricate a receipt; after failure or
+  restart the same identity/fingerprint completes exactly once and conflict does not overwrite.
+- Registry now Fast 24 / Full 51, including `renewal-ownership` and
+  `nchf-late-outcome-failure`; the daemon crash matrix includes the `after-renew-admit` update
+  boundary (17 boundaries).

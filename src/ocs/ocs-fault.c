@@ -163,12 +163,12 @@ static void hold_until_released(const char *point)
             point, fault_timeout);
 }
 
-static void fault_point_hit(const char *point)
+static int fault_point_check(const char *point)
 {
     if (!fault_armed || fault_fired)
-        return;
+        return 0;
     if (!point || strcmp(point, fault_point) != 0)
-        return;
+        return 0;
 
     /*
      * A point shared by several requests (for example after-service-grant on
@@ -177,7 +177,7 @@ static void fault_point_hit(const char *point)
      */
     fault_matches++;
     if (fault_matches <= fault_skip)
-        return;
+        return 0;
 
     fault_fired = 1;
     write_marker(point);
@@ -186,7 +186,13 @@ static void fault_point_hit(const char *point)
         ogs_warn("[ocs-fault] holding at %s (release file %s)",
                 point, fault_release[0] ? fault_release : "-");
         hold_until_released(point);
-        return;
+        return 0;
+    }
+
+    if (strcmp(fault_action, "fail") == 0) {
+        ogs_error("[ocs-fault] failing operation at %s (pid %d)",
+                point, (int)getpid());
+        return 1;
     }
 
     /*
@@ -197,6 +203,17 @@ static void fault_point_hit(const char *point)
      */
     ogs_error("[ocs-fault] crashing at %s (pid %d)", point, (int)getpid());
     _exit(90);
+    return 0;
+}
+
+static void fault_point_hit(const char *point)
+{
+    (void)fault_point_check(point);
+}
+
+int ocs_fault_test_point(const char *point)
+{
+    return fault_point_check(point);
 }
 
 int ocs_fault_active(void)
@@ -228,7 +245,8 @@ int ocs_fault_init(void)
     ogs_cpystrn(fault_action, action && action[0] ? action : "crash",
             sizeof(fault_action));
     if (strcmp(fault_action, "crash") != 0 &&
-        strcmp(fault_action, "hold") != 0) {
+        strcmp(fault_action, "hold") != 0 &&
+        strcmp(fault_action, "fail") != 0) {
         ogs_error("[ocs-fault] refused: unknown action '%s'", fault_action);
         return 0;
     }

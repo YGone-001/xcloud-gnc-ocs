@@ -4394,6 +4394,68 @@ int ocs_db_insert_usage_with_cca(const char *session_id, const char *imsi,
             "created_at", BCON_UTF8(timestamp));
 
     ogs_thread_mutex_lock(&ctx->db_lock);
+    /*
+     * Check the canonical usage identity before insert so recovery without
+     * the unique index (isolated schema=none) still resumes idempotently.
+     * With the production unique index the insert remains the final fence.
+     */
+    {
+        bson_t *eq = BCON_NEW(
+                "session_id", BCON_UTF8(session_id ? session_id : ""),
+                "cc_request_type", BCON_UTF8(type_str),
+                "cc_request_number", BCON_INT32(cc_request_number),
+                "service_key", BCON_UTF8(service_key));
+        bson_t *eo = BCON_NEW("limit", BCON_INT64(1));
+        mongoc_cursor_t *ec = mongoc_collection_find_with_opts(
+                (mongoc_collection_t *)db_state.collection.usage,
+                eq, eo, NULL);
+        const bson_t *existing = NULL;
+        int duplicate = 0;
+        int conflict = 0;
+
+        if (mongoc_cursor_next(ec, &existing)) {
+            bson_iter_t it;
+            int64_t t = -1, g = -1;
+
+            if (bson_iter_init_find(&it, existing, "total_octets") &&
+                BSON_ITER_HOLDS_NUMBER(&it))
+                t = bson_iter_as_int64(&it);
+            if (bson_iter_init_find(&it, existing, "granted_octets") &&
+                BSON_ITER_HOLDS_NUMBER(&it))
+                g = bson_iter_as_int64(&it);
+            if (t == (int64_t)total_octets && g == (int64_t)granted_octets)
+                duplicate = 1;
+            else
+                conflict = 1;
+        }
+        if (mongoc_cursor_error(ec, &error)) {
+            mongoc_cursor_destroy(ec);
+            bson_destroy(eq);
+            bson_destroy(eo);
+            ogs_thread_mutex_unlock(&ctx->db_lock);
+            bson_destroy(doc);
+            ogs_error("[ocs] Usage identity precheck failed: %s",
+                    error.message);
+            return OCS_DB_INSERT_ERROR;
+        }
+        mongoc_cursor_destroy(ec);
+        bson_destroy(eq);
+        bson_destroy(eo);
+        if (duplicate) {
+            ogs_thread_mutex_unlock(&ctx->db_lock);
+            bson_destroy(doc);
+            return OCS_DB_INSERT_DUPLICATE;
+        }
+        if (conflict) {
+            ogs_thread_mutex_unlock(&ctx->db_lock);
+            bson_destroy(doc);
+            ogs_error("[ocs] Usage identity conflict: session=%s type=%s "
+                      "req_num=%d service=%s",
+                    session_id, type_str, cc_request_number,
+                    service_key[0] ? service_key : "-");
+            return OCS_DB_INSERT_ERROR;
+        }
+    }
     if (!mongoc_collection_insert(
             (mongoc_collection_t *)db_state.collection.usage,
             MONGOC_INSERT_NONE, doc, NULL, &error)) {
@@ -6490,6 +6552,18 @@ int ocs_db_settle_active_reservation_by_service_identified(const char *imsi,
     }
 }
 
+static int gy_hash_token24(const char *canonical, char out[25]);
+static void gy_renew_notify_test_point(const char *point);
+
+static int gy_renew_finish_admission(const char *session_id,
+        const char *admission_id, int rc)
+{
+    if (ocs_db_session_release_admission(session_id, admission_id) != OGS_OK)
+        ogs_error("[ocs] renew admission release deferred: session=%s "
+                  "admission=%s", session_id, admission_id);
+    return rc;
+}
+
 /*
  * Identity-aware renewal with remaining-entitlement carry.
  *
@@ -6517,6 +6591,7 @@ int ocs_db_renew_active_reservation_by_service_identified(
     char source_state[24] = "";
     int64_t rec_granted = 0, rec_carried = 0, rec_reserved = 0;
     char rec_target[25] = "";
+    char admit_id[25] = "";
     int rc;
 
     if (result)
@@ -6623,13 +6698,42 @@ int ocs_db_renew_active_reservation_by_service_identified(
         }
     }
 
+    /*
+     * Protocol-5 renewal shares the session admission barrier with cleanup
+     * and termination.  Installing the durable token before any source/target
+     * mutation makes cleanup and termination CAS fail while the renewal is in
+     * flight; if cleanup or termination already claimed the session, the CAS
+     * here fails and the caller must not create a new grant.
+     */
+    {
+        char canonical[512];
+        char renew_admit_id[25];
+
+        snprintf(canonical, sizeof(canonical),
+                "gy.renew-admit|%s|%s|%s|%s",
+                session_id, service_key,
+                operation_id ? operation_id : "",
+                usage_fingerprint ? usage_fingerprint : "");
+        if (gy_hash_token24(canonical, renew_admit_id) != 0)
+            return OCS_DB_SETTLE_ERROR;
+        if (ocs_db_session_admit(session_id, renew_admit_id) != OGS_OK) {
+            ogs_warn("[ocs] renewal not admitted: session=%s service=%s "
+                     "op=%s (session not active or closing)",
+                    session_id, service_key,
+                    operation_id ? operation_id : "");
+            return OCS_DB_SETTLE_NOT_ADMITTED;
+        }
+        gy_renew_notify_test_point("after-renew-admit");
+        ogs_cpystrn(admit_id, renew_admit_id, sizeof(admit_id));
+    }
+
     if (have_source) {
         rc = ocs_settle_active_reservation(imsi, session_id, apn,
                 NULL, &source_oid, used_octets,
                 operation_id, usage_fingerprint, 0, strict_identity,
                 new_available, exhausted, NULL, NULL, 0,
                 request, result);
-        return rc;
+        return gy_renew_finish_admission(session_id, admit_id, rc);
     }
 
     rc = ocs_settle_active_reservation(imsi, session_id, apn,
@@ -6638,7 +6742,7 @@ int ocs_db_renew_active_reservation_by_service_identified(
             new_available, exhausted, NULL, NULL, 0,
             request, result);
     if (rc != OCS_DB_SETTLE_ALREADY_SETTLED)
-        return rc;
+        return gy_renew_finish_admission(session_id, admit_id, rc);
 
     {
         bson_oid_t legacy_oid;
@@ -6648,24 +6752,88 @@ int ocs_db_renew_active_reservation_by_service_identified(
                 service_identifier_present, &legacy_oid);
 
         if (matches < 0)
-            return OCS_DB_SETTLE_ERROR;
+            return gy_renew_finish_admission(session_id, admit_id,
+                    OCS_DB_SETTLE_ERROR);
         if (matches == 0)
-            return rc;
+            return gy_renew_finish_admission(session_id, admit_id, rc);
         if (matches > 1) {
             ogs_error("[ocs] ambiguous legacy reservations: "
                       "imsi=%s session=%s apn=%s rg=%u si=%u matches=%d",
                     imsi, session_id, apn, rating_group,
                     service_identifier, matches);
-            return OCS_DB_SETTLE_ERROR;
+            return gy_renew_finish_admission(session_id, admit_id,
+                    OCS_DB_SETTLE_ERROR);
         }
         ogs_warn("[ocs] renewing legacy reservation without service_key: "
                  "imsi=%s session=%s apn=%s", imsi, session_id, apn);
-        return ocs_settle_active_reservation(imsi, session_id, apn,
+        rc = ocs_settle_active_reservation(imsi, session_id, apn,
                 NULL, &legacy_oid, used_octets,
                 operation_id, usage_fingerprint, 0, strict_identity,
                 new_available, exhausted, NULL, NULL, 0,
                 request, result);
+        return gy_renew_finish_admission(session_id, admit_id, rc);
     }
+}
+
+
+/* Returns 1 when this operation already owns a protocol-5 source or target
+ * renewal record, 0 otherwise, -1 on database error. Used by resumable
+ * execution to resume the source settlement instead of adopting the target
+ * reservation created by an interrupted renewal. */
+int ocs_db_gy_renew_operation_present(const char *imsi,
+        const char *session_id, const char *apn,
+        uint32_t rating_group, int rating_group_present,
+        uint32_t service_identifier, int service_identifier_present,
+        const char *operation_id, const char *usage_fingerprint)
+{
+    ocs_context_t *ctx = ocs_self();
+    ocs_gy_service_id_t service;
+    char service_key[OCS_GY_SERVICE_KEY_LEN];
+    bson_t *query = NULL;
+    bson_t *opts = NULL;
+    mongoc_cursor_t *cursor = NULL;
+    const bson_t *doc = NULL;
+    bson_error_t error;
+    int found;
+
+    if (!db_state.initialized || !imsi || !session_id || !apn)
+        return -1;
+    if (!operation_id || !operation_id[0] ||
+            !usage_fingerprint || !usage_fingerprint[0])
+        return 0;
+    ocs_gy_service_id_set(&service, apn, rating_group,
+            rating_group_present ? true : false, service_identifier,
+            service_identifier_present ? true : false);
+    if (ocs_gy_service_id_key(&service, service_key,
+                sizeof(service_key)) != 0)
+        return -1;
+
+    query = BCON_NEW(
+            "imsi", BCON_UTF8(imsi),
+            "session_id", BCON_UTF8(session_id),
+            "apn", BCON_UTF8(apn),
+            "service_key", BCON_UTF8(service_key),
+            "settle_protocol", BCON_INT32(GY_MUTATION_PROTOCOL_RENEW),
+            "settle_operation_id", BCON_UTF8(operation_id),
+            "settle_usage_fingerprint", BCON_UTF8(usage_fingerprint));
+    opts = BCON_NEW("limit", BCON_INT64(1),
+            "projection", "{\"_id\":1}");
+    ogs_thread_mutex_lock(&ctx->db_lock);
+    cursor = mongoc_collection_find_with_opts(
+            (mongoc_collection_t *)db_state.collection.reservation,
+            query, opts, NULL);
+    found = 0;
+    if (mongoc_cursor_next(cursor, &doc))
+        found = 1;
+    if (mongoc_cursor_error(cursor, &error)) {
+        ogs_error("[ocs] renew operation lookup failed: %s", error.message);
+        found = -1;
+    }
+    mongoc_cursor_destroy(cursor);
+    bson_destroy(query);
+    bson_destroy(opts);
+    ogs_thread_mutex_unlock(&ctx->db_lock);
+    return found;
 }
 
 /*
@@ -8005,6 +8173,12 @@ int ocs_db_gy_fence_admit(const char *imsi, const char *token,
 }
 
 static ocs_db_test_hook_t db_test_hook = NULL;
+
+static void gy_renew_notify_test_point(const char *point)
+{
+    if (db_test_hook)
+        db_test_hook(point);
+}
 
 void ocs_db_set_test_hook(ocs_db_test_hook_t hook)
 {

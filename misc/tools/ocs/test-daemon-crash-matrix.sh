@@ -27,6 +27,7 @@ POINTS=(
     "after-service-grant:initial"
     "before-outcome-finish:initial"
     "after-outcome-finish:initial"
+    "after-renew-admit:update"
     "after-settle-claim:update"
     "after-settle-delta:update"
     "before-settle-finalise:update"

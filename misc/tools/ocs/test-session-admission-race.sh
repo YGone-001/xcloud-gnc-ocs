@@ -79,8 +79,8 @@ m "
     db.ocs_subscribers.insertOne({imsi:'$IMSI', msisdn:'999000000000',
         status:'active', plan_id:'admission_plan'});
     db.ocs_balances.insertOne({imsi:'$IMSI',
-        data_total:NumberLong('10000'), data_used:NumberLong('0'),
-        data_reserved:NumberLong('800'), data_available:NumberLong('9200'),
+        data_total:NumberLong('10000'), data_used:NumberLong('200'),
+        data_reserved:NumberLong('0'), data_available:NumberLong('9800'),
         version:NumberInt(1)});
     db.ocs_tariff_plans.insertOne({plan_id:'admission_plan',
         quota_per_grant:NumberLong('1000'), validity_time:NumberInt(300),
@@ -92,18 +92,22 @@ m "
         state:'active', interface_type:'gy', cc_request_number:NumberInt(0),
         granted_total:NumberLong('800'), used_total:NumberLong('0'),
         started_at:'$NOW', last_update_at:'$NOW'});
+    /* The old grant is already settled; this CCR-U therefore takes the legacy
+     * UPDATE allocation path (reserve_quota_service admission), which is what
+     * this legacy admission-race suite guards.  The settled row preserves the
+     * original deterministic accounting shape (800 reserved, 200 used). */
     db.ocs_reservations.insertOne({session_id:'$SID', imsi:'$IMSI',
         apn:'internet', charging_type:'data_volume',
         service_key:'apn:696e7465726e6574|rg:1001|si:1',
         grant_cc_request_type:'INITIAL', grant_cc_request_number:NumberInt(0),
-        reserved_octets:NumberLong('800'), used_octets:NumberLong('0'),
-        released_octets:NumberLong('0'), overuse_octets:NumberLong('0'),
+        reserved_octets:NumberLong('800'), used_octets:NumberLong('200'),
+        released_octets:NumberLong('600'), overuse_octets:NumberLong('0'),
         granted_octets:NumberLong('800'), result_code:NumberInt(2001),
         validity_time:NumberInt(300), final_unit:false,
         final_unit_action:NumberInt(0), rating_group:NumberLong(1001),
         service_identifier:NumberLong(1), rating_group_present:true,
         service_identifier_present:true, tariff_rule_id:'ar-rule',
-        state:'active', created_at:'$NOW', updated_at:'$NOW'});
+        state:'settled', created_at:'$NOW', updated_at:'$NOW'});
 " >/dev/null 2>&1
 
 # The CCR-U settles the existing reservation and then stops just after its
