@@ -836,6 +836,21 @@ static int ocs_gy_ccr_cb(
                 cc_request_type, cc_request_number, sid, imsi);
     }
 
+    /*
+     * The Nchf adapter stores its internal session identity as "chf-<ref>"
+     * in the shared OCS session/reservation namespace. A Diameter CCR must
+     * never be able to choose that namespace and adopt or settle an Nchf
+     * reservation by coincidence or by adversarial Session-Id construction.
+     */
+    if (sid && sid_len >= 4 &&
+            !strncasecmp((const char *)sid, "chf-", 4)) {
+        ogs_warn("[ocs] CCR refused: Diameter Session-Id uses the reserved "
+                 "Nchf session namespace imsi=%s" ,
+                imsi[0] ? imsi : "unknown");
+        return ocs_gy_send_error_cca(msg, "DIAMETER_INVALID_AVP_VALUE",
+                cc_request_type, cc_request_number);
+    }
+
     /* Prometheus counter: one per Gy CCR, whatever request form it uses. */
     if (cc_request_type ==
             OGS_DIAM_GY_CC_REQUEST_TYPE_INITIAL_REQUEST)

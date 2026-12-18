@@ -45,6 +45,7 @@ crash-smoke additions, which add roughly 100–110 s.
 | `sms-crash-smoke` | one real CCR-E crash boundary with ledger recovery and replay (~60 s) |
 | `chf-foundation` | real HTTP/2 Nchf Create/Update/Release, replay, conflict, sequence and validation (~25 s) |
 | `chf-final-usage` | real Nchf termination HOLD, 184/0/225/226-octet final tails, replay/conflict, competing reservation and two services |
+| `chf-late-release` | late nonzero/zero/missing Release after cleanup, replay/restart/conflict and Gy isolation |
 
 A Fast failure blocks deployment of that candidate.
 
@@ -66,9 +67,10 @@ qualification milestones. It runs the complete matrix: the Fast subset plus
 `ro-archive-boundary`, `sms-crash-smoke`, `sms-crash-recovery`, `multi-service-usage`,
 `usage-schema-compat`, `usage-index-migration`, `quarantine-recovery`, `quarantine-update`,
 `chf-foundation`, `chf-final-usage`, `chf-disabled`, `chf-crash-recovery`,
-`chf-final-usage-crash`, `chf-missing-final-usage`, `chf-nrf`, `chf-scp`.
+`chf-final-usage-crash`, `chf-missing-final-usage`, `chf-late-release`,
+`gy-nchf-shared-account`, `gy-nchf-mixed-crash`, `chf-nrf`, `chf-scp`.
 
-The registry currently holds 21 Fast and 46 Full entries. Multi-service financial suites
+The registry currently holds 22 Fast and 49 Full entries. Multi-service financial suites
 (`gy-multi-exec`, `diameter-gy`, `multi-service-*`) run with `OCS_TEST_USAGE_SCHEMA=service`;
 the compatibility suite deliberately runs `none`, `legacy`, `both`, `partial`, `wrong_order`
 and `extra_unique` to prove the fail-closed policy.
@@ -199,6 +201,9 @@ is not PASS, and a Fast pass is not a Full pass.
 | Nchf final usage settlement and identities | `chf-final-usage` | yes | yes | yes |
 | Nchf final usage crash boundaries | `chf-final-usage-crash` | no | yes | yes |
 | Nchf HOLD missing final Release cleanup | `chf-missing-final-usage` | no | yes | yes |
+| Late Release after resource cleanup | `chf-late-release` | yes | yes | yes |
+| Gy+Nchf shared-account concurrency | `gy-nchf-shared-account` | no | yes | yes |
+| Mixed-protocol crash recovery | `gy-nchf-mixed-crash` | no | yes | yes |
 | CHF disabled default | `chf-disabled` | no | yes | yes |
 | Nchf Create crash recovery | `chf-crash-recovery` | no | yes | yes |
 | CHF NRF registration lifecycle | `chf-nrf` | no | yes | yes |
@@ -245,3 +250,15 @@ a fresh daemon recovers on the same database, the retransmitted request is answe
 one debit, one reservation per grant, one committed allocation intent, one usage record per request
 and a balance invariant. The closure race asserts a concurrent CCR-U is refused and no quota is
 stranded on the closed session.
+## 2026-12-18 shared-account qualification suites
+
+- `chf-late-release` (Fast+Full): late nonzero/zero/missing Release after HOLD cleanup,
+  authentic replay vs unresolved refusal, conflict and restart, and Gy reservation isolation.
+- `gy-nchf-shared-account` (Full): synchronized Gy+Nchf Initial/Create, constrained 700+300
+  allocation and 420/210 settlement, renewal carry/partial/zero, HOLD isolation, exhaustion,
+  service/APN independence, adversarial namespace and cross-account collision, Ro unit
+  isolation and deterministic 8-iteration burst.
+- `gy-nchf-mixed-crash` (Full): isolated OCS crash at renewal/HOLD commit boundaries while
+  the peer session stays active; replay resumes exactly once.
+
+Registry: Fast 22 / Full 49.

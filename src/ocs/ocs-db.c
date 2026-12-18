@@ -1670,6 +1670,47 @@ int ocs_db_update_session(const char *session_id, int cc_request_number,
  * Fills state_buf with "active", "closing", "closed", etc.
  * Returns OGS_OK if found, OGS_ERROR if not found or error.
  */
+int ocs_db_session_owner_conflict(const char *session_id, const char *imsi)
+{
+    ocs_context_t *ctx = ocs_self();
+    bson_t *query = NULL;
+    bson_t *opts = NULL;
+    mongoc_cursor_t *cursor = NULL;
+    const bson_t *doc = NULL;
+    bson_error_t error;
+    int conflict = 0;
+
+    if (!db_state.initialized || !session_id || !session_id[0] ||
+            !imsi || !imsi[0])
+        return 0;
+    query = BCON_NEW("session_id", BCON_UTF8(session_id));
+    opts = BCON_NEW("projection", "{", "imsi", BCON_INT32(1), "}");
+    ogs_thread_mutex_lock(&ctx->db_lock);
+    cursor = mongoc_collection_find_with_opts(
+            (mongoc_collection_t *)db_state.collection.session,
+            query, opts, NULL);
+    while (mongoc_cursor_next(cursor, &doc)) {
+        bson_iter_t iter;
+        if (bson_iter_init_find(&iter, doc, "imsi") &&
+            BSON_ITER_HOLDS_UTF8(&iter)) {
+            const char *owner = bson_iter_utf8(&iter, NULL);
+            if (owner && owner[0] && strcmp(owner, imsi) != 0) {
+                conflict = 1;
+                break;
+            }
+        }
+    }
+    if (mongoc_cursor_error(cursor, &error)) {
+        ogs_error("[ocs] session owner check failed: %s", error.message);
+        conflict = -1;
+    }
+    mongoc_cursor_destroy(cursor);
+    bson_destroy(query);
+    bson_destroy(opts);
+    ogs_thread_mutex_unlock(&ctx->db_lock);
+    return conflict;
+}
+
 int ocs_db_get_session_state(const char *session_id,
         char *state_buf, size_t state_buf_len)
 {
@@ -4736,6 +4777,7 @@ int ocs_db_find_ro_reservation(const char *session_id,
  * once even if a stale worker resumes after the marker was removed.
  */
 
+#define GY_MUTATION_PROTOCOL_RENEW 5
 #define GY_ALLOC_STATE_INTENT      "intent"
 #define GY_ALLOC_STATE_PENDING     "pending_allocation"
 #define GY_ALLOC_STATE_ALLOCATING  "allocating"
@@ -6261,7 +6303,9 @@ static int ocs_settle_active_reservation(const char *imsi,
         int hold_mode, int strict_identity,
         int64_t *new_available, int *exhausted,
         int64_t *held_octets_out, char *hold_target_out,
-        size_t hold_target_len);
+        size_t hold_target_len,
+        const ocs_db_renew_request_t *renew_req,
+        ocs_db_renew_result_t *renew_out);
 
 int ocs_db_settle_active_reservation(const char *imsi,
         const char *session_id, const char *apn,
@@ -6270,7 +6314,7 @@ int ocs_db_settle_active_reservation(const char *imsi,
 {
     return ocs_settle_active_reservation(imsi, session_id, apn, NULL, NULL,
             used_octets, NULL, NULL, 0, 0,
-            new_available, exhausted, NULL, NULL, 0);
+            new_available, exhausted, NULL, NULL, 0, NULL, NULL);
 }
 
 /*
@@ -6278,9 +6322,10 @@ int ocs_db_settle_active_reservation(const char *imsi,
  * the service identity recorded on the document. Returns the number of
  * matches; *oid receives the single match when count == 1.
  */
-static int ocs_find_legacy_reservation(const char *session_id,
-        const char *apn, int64_t rating_group, int rg_present,
-        int64_t service_identifier, int si_present, bson_oid_t *oid)
+static int ocs_find_legacy_reservation(const char *imsi,
+        const char *session_id, const char *apn, int64_t rating_group,
+        int rg_present, int64_t service_identifier, int si_present,
+        bson_oid_t *oid)
 {
     ocs_context_t *ctx = ocs_self();
     bson_t *query = NULL;
@@ -6292,6 +6337,7 @@ static int ocs_find_legacy_reservation(const char *session_id,
 
     query = BCON_NEW(
             "session_id", BCON_UTF8(session_id),
+            "imsi", BCON_UTF8(imsi),
             "apn", BCON_UTF8(apn),
             "state", BCON_UTF8("active"),
             "service_key", "{", "$exists", BCON_BOOL(false), "}",
@@ -6342,7 +6388,7 @@ int ocs_db_settle_active_reservation_by_service(const char *imsi,
     {
         int rc = ocs_settle_active_reservation(imsi, session_id, apn,
                 service_key, NULL, used_octets, NULL, NULL, 0, 0,
-                new_available, exhausted, NULL, NULL, 0);
+                new_available, exhausted, NULL, NULL, 0, NULL, NULL);
 
         if (rc != OCS_DB_SETTLE_ALREADY_SETTLED)
             return rc;
@@ -6355,7 +6401,7 @@ int ocs_db_settle_active_reservation_by_service(const char *imsi,
          */
         {
             bson_oid_t legacy_oid;
-            int matches = ocs_find_legacy_reservation(session_id, apn,
+            int matches = ocs_find_legacy_reservation(imsi, session_id, apn,
                     (int64_t)rating_group, rating_group_present,
                     (int64_t)service_identifier,
                     service_identifier_present, &legacy_oid);
@@ -6376,7 +6422,7 @@ int ocs_db_settle_active_reservation_by_service(const char *imsi,
                     imsi, session_id, apn);
             return ocs_settle_active_reservation(imsi, session_id, apn,
                     NULL, &legacy_oid, used_octets, NULL, NULL, 0, 0,
-                    new_available, exhausted, NULL, NULL, 0);
+                    new_available, exhausted, NULL, NULL, 0, NULL, NULL);
         }
     }
 }
@@ -6409,14 +6455,14 @@ int ocs_db_settle_active_reservation_by_service_identified(const char *imsi,
                 service_key, NULL, used_octets,
                 operation_id, usage_fingerprint, hold_mode, 1,
                 new_available, exhausted, held_octets,
-                hold_target_id, hold_target_len);
+                hold_target_id, hold_target_len, NULL, NULL);
 
         if (rc != OCS_DB_SETTLE_ALREADY_SETTLED)
             return rc;
 
         {
             bson_oid_t legacy_oid;
-            int matches = ocs_find_legacy_reservation(session_id, apn,
+            int matches = ocs_find_legacy_reservation(imsi, session_id, apn,
                     (int64_t)rating_group, rating_group_present,
                     (int64_t)service_identifier,
                     service_identifier_present, &legacy_oid);
@@ -6439,8 +6485,186 @@ int ocs_db_settle_active_reservation_by_service_identified(const char *imsi,
                     NULL, &legacy_oid, used_octets,
                     operation_id, usage_fingerprint, hold_mode, 1,
                     new_available, exhausted, held_octets,
-                    hold_target_id, hold_target_len);
+                    hold_target_id, hold_target_len, NULL, NULL);
         }
+    }
+}
+
+/*
+ * Identity-aware renewal with remaining-entitlement carry.
+ *
+ * A retry of the same Update first looks for its own source reservation
+ * (active with a pending plan or already settled with the renew protocol).
+ * That avoids confusing the source with the renewed reservation created by
+ * the same operation.  Other Updates select the single active reservation of
+ * the service as usual.
+ */
+int ocs_db_renew_active_reservation_by_service_identified(
+        const char *imsi, const char *session_id, const char *apn,
+        uint32_t rating_group, int rating_group_present,
+        uint32_t service_identifier, int service_identifier_present,
+        uint64_t used_octets,
+        const char *operation_id, const char *usage_fingerprint,
+        const ocs_db_renew_request_t *request, int strict_identity,
+        int64_t *new_available, int *exhausted,
+        ocs_db_renew_result_t *result)
+{
+    ocs_context_t *ctx = ocs_self();
+    ocs_gy_service_id_t service;
+    char service_key[OCS_GY_SERVICE_KEY_LEN];
+    bson_oid_t source_oid;
+    int have_source = 0;
+    char source_state[24] = "";
+    int64_t rec_granted = 0, rec_carried = 0, rec_reserved = 0;
+    char rec_target[25] = "";
+    int rc;
+
+    if (result)
+        memset(result, 0, sizeof(*result));
+    if (new_available) *new_available = 0;
+    if (exhausted) *exhausted = 0;
+    if (!imsi || !session_id || !apn || !request || !result)
+        return OCS_DB_SETTLE_ERROR;
+    if (!operation_id || !operation_id[0] ||
+            !usage_fingerprint || !usage_fingerprint[0])
+        return OCS_DB_SETTLE_ERROR;
+    ocs_gy_service_id_set(&service, apn, rating_group,
+            rating_group_present ? true : false, service_identifier,
+            service_identifier_present ? true : false);
+    if (ocs_gy_service_id_key(&service, service_key,
+                sizeof(service_key)) != 0)
+        return OCS_DB_SETTLE_ERROR;
+
+    /* Look for this exact operation on a reservation first. */
+    if (db_state.initialized) {
+        bson_t *query = BCON_NEW(
+                "session_id", BCON_UTF8(session_id),
+                "imsi", BCON_UTF8(imsi),
+                "apn", BCON_UTF8(apn),
+                "service_key", BCON_UTF8(service_key),
+                "settle_protocol", BCON_INT32(GY_MUTATION_PROTOCOL_RENEW),
+                "settle_operation_id", BCON_UTF8(operation_id),
+                "settle_usage_fingerprint", BCON_UTF8(usage_fingerprint));
+        bson_t *opts = BCON_NEW("limit", BCON_INT64(1),
+                "sort", "{", "created_at", BCON_INT32(-1), "}");
+        mongoc_cursor_t *cursor;
+        const bson_t *doc = NULL;
+        bson_iter_t iter;
+        bson_error_t error;
+
+        ogs_thread_mutex_lock(&ctx->db_lock);
+        cursor = mongoc_collection_find_with_opts(
+                (mongoc_collection_t *)db_state.collection.reservation,
+                query, opts, NULL);
+        if (mongoc_cursor_next(cursor, &doc)) {
+            if (bson_iter_init_find(&iter, doc, "_id") &&
+                BSON_ITER_HOLDS_OID(&iter)) {
+                bson_oid_copy(bson_iter_oid(&iter), &source_oid);
+                have_source = 1;
+            }
+            if (bson_iter_init_find(&iter, doc, "state") &&
+                BSON_ITER_HOLDS_UTF8(&iter))
+                ogs_cpystrn(source_state,
+                        bson_iter_utf8(&iter, NULL),
+                        sizeof(source_state));
+            if (bson_iter_init_find(&iter, doc, "renew_granted_octets") &&
+                BSON_ITER_HOLDS_NUMBER(&iter))
+                rec_granted = bson_iter_as_int64(&iter);
+            if (bson_iter_init_find(&iter, doc, "renew_carried_octets") &&
+                BSON_ITER_HOLDS_NUMBER(&iter))
+                rec_carried = bson_iter_as_int64(&iter);
+            if (bson_iter_init_find(&iter, doc,
+                        "renew_target_reserved_octets") &&
+                BSON_ITER_HOLDS_NUMBER(&iter))
+                rec_reserved = bson_iter_as_int64(&iter);
+            if (bson_iter_init_find(&iter, doc,
+                        "renew_target_reservation_id") &&
+                BSON_ITER_HOLDS_UTF8(&iter))
+                ogs_cpystrn(rec_target,
+                        bson_iter_utf8(&iter, NULL), sizeof(rec_target));
+        }
+        if (mongoc_cursor_error(cursor, &error)) {
+            ogs_error("[ocs] renew source lookup failed: %s",
+                    error.message);
+            have_source = -1;
+        }
+        mongoc_cursor_destroy(cursor);
+        bson_destroy(query);
+        bson_destroy(opts);
+        ogs_thread_mutex_unlock(&ctx->db_lock);
+
+        if (have_source < 0)
+            return OCS_DB_SETTLE_ERROR;
+        if (have_source && !strcmp(source_state, "settled")) {
+            ocs_db_balance_t balance;
+            result->granted_octets = rec_granted;
+            result->carried_octets = rec_carried;
+            result->target_reserved_octets = rec_reserved;
+            ogs_cpystrn(result->target_reservation_id, rec_target,
+                    sizeof(result->target_reservation_id));
+            result->replayed = 1;
+            if (ocs_db_find_balance_by_imsi(imsi, &balance) == OGS_OK) {
+                if (new_available) *new_available = balance.data_available;
+                if (exhausted)
+                    *exhausted = balance.data_available <= 0 ? 1 : 0;
+            }
+            ogs_info("[ocs] renew_reservation replay imsi=%s session=%s "
+                     "granted=%ld carried=%ld reserved=%ld target=%s op=%s",
+                    imsi, session_id, (long)rec_granted,
+                    (long)rec_carried, (long)rec_reserved, rec_target,
+                    operation_id);
+            return OCS_DB_SETTLE_OK;
+        }
+        if (have_source && strcmp(source_state, "active") != 0) {
+            ogs_error("[ocs] renew source reservation in unexpected state "
+                      "%s imsi=%s session=%s op=%s",
+                    source_state, imsi, session_id, operation_id);
+            return OCS_DB_SETTLE_ERROR;
+        }
+    }
+
+    if (have_source) {
+        rc = ocs_settle_active_reservation(imsi, session_id, apn,
+                NULL, &source_oid, used_octets,
+                operation_id, usage_fingerprint, 0, strict_identity,
+                new_available, exhausted, NULL, NULL, 0,
+                request, result);
+        return rc;
+    }
+
+    rc = ocs_settle_active_reservation(imsi, session_id, apn,
+            service_key, NULL, used_octets,
+            operation_id, usage_fingerprint, 0, strict_identity,
+            new_available, exhausted, NULL, NULL, 0,
+            request, result);
+    if (rc != OCS_DB_SETTLE_ALREADY_SETTLED)
+        return rc;
+
+    {
+        bson_oid_t legacy_oid;
+        int matches = ocs_find_legacy_reservation(imsi, session_id, apn,
+                (int64_t)rating_group, rating_group_present,
+                (int64_t)service_identifier,
+                service_identifier_present, &legacy_oid);
+
+        if (matches < 0)
+            return OCS_DB_SETTLE_ERROR;
+        if (matches == 0)
+            return rc;
+        if (matches > 1) {
+            ogs_error("[ocs] ambiguous legacy reservations: "
+                      "imsi=%s session=%s apn=%s rg=%u si=%u matches=%d",
+                    imsi, session_id, apn, rating_group,
+                    service_identifier, matches);
+            return OCS_DB_SETTLE_ERROR;
+        }
+        ogs_warn("[ocs] renewing legacy reservation without service_key: "
+                 "imsi=%s session=%s apn=%s", imsi, session_id, apn);
+        return ocs_settle_active_reservation(imsi, session_id, apn,
+                NULL, &legacy_oid, used_octets,
+                operation_id, usage_fingerprint, 0, strict_identity,
+                new_available, exhausted, NULL, NULL, 0,
+                request, result);
     }
 }
 
@@ -6485,6 +6709,7 @@ int ocs_db_settle_all_session_reservations(const char *imsi,
 
         query = BCON_NEW(
                 "session_id", BCON_UTF8(session_id),
+                "imsi", BCON_UTF8(imsi),
                 "state", BCON_UTF8("active"));
         opts = BCON_NEW("limit", BCON_INT64(1),
                 "projection", "{", "_id", BCON_INT32(1),
@@ -6530,7 +6755,7 @@ int ocs_db_settle_all_session_reservations(const char *imsi,
 
         gy_alloc_hook("session-cleanup");
         rc = ocs_settle_active_reservation(imsi, session_id, apn, NULL, &oid,
-                0, NULL, NULL, 0, 0, NULL, NULL, NULL, NULL, 0);
+                0, NULL, NULL, 0, 0, NULL, NULL, NULL, NULL, 0, NULL, NULL);
         if (rc == OCS_DB_SETTLE_ALREADY_SETTLED)
             continue;   /* raced with another settlement; re-read */
         if (rc != OCS_DB_SETTLE_OK) {
@@ -6587,6 +6812,7 @@ int ocs_db_settle_remaining_session_reservations(const char *imsi,
 
         query = BCON_NEW(
                 "session_id", BCON_UTF8(session_id),
+                "imsi", BCON_UTF8(imsi),
                 "state", BCON_UTF8("active"));
         opts = BCON_NEW(
                 "limit", BCON_INT64(1),
@@ -6629,7 +6855,7 @@ int ocs_db_settle_remaining_session_reservations(const char *imsi,
 
         gy_alloc_hook("session-cleanup-remaining");
         rc = ocs_settle_active_reservation(imsi, session_id, apn, NULL, &oid,
-                0, NULL, NULL, 0, 0, NULL, NULL, NULL, NULL, 0);
+                0, NULL, NULL, 0, 0, NULL, NULL, NULL, NULL, 0, NULL, NULL);
         if (rc == OCS_DB_SETTLE_ERROR) {
             ogs_error("[ocs] remaining settlement failed: imsi=%s "
                       "session=%s", imsi, session_id);
@@ -8177,6 +8403,282 @@ static int gy_ensure_hold_reservation_locked(const char *imsi,
     return OGS_OK;
 }
 
+/* Create (idempotently) the active renewal reservation carrying the old
+ * remainder plus any genuinely available new grant. */
+static int gy_ensure_renew_reservation_locked(const char *imsi,
+        const char *source_token, const char *target_hex,
+        int64_t target_reserved, int64_t granted, int64_t carried,
+        const char *operation_id, const char *usage_fingerprint,
+        const ocs_db_renew_request_t *req,
+        int64_t source_used, int64_t source_reserved,
+        const char *timestamp)
+{
+    bson_oid_t oid;
+    bson_oid_t source_oid;
+    bson_t *query = NULL;
+    bson_t *opts = NULL;
+    mongoc_cursor_t *cursor = NULL;
+    const bson_t *doc = NULL;
+    bson_iter_t iter;
+    bson_error_t error;
+    int found = 0;
+
+    if (target_reserved <= 0 || !target_hex || !target_hex[0])
+        return OGS_OK;
+    if (!bson_oid_is_valid(target_hex, (uint32_t)strlen(target_hex)) ||
+        !bson_oid_is_valid(source_token, (uint32_t)strlen(source_token))) {
+        ogs_error("[ocs] renew target identity invalid source=%s target=%s",
+                source_token ? source_token : "",
+                target_hex ? target_hex : "");
+        return OGS_ERROR;
+    }
+    bson_oid_init_from_string(&oid, target_hex);
+    bson_oid_init_from_string(&source_oid, source_token);
+
+    query = BCON_NEW("_id", BCON_OID(&oid));
+    opts = BCON_NEW("limit", BCON_INT64(1));
+    cursor = mongoc_collection_find_with_opts(
+            (mongoc_collection_t *)db_state.collection.reservation,
+            query, opts, NULL);
+    if (mongoc_cursor_next(cursor, &doc)) {
+        char src[25] = "";
+        char op[65] = "";
+        int64_t reserved = 0;
+        int64_t doc_granted = 0;
+        int64_t doc_carried = 0;
+        found = 1;
+        if (bson_iter_init_find(&iter, doc, "renew_source_reservation_id") &&
+            BSON_ITER_HOLDS_UTF8(&iter))
+            ogs_cpystrn(src, bson_iter_utf8(&iter, NULL), sizeof(src));
+        if (bson_iter_init_find(&iter, doc, "renew_operation_id") &&
+            BSON_ITER_HOLDS_UTF8(&iter))
+            ogs_cpystrn(op, bson_iter_utf8(&iter, NULL), sizeof(op));
+        if (bson_iter_init_find(&iter, doc, "reserved_octets") &&
+            BSON_ITER_HOLDS_NUMBER(&iter))
+            reserved = bson_iter_as_int64(&iter);
+        if (bson_iter_init_find(&iter, doc, "granted_octets") &&
+            BSON_ITER_HOLDS_NUMBER(&iter))
+            doc_granted = bson_iter_as_int64(&iter);
+        if (bson_iter_init_find(&iter, doc, "carried_octets") &&
+            BSON_ITER_HOLDS_NUMBER(&iter))
+            doc_carried = bson_iter_as_int64(&iter);
+        if (reserved != target_reserved || doc_granted != granted ||
+            doc_carried != carried || strcmp(src, source_token) != 0 ||
+            strcmp(op, operation_id ? operation_id : "") != 0) {
+            ogs_error("[ocs] renew reservation mismatch target=%s "
+                      "reserved=%ld/%ld granted=%ld/%ld carried=%ld/%ld "
+                      "source=%s/%s op=%s/%s",
+                    target_hex, (long)reserved, (long)target_reserved,
+                    (long)doc_granted, (long)granted,
+                    (long)doc_carried, (long)carried,
+                    src, source_token, op, operation_id ? operation_id : "");
+            found = -1;
+        }
+    }
+    if (mongoc_cursor_error(cursor, &error)) {
+        ogs_error("[ocs] renew reservation read failed: %s", error.message);
+        found = -1;
+    }
+    mongoc_cursor_destroy(cursor);
+    bson_destroy(query);
+    bson_destroy(opts);
+    if (found == 1)
+        return OGS_OK;
+    if (found < 0)
+        return OGS_ERROR;
+
+    /* Re-read the source reservation for service metadata. */
+    {
+        char session_id[256] = "";
+        char apn[101] = "";
+        char service_key[161] = "";
+        char charging_type[32] = "data_volume";
+        char tariff_rule_id[65] = "";
+        int64_t rating_group = 0;
+        int64_t service_identifier = 0;
+        int rg_present = 0;
+        int si_present = 0;
+        int validity_time = 0;
+        int result_code = 2001;
+        int final_unit = 0;
+        int final_unit_action = 0;
+
+        query = BCON_NEW("_id", BCON_OID(&source_oid));
+        opts = BCON_NEW("limit", BCON_INT64(1));
+        cursor = mongoc_collection_find_with_opts(
+                (mongoc_collection_t *)db_state.collection.reservation,
+                query, opts, NULL);
+        if (!mongoc_cursor_next(cursor, &doc)) {
+            mongoc_cursor_destroy(cursor);
+            bson_destroy(query);
+            bson_destroy(opts);
+            ogs_error("[ocs] renew source reservation missing source=%s",
+                    source_token);
+            return OGS_ERROR;
+        }
+        if (bson_iter_init_find(&iter, doc, "session_id") &&
+            BSON_ITER_HOLDS_UTF8(&iter))
+            ogs_cpystrn(session_id, bson_iter_utf8(&iter, NULL),
+                    sizeof(session_id));
+        if (bson_iter_init_find(&iter, doc, "apn") &&
+            BSON_ITER_HOLDS_UTF8(&iter))
+            ogs_cpystrn(apn, bson_iter_utf8(&iter, NULL), sizeof(apn));
+        if (bson_iter_init_find(&iter, doc, "service_key") &&
+            BSON_ITER_HOLDS_UTF8(&iter))
+            ogs_cpystrn(service_key, bson_iter_utf8(&iter, NULL),
+                    sizeof(service_key));
+        if (bson_iter_init_find(&iter, doc, "charging_type") &&
+            BSON_ITER_HOLDS_UTF8(&iter))
+            ogs_cpystrn(charging_type, bson_iter_utf8(&iter, NULL),
+                    sizeof(charging_type));
+        if (bson_iter_init_find(&iter, doc, "tariff_rule_id") &&
+            BSON_ITER_HOLDS_UTF8(&iter))
+            ogs_cpystrn(tariff_rule_id, bson_iter_utf8(&iter, NULL),
+                    sizeof(tariff_rule_id));
+        if (bson_iter_init_find(&iter, doc, "rating_group") &&
+            BSON_ITER_HOLDS_NUMBER(&iter))
+            rating_group = bson_iter_as_int64(&iter);
+        if (bson_iter_init_find(&iter, doc, "service_identifier") &&
+            BSON_ITER_HOLDS_NUMBER(&iter))
+            service_identifier = bson_iter_as_int64(&iter);
+        if (bson_iter_init_find(&iter, doc, "rating_group_present") &&
+            BSON_ITER_HOLDS_BOOL(&iter))
+            rg_present = bson_iter_bool(&iter) ? 1 : 0;
+        else if (bson_iter_init_find(&iter, doc, "rating_group_present") &&
+                 BSON_ITER_HOLDS_NUMBER(&iter))
+            rg_present = (int)bson_iter_as_int64(&iter);
+        if (bson_iter_init_find(&iter, doc, "service_identifier_present") &&
+            BSON_ITER_HOLDS_BOOL(&iter))
+            si_present = bson_iter_bool(&iter) ? 1 : 0;
+        else if (bson_iter_init_find(&iter, doc, "service_identifier_present") &&
+                 BSON_ITER_HOLDS_NUMBER(&iter))
+            si_present = (int)bson_iter_as_int64(&iter);
+        if (bson_iter_init_find(&iter, doc, "validity_time") &&
+            BSON_ITER_HOLDS_NUMBER(&iter))
+            validity_time = (int)bson_iter_as_int64(&iter);
+        mongoc_cursor_destroy(cursor);
+        bson_destroy(query);
+        bson_destroy(opts);
+
+        if (req) {
+            if (req->rule_id && req->rule_id[0])
+                ogs_cpystrn(tariff_rule_id, req->rule_id,
+                        sizeof(tariff_rule_id));
+            if (req->charging_type && req->charging_type[0])
+                ogs_cpystrn(charging_type, req->charging_type,
+                        sizeof(charging_type));
+            if (req->validity_time > 0)
+                validity_time = req->validity_time;
+            if (req->result_code)
+                result_code = req->result_code;
+            final_unit = req->final_unit;
+            final_unit_action = req->final_unit_action;
+        }
+
+        {
+            gy_alloc_params_t ap;
+            char alloc_id[25];
+            bson_oid_t alloc_oid;
+
+            memset(&ap, 0, sizeof(ap));
+            ap.imsi = imsi;
+            ap.session_id = session_id;
+            ap.apn = apn;
+            ap.service_key = service_key;
+            ap.grant_type = (req && req->grant_type && req->grant_type[0]) ?
+                    req->grant_type : "UPDATE";
+            ap.grant_number = req ? req->grant_number : 0;
+            ap.result_code = result_code;
+            ap.validity_time = validity_time;
+            ap.final_unit = final_unit;
+            ap.final_unit_action = final_unit_action;
+            ap.rating_group = (uint32_t)rating_group;
+            ap.rating_group_present = rg_present;
+            ap.service_identifier = (uint32_t)service_identifier;
+            ap.service_identifier_present = si_present;
+            ap.tariff_rule_id = tariff_rule_id;
+            ap.timestamp = timestamp;
+            if (gy_alloc_identity(&ap, alloc_id, &alloc_oid) == 0) {
+                if (gy_alloc_intent_upsert_locked(alloc_id, &ap,
+                            req ? req->desired_grant : granted) != OGS_OK)
+                    return OGS_ERROR;
+                (void)gy_alloc_set_intent_state_locked(alloc_id,
+                        GY_ALLOC_STATE_COMMITTED, granted, timestamp);
+            }
+        }
+
+        {
+            bson_t *r = BCON_NEW(
+                    "_id", BCON_OID(&oid),
+                    "session_id", BCON_UTF8(session_id),
+                    "imsi", BCON_UTF8(imsi),
+                    "apn", BCON_UTF8(apn),
+                    "service_key", BCON_UTF8(service_key),
+                    "charging_type", BCON_UTF8(charging_type[0] ?
+                        charging_type : "data_volume"),
+                    "grant_cc_request_type", BCON_UTF8(
+                        req && req->grant_type && req->grant_type[0] ?
+                        req->grant_type : "UPDATE"),
+                    "grant_cc_request_number", BCON_INT32(
+                        req ? req->grant_number : 0),
+                    "reserved_octets", BCON_INT64(target_reserved),
+                    "granted_octets", BCON_INT64(granted),
+                    "carried_octets", BCON_INT64(carried),
+                    "used_octets", BCON_INT64(0),
+                    "released_octets", BCON_INT64(0),
+                    "overuse_octets", BCON_INT64(0),
+                    "result_code", BCON_INT32(result_code),
+                    "validity_time", BCON_INT32(validity_time),
+                    "final_unit", BCON_BOOL(final_unit ? true : false),
+                    "final_unit_action", BCON_INT32(final_unit_action),
+                    "rating_group", BCON_INT64(rating_group),
+                    "service_identifier", BCON_INT64(service_identifier),
+                    "rating_group_present",
+                        BCON_BOOL(rg_present ? true : false),
+                    "service_identifier_present",
+                        BCON_BOOL(si_present ? true : false),
+                    "tariff_rule_id", BCON_UTF8(tariff_rule_id),
+                    "state", BCON_UTF8("active"),
+                    "created_at", BCON_UTF8(timestamp),
+                    "updated_at", BCON_UTF8(timestamp),
+                    "settled_at", BCON_NULL,
+                    "closed_at", BCON_NULL,
+                    "hold_state", BCON_UTF8(""),
+                    "renew_source_reservation_id", BCON_UTF8(source_token),
+                    "renew_operation_id",
+                        BCON_UTF8(operation_id ? operation_id : ""),
+                    "renew_usage_fingerprint",
+                        BCON_UTF8(usage_fingerprint ? usage_fingerprint : ""),
+                    "renew_source_used_octets", BCON_INT64(source_used),
+                    "renew_source_reserved_octets",
+                        BCON_INT64(source_reserved));
+
+            if (!mongoc_collection_insert(
+                        (mongoc_collection_t *)db_state.collection.reservation,
+                        MONGOC_INSERT_NONE, r, NULL, &error)) {
+                bson_destroy(r);
+                if (error.code == MONGOC_ERROR_DUPLICATE_KEY)
+                    return gy_ensure_renew_reservation_locked(imsi,
+                            source_token, target_hex, target_reserved,
+                            granted, carried, operation_id,
+                            usage_fingerprint, req, source_used,
+                            source_reserved, timestamp);
+                ogs_error("[ocs] renew reservation insert failed: %s",
+                        error.message);
+                return OGS_ERROR;
+            }
+            bson_destroy(r);
+        }
+        ogs_info("[ocs] renewal reservation created source=%s target=%s "
+                 "reserved=%ld granted=%ld carried=%ld source_used=%ld "
+                 "source_reserved=%ld op=%s",
+                source_token, target_hex, (long)target_reserved,
+                (long)granted, (long)carried, (long)source_used,
+                (long)source_reserved, operation_id ? operation_id : "");
+    }
+    return OGS_OK;
+}
+
 static int ocs_settle_active_reservation(const char *imsi,
         const char *session_id, const char *apn, const char *service_key,
         const bson_oid_t *resv_id, uint64_t used_octets,
@@ -8184,7 +8686,9 @@ static int ocs_settle_active_reservation(const char *imsi,
         int hold_mode, int strict_identity,
         int64_t *new_available, int *exhausted,
         int64_t *held_octets_out, char *hold_target_out,
-        size_t hold_target_len)
+        size_t hold_target_len,
+        const ocs_db_renew_request_t *renew_req,
+        ocs_db_renew_result_t *renew_out)
 {
     ocs_context_t *ctx = ocs_self();
     bson_t *query = NULL;
@@ -8226,7 +8730,12 @@ static int ocs_settle_active_reservation(const char *imsi,
     char source_resv_token[25] = "";
     int64_t held = 0;
     int protocol_hold = 0;
+    int protocol_renew = 0;
     int is_hold_reservation = 0;
+    int64_t renew_carried = 0;
+    int64_t renew_granted = 0;
+    int64_t renew_target_reserved = 0;
+    char plan_renew_target[25] = "";
     int resumed = 0;
     int have_token = 0;
     int matched;
@@ -8282,6 +8791,7 @@ static int ocs_settle_active_reservation(const char *imsi,
     if (resv_id) {
         query = BCON_NEW(
                 "_id", BCON_OID(resv_id),
+                "imsi", BCON_UTF8(imsi),
                 "state", BCON_UTF8("active"));
     } else if (service_key && service_key[0]) {
         if (strict_identity && hold_mode) {
@@ -8290,6 +8800,7 @@ static int ocs_settle_active_reservation(const char *imsi,
              * interrupted settlement plan. */
             query = BCON_NEW(
                     "session_id", BCON_UTF8(session_id),
+                    "imsi", BCON_UTF8(imsi),
                     "apn", BCON_UTF8(apn),
                     "service_key", BCON_UTF8(service_key),
                     "state", BCON_UTF8("active"),
@@ -8298,6 +8809,7 @@ static int ocs_settle_active_reservation(const char *imsi,
         } else {
             query = BCON_NEW(
                     "session_id", BCON_UTF8(session_id),
+                    "imsi", BCON_UTF8(imsi),
                     "apn", BCON_UTF8(apn),
                     "service_key", BCON_UTF8(service_key),
                     "state", BCON_UTF8("active"));
@@ -8305,6 +8817,7 @@ static int ocs_settle_active_reservation(const char *imsi,
     } else {
         query = BCON_NEW(
                 "session_id", BCON_UTF8(session_id),
+                "imsi", BCON_UTF8(imsi),
                 "apn", BCON_UTF8(apn),
                 "state", BCON_UTF8("active"));
     }
@@ -8375,6 +8888,19 @@ static int ocs_settle_active_reservation(const char *imsi,
             BSON_ITER_HOLDS_UTF8(&iter))
             ogs_cpystrn(plan_hold_fingerprint, bson_iter_utf8(&iter, NULL),
                     sizeof(plan_hold_fingerprint));
+        if (bson_iter_init_find(&iter, doc, "settle_renew_granted") &&
+            BSON_ITER_HOLDS_NUMBER(&iter))
+            renew_granted = bson_iter_as_int64(&iter);
+        if (bson_iter_init_find(&iter, doc, "settle_renew_carried") &&
+            BSON_ITER_HOLDS_NUMBER(&iter))
+            renew_carried = bson_iter_as_int64(&iter);
+        if (bson_iter_init_find(&iter, doc, "settle_renew_reserved") &&
+            BSON_ITER_HOLDS_NUMBER(&iter))
+            renew_target_reserved = bson_iter_as_int64(&iter);
+        if (bson_iter_init_find(&iter, doc, "settle_renew_target") &&
+            BSON_ITER_HOLDS_UTF8(&iter))
+            ogs_cpystrn(plan_renew_target,
+                    bson_iter_utf8(&iter, NULL), sizeof(plan_renew_target));
         if (bson_iter_init_find(&iter, doc, "settle_operation_id") &&
             BSON_ITER_HOLDS_UTF8(&iter))
             ogs_cpystrn(plan_operation, bson_iter_utf8(&iter, NULL),
@@ -8494,7 +9020,8 @@ static int ocs_settle_active_reservation(const char *imsi,
              */
             if (!plan_token[0] ||
                 (plan_protocol != GY_MUTATION_PROTOCOL &&
-                 plan_protocol != GY_MUTATION_PROTOCOL_HOLD) ||
+                 plan_protocol != GY_MUTATION_PROTOCOL_HOLD &&
+                 plan_protocol != GY_MUTATION_PROTOCOL_RENEW) ||
                 strcmp(receipt_token, token) != 0) {
                 query = BCON_NEW("_id", BCON_OID(&resv_oid),
                         "state", BCON_UTF8("active"));
@@ -8520,6 +9047,7 @@ static int ocs_settle_active_reservation(const char *imsi,
             released = plan_released;
             overuse = plan_overuse;
             protocol_hold = (plan_protocol == GY_MUTATION_PROTOCOL_HOLD);
+            protocol_renew = (plan_protocol == GY_MUTATION_PROTOCOL_RENEW);
             if (protocol_hold) {
                 if (plan_held <= 0 || !plan_hold_target[0]) {
                     ogs_thread_mutex_unlock(&ctx->db_lock);
@@ -8537,6 +9065,28 @@ static int ocs_settle_active_reservation(const char *imsi,
                             plan_hold_fingerprint[0] ? plan_hold_fingerprint :
                                 usage_fingerprint,
                             settle_used, reserved, timestamp) != OGS_OK) {
+                    ogs_thread_mutex_unlock(&ctx->db_lock);
+                    return OCS_DB_SETTLE_ERROR;
+                }
+            }
+            if (protocol_renew && renew_target_reserved > 0) {
+                if (!renew_req || !plan_renew_target[0]) {
+                    ogs_thread_mutex_unlock(&ctx->db_lock);
+                    ogs_error("[ocs] renew plan missing request/target "
+                              "imsi=%s session=%s token=%s",
+                            imsi, session_id, token);
+                    return OCS_DB_SETTLE_ERROR;
+                }
+                if (gy_ensure_renew_reservation_locked(imsi,
+                            source_resv_token[0] ? source_resv_token : token,
+                            plan_renew_target, renew_target_reserved,
+                            renew_granted, renew_carried,
+                            plan_operation[0] ? plan_operation :
+                                operation_id,
+                            plan_fingerprint[0] ? plan_fingerprint :
+                                usage_fingerprint,
+                            renew_req, settle_used, reserved,
+                            timestamp) != OGS_OK) {
                     ogs_thread_mutex_unlock(&ctx->db_lock);
                     return OCS_DB_SETTLE_ERROR;
                 }
@@ -8604,7 +9154,8 @@ static int ocs_settle_active_reservation(const char *imsi,
          * Fail closed: never re-apply and never finalise on a guess.
          */
         if ((plan_protocol != GY_MUTATION_PROTOCOL &&
-             plan_protocol != GY_MUTATION_PROTOCOL_HOLD) ||
+             plan_protocol != GY_MUTATION_PROTOCOL_HOLD &&
+             plan_protocol != GY_MUTATION_PROTOCOL_RENEW) ||
             !plan_fence_present) {
             query = BCON_NEW(
                     "_id", BCON_OID(&resv_oid),
@@ -8655,6 +9206,16 @@ static int ocs_settle_active_reservation(const char *imsi,
             ogs_thread_mutex_unlock(&ctx->db_lock);
             return OCS_DB_SETTLE_ERROR;
         }
+        if (plan_protocol == GY_MUTATION_PROTOCOL_RENEW &&
+            (renew_target_reserved < 0 ||
+             (renew_target_reserved > 0 && !plan_renew_target[0]))) {
+            ogs_thread_mutex_unlock(&ctx->db_lock);
+            ogs_error("[ocs] renew plan missing target/reserved imsi=%s "
+                      "session=%s token=%s reserved=%ld",
+                    imsi, session_id, plan_token,
+                    (long)renew_target_reserved);
+            return OCS_DB_SETTLE_ERROR;
+        }
         if (!plan_state[0]) {
             /*
              * A settlement token without a recorded plan cannot be verified:
@@ -8688,6 +9249,7 @@ static int ocs_settle_active_reservation(const char *imsi,
         released = plan_released;
         overuse = plan_overuse;
         protocol_hold = (plan_protocol == GY_MUTATION_PROTOCOL_HOLD);
+        protocol_renew = (plan_protocol == GY_MUTATION_PROTOCOL_RENEW);
         if (protocol_hold) held = plan_held;
         ogs_warn("[ocs] settle_reservation: resuming recorded settlement "
                  "imsi=%s session=%s token=%s settle_state=%s "
@@ -8696,67 +9258,143 @@ static int ocs_settle_active_reservation(const char *imsi,
                 plan_state[0] ? plan_state : "-",
                 (long)actual_debit, (long)released, (long)overuse);
     } else {
-        if (hold_mode && (int64_t)used_octets < reserved) {
-            held = reserved - (int64_t)used_octets;
-            actual_debit = (int64_t)used_octets;
-            released = 0;
-            overuse = 0;
-            protocol_hold = 1;
-            {
+        if (renew_req) {
+            int64_t overuse_charge = 0;
+            int64_t avail_after;
+            int64_t remaining_credit;
+            int64_t desired = renew_req->desired_grant;
+            int64_t extra;
+
+            if (desired < 0) {
+                ogs_thread_mutex_unlock(&ctx->db_lock);
+                ogs_error("[ocs] renew_reservation negative grant "
+                          "imsi=%s session=%s", imsi, session_id);
+                return OCS_DB_SETTLE_ERROR;
+            }
+            if ((int64_t)used_octets <= reserved) {
+                actual_debit = (int64_t)used_octets;
+                renew_carried = reserved - (int64_t)used_octets;
+                overuse = 0;
+            } else {
+                overuse = (int64_t)used_octets - reserved;
+                actual_debit = reserved;
+                renew_carried = 0;
+                if (strict_identity && overuse > current_available) {
+                    ogs_error("[ocs] renew_reservation uncovered overuse "
+                              "imsi=%s session=%s overuse=%ld available=%ld",
+                            imsi, session_id, (long)overuse,
+                            (long)current_available);
+                    ogs_thread_mutex_unlock(&ctx->db_lock);
+                    return OCS_DB_SETTLE_UNCOVERED_OVERUSE;
+                }
+                overuse_charge = (overuse <= current_available) ?
+                        overuse : current_available;
+                actual_debit += overuse_charge;
+            }
+            avail_after = current_available - overuse_charge;
+            if (avail_after < 0)
+                avail_after = 0;
+            if (renew_carried > INT64_MAX - avail_after)
+                remaining_credit = INT64_MAX;
+            else
+                remaining_credit = renew_carried + avail_after;
+            renew_granted = (desired > remaining_credit) ?
+                    remaining_credit : desired;
+            if (renew_granted < 0)
+                renew_granted = 0;
+            renew_target_reserved = (renew_carried > renew_granted) ?
+                    renew_carried : renew_granted;
+            extra = renew_target_reserved - renew_carried;
+            if (extra < 0)
+                extra = 0;
+            /* Negative released = credit consumed from available: the new
+             * grant beyond the carried remainder plus any overuse charge. */
+            released = -(extra + overuse_charge);
+            protocol_renew = 1;
+            protocol_hold = 0;
+            held = 0;
+            ogs_cpystrn(plan_operation, operation_id ? operation_id : "",
+                    sizeof(plan_operation));
+            ogs_cpystrn(plan_fingerprint,
+                    usage_fingerprint ? usage_fingerprint : "",
+                    sizeof(plan_fingerprint));
+            if (renew_target_reserved > 0) {
                 char canonical[512];
-                snprintf(canonical, sizeof(canonical), "gy.hold|%s|%s|%s",
+                snprintf(canonical, sizeof(canonical),
+                        "gy.renew|%s|%s|%s",
                         source_resv_token[0] ? source_resv_token : token,
                         operation_id ? operation_id : "",
                         usage_fingerprint ? usage_fingerprint : "");
-                gy_hash_token24(canonical, plan_hold_target);
+                gy_hash_token24(canonical, plan_renew_target);
+            } else {
+                plan_renew_target[0] = '\0';
             }
-            ogs_cpystrn(plan_hold_operation,
-                    operation_id ? operation_id : "",
-                    sizeof(plan_hold_operation));
-            ogs_cpystrn(plan_hold_fingerprint,
-                    usage_fingerprint ? usage_fingerprint : "",
-                    sizeof(plan_hold_fingerprint));
-            ogs_cpystrn(plan_operation, operation_id ? operation_id : "",
-                    sizeof(plan_operation));
-            ogs_cpystrn(plan_fingerprint,
-                    usage_fingerprint ? usage_fingerprint : "",
-                    sizeof(plan_fingerprint));
-        } else if ((int64_t)used_octets <= reserved) {
-            actual_debit = (int64_t)used_octets;
-            released = reserved - (int64_t)used_octets;
-            overuse = 0;
-            ogs_cpystrn(plan_operation, operation_id ? operation_id : "",
-                    sizeof(plan_operation));
-            ogs_cpystrn(plan_fingerprint,
-                    usage_fingerprint ? usage_fingerprint : "",
-                    sizeof(plan_fingerprint));
         } else {
-            overuse = (int64_t)used_octets - reserved;
-            actual_debit = reserved;
-            released = 0;
-            ogs_cpystrn(plan_operation, operation_id ? operation_id : "",
-                    sizeof(plan_operation));
-            ogs_cpystrn(plan_fingerprint,
-                    usage_fingerprint ? usage_fingerprint : "",
-                    sizeof(plan_fingerprint));
-        }
-
-        /* Handle overuse: strict identity tails require full coverage. */
-        if (overuse > 0) {
-            int64_t overuse_charge;
-
-            if (strict_identity && overuse > current_available) {
-                ogs_error("[ocs] settle_reservation uncovered overuse "
-                          "imsi=%s session=%s overuse=%ld available=%ld",
-                        imsi, session_id, (long)overuse,
-                        (long)current_available);
-                ogs_thread_mutex_unlock(&ctx->db_lock);
-                return OCS_DB_SETTLE_UNCOVERED_OVERUSE;
+            if (hold_mode && (int64_t)used_octets < reserved) {
+                held = reserved - (int64_t)used_octets;
+                actual_debit = (int64_t)used_octets;
+                released = 0;
+                overuse = 0;
+                protocol_hold = 1;
+                {
+                    char canonical[512];
+                    snprintf(canonical, sizeof(canonical),
+                            "gy.hold|%s|%s|%s",
+                            source_resv_token[0] ? source_resv_token : token,
+                            operation_id ? operation_id : "",
+                            usage_fingerprint ? usage_fingerprint : "");
+                    gy_hash_token24(canonical, plan_hold_target);
+                }
+                ogs_cpystrn(plan_hold_operation,
+                        operation_id ? operation_id : "",
+                        sizeof(plan_hold_operation));
+                ogs_cpystrn(plan_hold_fingerprint,
+                        usage_fingerprint ? usage_fingerprint : "",
+                        sizeof(plan_hold_fingerprint));
+                ogs_cpystrn(plan_operation, operation_id ? operation_id : "",
+                        sizeof(plan_operation));
+                ogs_cpystrn(plan_fingerprint,
+                        usage_fingerprint ? usage_fingerprint : "",
+                        sizeof(plan_fingerprint));
+            } else if ((int64_t)used_octets <= reserved) {
+                actual_debit = (int64_t)used_octets;
+                released = reserved - (int64_t)used_octets;
+                overuse = 0;
+                ogs_cpystrn(plan_operation,
+                        operation_id ? operation_id : "",
+                        sizeof(plan_operation));
+                ogs_cpystrn(plan_fingerprint,
+                        usage_fingerprint ? usage_fingerprint : "",
+                        sizeof(plan_fingerprint));
+            } else {
+                overuse = (int64_t)used_octets - reserved;
+                actual_debit = reserved;
+                released = 0;
+                ogs_cpystrn(plan_operation,
+                        operation_id ? operation_id : "",
+                        sizeof(plan_operation));
+                ogs_cpystrn(plan_fingerprint,
+                        usage_fingerprint ? usage_fingerprint : "",
+                        sizeof(plan_fingerprint));
             }
-            overuse_charge = (overuse <= current_available) ?
-                    overuse : current_available;
-            actual_debit += overuse_charge;
-            released = -overuse_charge;  /* negative = additional deduction */
+
+            /* Handle overuse: strict identity tails require full coverage. */
+            if (overuse > 0) {
+                int64_t overuse_charge;
+
+                if (strict_identity && overuse > current_available) {
+                    ogs_error("[ocs] settle_reservation uncovered overuse "
+                              "imsi=%s session=%s overuse=%ld available=%ld",
+                            imsi, session_id, (long)overuse,
+                            (long)current_available);
+                    ogs_thread_mutex_unlock(&ctx->db_lock);
+                    return OCS_DB_SETTLE_UNCOVERED_OVERUSE;
+                }
+                overuse_charge = (overuse <= current_available) ?
+                        overuse : current_available;
+                actual_debit += overuse_charge;
+                released = -overuse_charge;  /* negative = deduction */
+            }
         }
 
         settle_used = (int64_t)used_octets;
@@ -8818,15 +9456,25 @@ static int ocs_settle_active_reservation(const char *imsi,
                                 BCON_UTF8(plan_hold_operation),
                             "settle_hold_usage_fingerprint",
                                 BCON_UTF8(plan_hold_fingerprint),
+                            "settle_renew_granted",
+                                BCON_INT64(renew_granted),
+                            "settle_renew_carried",
+                                BCON_INT64(renew_carried),
+                            "settle_renew_reserved",
+                                BCON_INT64(renew_target_reserved),
+                            "settle_renew_target",
+                                BCON_UTF8(plan_renew_target),
                             "settle_operation_id",
                                 BCON_UTF8(operation_id ? operation_id : ""),
                             "settle_usage_fingerprint",
                                 BCON_UTF8(usage_fingerprint ?
                                     usage_fingerprint : ""),
                             "settle_started_at", BCON_UTF8(timestamp),
-                            "settle_protocol", BCON_INT32(protocol_hold ?
-                                GY_MUTATION_PROTOCOL_HOLD :
-                                GY_MUTATION_PROTOCOL),
+                            "settle_protocol", BCON_INT32(protocol_renew ?
+                                GY_MUTATION_PROTOCOL_RENEW :
+                                (protocol_hold ?
+                                    GY_MUTATION_PROTOCOL_HOLD :
+                                    GY_MUTATION_PROTOCOL)),
                             "settle_fence", BCON_INT64(fence),
                             "updated_at", BCON_UTF8(timestamp),
                         "}");
@@ -8927,6 +9575,24 @@ static int ocs_settle_active_reservation(const char *imsi,
                                 bson_iter_utf8(&iter, NULL),
                                 sizeof(plan_hold_fingerprint));
                     if (bson_iter_init_find(&iter, doc,
+                                "settle_renew_granted") &&
+                        BSON_ITER_HOLDS_NUMBER(&iter))
+                        renew_granted = bson_iter_as_int64(&iter);
+                    if (bson_iter_init_find(&iter, doc,
+                                "settle_renew_carried") &&
+                        BSON_ITER_HOLDS_NUMBER(&iter))
+                        renew_carried = bson_iter_as_int64(&iter);
+                    if (bson_iter_init_find(&iter, doc,
+                                "settle_renew_reserved") &&
+                        BSON_ITER_HOLDS_NUMBER(&iter))
+                        renew_target_reserved = bson_iter_as_int64(&iter);
+                    if (bson_iter_init_find(&iter, doc,
+                                "settle_renew_target") &&
+                        BSON_ITER_HOLDS_UTF8(&iter))
+                        ogs_cpystrn(plan_renew_target,
+                                bson_iter_utf8(&iter, NULL),
+                                sizeof(plan_renew_target));
+                    if (bson_iter_init_find(&iter, doc,
                                 "settle_operation_id") &&
                         BSON_ITER_HOLDS_UTF8(&iter))
                         ogs_cpystrn(plan_operation,
@@ -8970,7 +9636,8 @@ static int ocs_settle_active_reservation(const char *imsi,
              * be fenced and must never be applied again.
              */
             if ((plan_protocol != GY_MUTATION_PROTOCOL &&
-                 plan_protocol != GY_MUTATION_PROTOCOL_HOLD) ||
+                 plan_protocol != GY_MUTATION_PROTOCOL_HOLD &&
+                 plan_protocol != GY_MUTATION_PROTOCOL_RENEW) ||
                 !fence_present) {
                 query = BCON_NEW("_id", BCON_OID(&resv_oid),
                         "state", BCON_UTF8("active"));
@@ -8998,6 +9665,7 @@ static int ocs_settle_active_reservation(const char *imsi,
                 return OCS_DB_SETTLE_CONFLICT;
             }
             protocol_hold = (plan_protocol == GY_MUTATION_PROTOCOL_HOLD);
+            protocol_renew = (plan_protocol == GY_MUTATION_PROTOCOL_RENEW);
             if (protocol_hold) {
                 if (plan_held <= 0 || !plan_hold_target[0]) {
                     ogs_thread_mutex_unlock(&ctx->db_lock);
@@ -9069,7 +9737,13 @@ static int ocs_settle_active_reservation(const char *imsi,
     {
         int64_t delta_reserved;
 
-        if (protocol_hold) {
+        if (protocol_renew) {
+            /* Remove the old reservation and install the renewed one (carried
+             * remainder + new grant) in the same balance update. */
+            int64_t removed = (current_reserved < reserved) ?
+                    current_reserved : reserved;
+            delta_reserved = renew_target_reserved - removed;
+        } else if (protocol_hold) {
             if (current_reserved < actual_debit)
                 delta_reserved = -current_reserved;
             else
@@ -9128,9 +9802,16 @@ static int ocs_settle_active_reservation(const char *imsi,
                 "{",
                     receipt_path, "{",
                         "token", BCON_UTF8(token),
-                        "protocol", BCON_INT32(protocol_hold ?
-                            GY_MUTATION_PROTOCOL_HOLD :
-                            GY_MUTATION_PROTOCOL),
+                        "protocol", BCON_INT32(protocol_renew ?
+                            GY_MUTATION_PROTOCOL_RENEW :
+                            (protocol_hold ?
+                                GY_MUTATION_PROTOCOL_HOLD :
+                                GY_MUTATION_PROTOCOL)),
+                        "renew_target", BCON_UTF8(plan_renew_target),
+                        "renew_granted", BCON_INT64(renew_granted),
+                        "renew_carried", BCON_INT64(renew_carried),
+                        "renew_reserved",
+                            BCON_INT64(renew_target_reserved),
                         "fence", BCON_INT64(fence),
                         "debit", BCON_INT64(actual_debit),
                         "reserved", BCON_INT64(reserved),
@@ -9309,6 +9990,38 @@ static int ocs_settle_active_reservation(const char *imsi,
                         (operation_id ? operation_id : ""));
         }
 
+        if (protocol_renew && renew_target_reserved > 0) {
+            if (!renew_req || !plan_renew_target[0]) {
+                ogs_thread_mutex_unlock(&ctx->db_lock);
+                ogs_error("[ocs] renew settlement missing request/target "
+                          "imsi=%s session=%s token=%s",
+                        imsi, session_id, token);
+                return OCS_DB_SETTLE_ERROR;
+            }
+            if (gy_ensure_renew_reservation_locked(imsi,
+                        source_resv_token[0] ? source_resv_token : token,
+                        plan_renew_target, renew_target_reserved,
+                        renew_granted, renew_carried,
+                        plan_operation[0] ? plan_operation : operation_id,
+                        plan_fingerprint[0] ? plan_fingerprint :
+                            usage_fingerprint,
+                        renew_req, settle_used, reserved,
+                        timestamp) != OGS_OK) {
+                ogs_thread_mutex_unlock(&ctx->db_lock);
+                return OCS_DB_SETTLE_ERROR;
+            }
+            ogs_info("[ocs] renewal settlement applied imsi=%s session=%s "
+                     "source=%s target=%s used=%ld carried=%ld granted=%ld "
+                     "reserved=%ld op=%s",
+                    imsi, session_id,
+                    source_resv_token[0] ? source_resv_token : token,
+                    plan_renew_target, (long)settle_used,
+                    (long)renew_carried, (long)renew_granted,
+                    (long)renew_target_reserved,
+                    plan_operation[0] ? plan_operation :
+                        (operation_id ? operation_id : ""));
+        }
+
         if (db_test_hook)
             db_test_hook("after-settle-delta");
 
@@ -9377,12 +10090,30 @@ finalise:
                             (operation_id && operation_id[0] ?
                                 "final_usage_settled" :
                                 "released_without_final_usage") :
-                            (protocol_hold ? "hold_source_settled" : "")),
+                            (protocol_hold ? "hold_source_settled" :
+                             (protocol_renew ? "renew_source_settled" : ""))),
                     "final_usage_missing", BCON_BOOL(
                         is_hold_reservation &&
                         !(operation_id && operation_id[0])),
                     "hold_final_reported_octets", BCON_INT64(
                         is_hold_reservation ? settle_used : 0),
+                    "renew_target_reservation_id", BCON_UTF8(
+                        protocol_renew ? plan_renew_target : ""),
+                    "renew_granted_octets", BCON_INT64(
+                        protocol_renew ? renew_granted : 0),
+                    "renew_carried_octets", BCON_INT64(
+                        protocol_renew ? renew_carried : 0),
+                    "renew_target_reserved_octets", BCON_INT64(
+                        protocol_renew ? renew_target_reserved : 0),
+                    "renew_operation_id", BCON_UTF8(
+                        protocol_renew ?
+                            (plan_operation[0] ? plan_operation :
+                             (operation_id ? operation_id : "")) : ""),
+                    "renew_usage_fingerprint", BCON_UTF8(
+                        protocol_renew ?
+                            (plan_fingerprint[0] ? plan_fingerprint :
+                             (usage_fingerprint ? usage_fingerprint : "")) :
+                            ""),
                     "updated_at", BCON_UTF8(timestamp),
                     "settled_at", BCON_UTF8(timestamp),
                 "}");
@@ -9523,6 +10254,20 @@ finalise:
             (long)overuse,
             (long)new_avail, exhausted ? *exhausted : 0, token, resumed);
 
+    if (renew_out) {
+        memset(renew_out, 0, sizeof(*renew_out));
+        if (protocol_renew) {
+            renew_out->granted_octets = renew_granted;
+            renew_out->carried_octets = renew_carried;
+            renew_out->target_reserved_octets = renew_target_reserved;
+            if (renew_target_reserved > 0)
+                ogs_cpystrn(renew_out->target_reservation_id,
+                        plan_renew_target,
+                        sizeof(renew_out->target_reservation_id));
+            renew_out->replayed = resumed;
+        }
+    }
+
     return OCS_DB_SETTLE_OK;
 }
 
@@ -9576,6 +10321,7 @@ int ocs_db_release_active_reservation(const char *imsi,
     /* Read the newest active reservation for the session. */
     query = BCON_NEW(
             "session_id", BCON_UTF8(session_id),
+            "imsi", BCON_UTF8(imsi),
             "apn", BCON_UTF8(apn),
             "state", BCON_UTF8("active"));
     opts = BCON_NEW(

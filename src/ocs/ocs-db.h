@@ -500,6 +500,9 @@ int ocs_db_close_session(const char *session_id, uint64_t final_octets);
  * Fills state_buf with "active", "closing", "closed", etc.
  * Returns OGS_OK if found, OGS_ERROR if not found or error.
  */
+/* Return 1 when session_id is already owned by a different IMSI. */
+int ocs_db_session_owner_conflict(const char *session_id, const char *imsi);
+
 int ocs_db_get_session_state(const char *session_id,
         char *state_buf, size_t state_buf_len);
 
@@ -699,6 +702,48 @@ int ocs_db_settle_active_reservation_by_service_identified(const char *imsi,
         int hold_mode,
         int64_t *new_available, int *exhausted,
         int64_t *held_octets, char *hold_target_id, size_t hold_target_len);
+
+/*
+ * Identity-aware renewal (CCR-U / Nchf Update) with remaining-entitlement
+ * carry.
+ *
+ * The old reservation is debited by the reported usage, but its unspent
+ * remainder is not returned to global availability: it is carried into the
+ * new active grant reservation together with any additional credit actually
+ * allocated.  This keeps old-grant bytes still in flight covered while a
+ * positive renewal or partial re-grant is acknowledged.
+ */
+typedef struct ocs_db_renew_request_s {
+    int64_t desired_grant;
+    const char *grant_type;
+    int grant_number;
+    const char *rule_id;
+    const char *charging_type;
+    const char *unit;
+    int32_t validity_time;
+    int result_code;
+    int final_unit;
+    int final_unit_action;
+} ocs_db_renew_request_t;
+
+typedef struct ocs_db_renew_result_s {
+    int64_t granted_octets;
+    int64_t carried_octets;
+    int64_t target_reserved_octets;
+    char target_reservation_id[25];
+    int replayed;
+} ocs_db_renew_result_t;
+
+int ocs_db_renew_active_reservation_by_service_identified(
+        const char *imsi, const char *session_id, const char *apn,
+        uint32_t rating_group, int rating_group_present,
+        uint32_t service_identifier, int service_identifier_present,
+        uint64_t used_octets,
+        const char *operation_id, const char *usage_fingerprint,
+        const ocs_db_renew_request_t *request, int strict_identity,
+        int64_t *new_available, int *exhausted,
+        ocs_db_renew_result_t *result);
+
 
 /*
  * Read the service-scoped active reservation (session + APN + service

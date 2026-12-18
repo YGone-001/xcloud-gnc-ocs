@@ -652,8 +652,8 @@ ConnectPeer = "$PEER_ID" {
     No_TLS;
     ConnectTo = "127.0.0.1";
     Port = $PEER_PORT;
-    TwTimer = 2;
-    TcTimer = 10;
+    TwTimer = 1;
+    TcTimer = 1;
 };
 EOF
 

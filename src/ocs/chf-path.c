@@ -643,6 +643,148 @@ static int check_sequence(const ocs_chf_request_t *cr, const char *session_id,
     return 0;
 }
 
+/*
+ * Late invocations on a closed or missing charging resource.
+ *
+ * Cleanup may settle an abandoned HOLD and return its credit to the account.
+ * A later Update/Release for that resource is not the committed invocation, so
+ * it must not be treated as a successful settlement.  When it reports usage we
+ * persist a durable unresolved outcome preserving the reported volume and
+ * return a structured problem cause; zero reported usage is recorded as
+ * resource closure only.  Replaying the same late invocation returns the same
+ * durable result without touching the account.
+ */
+static uint64_t chf_request_reported_usage(const ocs_gy_request_t *gy_req)
+{
+    uint64_t total = 0;
+    int i;
+
+    for (i = 0; i < gy_req->count; i++) {
+        const ocs_gy_service_group_t *g = &gy_req->groups[i];
+        if (!g->used_total_present)
+            continue;
+        if (g->used_total > UINT64_MAX - total)
+            return UINT64_MAX;
+        total += g->used_total;
+    }
+    return total;
+}
+
+static bool chf_late_outcome_disposition(const char *note, int *status,
+        const char **cause)
+{
+    if (!note)
+        return false;
+    if (!strcmp(note, "final_usage_unresolved_after_release")) {
+        *status = 410;
+        *cause = "FINAL_USAGE_UNRESOLVED_AFTER_RELEASE";
+        return true;
+    }
+    if (!strcmp(note, "resource_released_zero_tail")) {
+        *status = 410;
+        *cause = "CHARGING_DATA_RESOURCE_RELEASED";
+        return true;
+    }
+    if (!strcmp(note, "resource_missing_zero_tail")) {
+        *status = 404;
+        *cause = "CHARGING_DATA_REF_NOT_FOUND";
+        return true;
+    }
+    return false;
+}
+
+static int chf_late_fill_group(ocs_db_gy_group_t *dst,
+        const ocs_gy_service_group_t *src, const char *imsi,
+        const char *session_id, uint32_t cc_request_type,
+        uint32_t cc_request_number, const char *note)
+{
+    memset(dst, 0, sizeof(*dst));
+    if (ocs_gy_service_id_key(&src->service, dst->service_key,
+                sizeof(dst->service_key)) != 0)
+        return -1;
+    dst->rating_group = src->service.rating_group;
+    dst->service_identifier = src->service.service_identifier;
+    dst->rating_group_present = src->service.rating_group_present ? 1 : 0;
+    dst->service_identifier_present =
+            src->service.service_identifier_present ? 1 : 0;
+    dst->requested_octets = (int64_t)src->requested_octets;
+    dst->requested_present = src->requested_present ? 1 : 0;
+    dst->used_octets = (int64_t)src->used_total;
+    dst->used_present = src->used_total_present ? 1 : 0;
+    dst->result_code = 5012;
+    dst->service_state = 3;
+    ogs_cpystrn(dst->outcome_note, note, sizeof(dst->outcome_note));
+    ocs_gy_mutation_id(imsi, session_id, &src->service,
+            cc_request_type == 3 ? "release" : "settle",
+            cc_request_type, cc_request_number, dst->mutation_id);
+    ocs_gy_usage_id(imsi, session_id, &src->service,
+            cc_request_type, cc_request_number, dst->usage_id);
+    (void)ocs_gy_usage_fingerprint(imsi, session_id, &src->service,
+            cc_request_type, cc_request_number,
+            src->used_total, src->used_total_present ? 1 : 0,
+            src->requested_octets, src->requested_present ? 1 : 0,
+            dst->usage_fingerprint);
+    return 0;
+}
+
+static int chf_persist_late_outcome(const ocs_chf_request_t *cr,
+        const ocs_gy_request_t *gy_req, const char *session_id,
+        uint32_t type, const char *note, uint32_t cca_result)
+{
+    char request_id[OCS_GY_OUTCOME_ID_LEN];
+    char fingerprint[OCS_GY_OUTCOME_ID_LEN];
+    ocs_db_gy_outcome_t pending;
+    ocs_db_outcome_rc_t orc;
+    int i;
+
+    if (ocs_gy_request_id(cr->imsi, session_id, type,
+                cr->invocation_sequence, request_id) != 0)
+        return -1;
+    if (ocs_gy_request_fingerprint(gy_req, fingerprint) != 0)
+        return -1;
+
+    memset(&pending, 0, sizeof(pending));
+    ogs_cpystrn(pending.request_id, request_id, sizeof(pending.request_id));
+    ogs_cpystrn(pending.fingerprint, fingerprint, sizeof(pending.fingerprint));
+    ogs_cpystrn(pending.session_id, session_id, sizeof(pending.session_id));
+    ogs_cpystrn(pending.imsi, cr->imsi, sizeof(pending.imsi));
+    ogs_cpystrn(pending.apn, cr->dnn, sizeof(pending.apn));
+    pending.cc_request_type = type;
+    pending.cc_request_number = cr->invocation_sequence;
+    pending.group_count = gy_req->count;
+    pending.cca_result = cca_result;
+    pending.state = 0;
+
+    for (i = 0; i < gy_req->count; i++) {
+        if (chf_late_fill_group(&pending.groups[i], &gy_req->groups[i],
+                    cr->imsi, session_id, type,
+                    cr->invocation_sequence, note) != 0)
+            return -1;
+        pending.groups[i].result_code = (uint32_t)cca_result;
+    }
+
+    orc = ocs_db_gy_outcome_begin(&pending);
+    if (orc == OCS_DB_OUTCOME_EXISTS) {
+        ocs_db_gy_outcome_t existing;
+        if (ocs_db_gy_outcome_load(request_id, &existing) !=
+                OCS_DB_OUTCOME_EXISTS)
+            return -1;
+        if (strcmp(existing.fingerprint, fingerprint) != 0)
+            return -2;
+        return 0;
+    }
+    if (orc != OCS_DB_OUTCOME_OK)
+        return -1;
+    for (i = 0; i < gy_req->count; i++) {
+        if (ocs_db_gy_outcome_store_group(request_id, i,
+                    &pending.groups[i]) != OGS_OK)
+            return -1;
+    }
+    if (ocs_db_gy_outcome_finish(request_id, cca_result, 1) != OGS_OK)
+        return -1;
+    return 0;
+}
+
 static cJSON *build_charging_response(const ocs_chf_request_t *cr,
         const ocs_db_gy_outcome_t *outcome, int *authorized)
 {
@@ -733,17 +875,63 @@ static int execute_charging(const ocs_chf_request_t *cr, ocs_chf_op_t op,
         if (ocs_db_get_session_state(session_id, state,
                     sizeof(state)) == OGS_OK) {
             have_state = true;
-        } else {
-            /* A retransmitted Update/Release still needs its stored answer. */
+        }
+
+        if (!have_state) {
+            char rid[OCS_GY_OUTCOME_ID_LEN];
+            char fp[OCS_GY_OUTCOME_ID_LEN];
             ocs_db_gy_outcome_t existing;
-            char request_id[OCS_GY_OUTCOME_ID_LEN];
+            ocs_db_outcome_rc_t orc;
 
             if (ocs_gy_request_id(cr->imsi, session_id, type,
-                        cr->invocation_sequence, request_id) != 0 ||
-                ocs_db_gy_outcome_load(request_id, &existing) !=
-                    OCS_DB_OUTCOME_EXISTS) {
-                *status = 404;
-                *cause = "CHARGING_DATA_REF_NOT_FOUND";
+                        cr->invocation_sequence, rid) != 0 ||
+                ocs_gy_request_fingerprint(&gy_req, fp) != 0) {
+                *status = 500;
+                *cause = "IDENTITY_DERIVATION_FAILED";
+                return -1;
+            }
+            orc = ocs_db_gy_outcome_load(rid, &existing);
+            if (orc == OCS_DB_OUTCOME_ERROR) {
+                *status = 500;
+                *cause = "OUTCOME_LOOKUP_FAILED";
+                return -1;
+            }
+            if (orc == OCS_DB_OUTCOME_EXISTS) {
+                if (strcmp(existing.fingerprint, fp) != 0) {
+                    *status = 400;
+                    *cause = "REQUEST_IDENTITY_CONFLICT";
+                    return -1;
+                }
+                if (existing.state >= 1) {
+                    int k;
+                    for (k = 0; k < existing.group_count; k++) {
+                        int late_status = 0;
+                        const char *late_cause = NULL;
+                        if (chf_late_outcome_disposition(
+                                    existing.groups[k].outcome_note,
+                                    &late_status, &late_cause)) {
+                            *status = late_status;
+                            *cause = late_cause;
+                            return -1;
+                        }
+                    }
+                }
+                /* Committed/in-progress outcome: let normal replay/resume run. */
+            } else {
+                uint64_t reported = chf_request_reported_usage(&gy_req);
+                const char *note = reported > 0 ?
+                    "final_usage_unresolved_after_release" :
+                    "resource_missing_zero_tail";
+
+                (void)chf_persist_late_outcome(cr, &gy_req, session_id,
+                        type, note, 5012);
+                if (reported > 0) {
+                    *status = 410;
+                    *cause = "FINAL_USAGE_UNRESOLVED_AFTER_RELEASE";
+                } else {
+                    *status = 404;
+                    *cause = "CHARGING_DATA_REF_NOT_FOUND";
+                }
                 return -1;
             }
         }
@@ -765,14 +953,53 @@ static int execute_charging(const ocs_chf_request_t *cr, ocs_chf_op_t op,
             return -1;
         }
 
+        if (replay) {
+            ocs_db_gy_outcome_t existing;
+            char request_id[OCS_GY_OUTCOME_ID_LEN];
+
+            if (ocs_gy_request_id(cr->imsi, session_id, type,
+                        cr->invocation_sequence, request_id) == 0 &&
+                ocs_db_gy_outcome_load(request_id, &existing) ==
+                    OCS_DB_OUTCOME_EXISTS &&
+                existing.state >= 1) {
+                int late_status = 0;
+                const char *late_cause = NULL;
+                int k;
+
+                for (k = 0; k < existing.group_count; k++) {
+                    if (chf_late_outcome_disposition(
+                                existing.groups[k].outcome_note,
+                                &late_status, &late_cause)) {
+                        *status = late_status;
+                        *cause = late_cause;
+                        return -1;
+                    }
+                }
+            }
+        }
+
         /*
          * A released charging data resource accepts only the retransmission
          * of an already committed invocation. A new invocation must never
-         * settle or close another operation's accounting.
+         * settle or close another operation's accounting.  Late nonzero usage
+         * is persisted as an explicit unresolved outcome; late zero usage is
+         * recorded as resource closure only, never as settlement success.
          */
         if (have_state && !strcmp(state, "closed") && !replay) {
-            *status = 410;
-            *cause = "CHARGING_DATA_RESOURCE_RELEASED";
+            uint64_t reported = chf_request_reported_usage(&gy_req);
+            const char *note = reported > 0 ?
+                "final_usage_unresolved_after_release" :
+                "resource_released_zero_tail";
+
+            (void)chf_persist_late_outcome(cr, &gy_req, session_id,
+                    type, note, 5012);
+            if (reported > 0) {
+                *status = 410;
+                *cause = "FINAL_USAGE_UNRESOLVED_AFTER_RELEASE";
+            } else {
+                *status = 410;
+                *cause = "CHARGING_DATA_RESOURCE_RELEASED";
+            }
             return -1;
         }
     }

@@ -30,6 +30,7 @@ CI_FAST_SUITES=(
     sms-crash-smoke
     chf-foundation
     chf-final-usage
+    chf-late-release
 )
 
 # Full CI is the complete matrix: the fast subset plus every remaining suite.
@@ -72,6 +73,9 @@ CI_FULL_SUITES=(
     quarantine-update
     chf-foundation
     chf-final-usage
+    chf-late-release
+    gy-nchf-shared-account
+    gy-nchf-mixed-crash
     chf-disabled
     chf-crash-recovery
     chf-final-usage-crash
@@ -132,6 +136,9 @@ ci_suite_title() {
         chf-final-usage)        echo "Nchf termination hold, final usage settlement and release identity" ;;
         chf-final-usage-crash)  echo "Nchf final usage crash recovery at every financial write" ;;
         chf-missing-final-usage) echo "Nchf HOLD bounded cleanup when final Release is missing" ;;
+        chf-late-release)       echo "Late Release after resource cleanup, nonzero/zero/missing and Gy isolation" ;;
+        gy-nchf-shared-account) echo "Gy+Nchf shared-account concurrency, renewal carry and unit isolation" ;;
+        gy-nchf-mixed-crash)    echo "Mixed-protocol crash recovery for renewal and HOLD" ;;
         *) echo "$1" ;;
     esac
 }
@@ -285,6 +292,12 @@ ci_suite_run() {
             ./misc/tools/ocs/test-nchf-final-usage-crash.sh ;;
         chf-missing-final-usage)
             ./misc/tools/ocs/test-nchf-hold-missing-usage.sh ;;
+        chf-late-release)
+            ./misc/tools/ocs/test-nchf-late-release.sh ;;
+        gy-nchf-shared-account)
+            ./misc/tools/ocs/test-gy-nchf-shared-account.sh ;;
+        gy-nchf-mixed-crash)
+            ./misc/tools/ocs/test-gy-nchf-mixed-crash.sh ;;
         reconciliation-suites)
             set -e
             for s in test-reconciliation.sh test-reconciliation-history.sh \

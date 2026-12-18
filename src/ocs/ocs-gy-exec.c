@@ -188,6 +188,17 @@ ocs_gy_exec_rc_t ocs_gy_execute_multi(const ocs_gy_request_t *req,
     if (req->count <= 0 || req->count > OCS_GY_OUTCOME_MAX_GROUPS)
         return OCS_GY_EXEC_ERROR;
 
+    {
+        int owner_conflict = ocs_db_session_owner_conflict(session_id, imsi);
+        if (owner_conflict > 0) {
+            ogs_error("[ocs] session identity owned by another subscriber: "
+                      "session=%s imsi=%s", session_id, imsi);
+            return OCS_GY_EXEC_CONFLICT;
+        }
+        if (owner_conflict < 0)
+            return OCS_GY_EXEC_ERROR;
+    }
+
     ocs_gy_request_id(imsi, session_id, cc_request_type,
             cc_request_number, request_id);
     if (ocs_gy_request_fingerprint(req, fingerprint) != 0)
@@ -345,6 +356,7 @@ ocs_gy_exec_rc_t ocs_gy_execute_multi(const ocs_gy_request_t *req,
         int exhausted = 0;
         int settle_rc;
         int settled_already = 0;
+        int pre_rule_valid = 0;
 
         row->result_code = 2001;
 
@@ -483,6 +495,27 @@ ocs_gy_exec_rc_t ocs_gy_execute_multi(const ocs_gy_request_t *req,
             }
         }
 
+        /*
+         * Pre-select the Update tariff/policy so a positive renewal can carry
+         * the old remainder and allocate the new grant in one durable step.
+         */
+        if (cc_request_type == 2 && plan_ok) {
+            sel = ocs_db_select_tariff_rule_u32(subscriber.plan_id,
+                    g->service.apn, g->service.rating_group,
+                    g->service.rating_group_present,
+                    g->service.service_identifier,
+                    g->service.service_identifier_present,
+                    &rule, &decision);
+            if (sel == OCS_TARIFF_SELECT_OK) {
+                policy = ocs_gy_resolve_grant(&plan, &rule,
+                        decision.rule_quota_present ? true : false,
+                        decision.rule_validity_present ? true : false);
+                if (policy.valid &&
+                    !strcmp(rule.charging_type, "data_volume"))
+                    pre_rule_valid = 1;
+            }
+        }
+
         /* 1. Settle the previous reservation of this service, if any. */
         if (!settled_already && (cc_request_type == 2 || cc_request_type == 3)) {
             int hold_mode = 0;
@@ -534,7 +567,65 @@ ocs_gy_exec_rc_t ocs_gy_execute_multi(const ocs_gy_request_t *req,
                     hold_mode = 1;
             }
 
-            if (req->chf_identified) {
+            if (cc_request_type == 2 && pre_rule_valid &&
+                    (!req->chf_identified || hold_mode == 0)) {
+                ocs_db_renew_request_t renew_req;
+                ocs_db_renew_result_t renew_res;
+                int renew_rc;
+
+                memset(&renew_req, 0, sizeof(renew_req));
+                renew_req.desired_grant = policy.grant;
+                renew_req.grant_type = "UPDATE";
+                renew_req.grant_number = (int)cc_request_number;
+                renew_req.rule_id = rule.rule_id;
+                renew_req.charging_type = rule.charging_type;
+                renew_req.unit = rule.unit;
+                renew_req.validity_time = (int32_t)policy.validity_time;
+                renew_req.result_code = 2001;
+                renew_req.final_unit = policy.grant > 0 ? 0 : 1;
+                renew_req.final_unit_action = 0;
+
+                renew_rc = ocs_db_renew_active_reservation_by_service_identified(
+                        imsi, session_id, apn,
+                        g->service.rating_group,
+                        g->service.rating_group_present,
+                        g->service.service_identifier,
+                        g->service.service_identifier_present,
+                        g->used_total,
+                        row->mutation_id, row->usage_fingerprint,
+                        &renew_req, req->chf_identified ? 1 : 0,
+                        &new_available, &exhausted, &renew_res);
+                if (renew_rc == OCS_DB_SETTLE_OK) {
+                    row->settled_used = (int64_t)g->used_total;
+                    row->granted_octets = renew_res.granted_octets;
+                    ogs_cpystrn(row->rule_id, rule.rule_id,
+                            sizeof(row->rule_id));
+                    ogs_cpystrn(row->charging_type, rule.charging_type,
+                            sizeof(row->charging_type));
+                    ogs_cpystrn(row->unit, rule.unit, sizeof(row->unit));
+                    row->validity_time = policy.validity_time;
+                    row->final_unit = renew_res.granted_octets > 0 ? 0 : 1;
+                    row->final_unit_action = 0;
+                    row->result_code = 2001;
+                    row->service_state = 2;
+                    if (renew_res.target_reserved_octets > 0 &&
+                        renew_res.carried_octets > 0)
+                        ogs_cpystrn(row->outcome_note, "renewal_carry",
+                                sizeof(row->outcome_note));
+                    if (gy_persist_update_usage(session_id, imsi, apn,
+                                cc_request_type, cc_request_number,
+                                row) != OGS_OK) {
+                        usage_pending = 1;
+                        all_done = 0;
+                    }
+                    if (ocs_db_gy_outcome_store_group(request_id,
+                                order[i], row) != OGS_OK)
+                        all_done = 0;
+                    gy_exec_point("after-service-settle");
+                    continue;
+                }
+                settle_rc = renew_rc;
+            } else if (req->chf_identified) {
                 int64_t held_out = 0;
                 char hold_target[25] = "";
 

@@ -631,7 +631,7 @@ static int wait_for_open_peer(void)
 {
     int i;
 
-    for (i = 0; i < 30; i++) {
+    for (i = 0; i < 300; i++) {
         struct peer_hdr *p = NULL;
         int state;
 
@@ -644,7 +644,7 @@ static int wait_for_open_peer(void)
             if (state == STATE_OPEN)
                 return 0;
         }
-        sleep(1);
+        usleep(100000);
     }
     return -1;
 }

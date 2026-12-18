@@ -335,3 +335,54 @@ returned to available immediately:
 - Schema evolution is additive: hold fields are optional, old reservations without them keep
   default zero/empty values, and protocol-3 plans/records continue to follow the existing
   contracts.
+
+## 16. Shared Gy + Nchf account concurrency, late Release and renewal carry (2026-12-18)
+
+### 16.1 Late invocation on a closed or missing resource
+- A new Update/Release invocation for a resource already closed by stale cleanup is never
+  treated as successful settlement. If reported usage is positive, OCS persists a durable
+  `ocs_gy_request_outcomes` row with `cca_result=5012`, `service_state=3`, the original
+  `used_octets`, and `outcome_note="final_usage_unresolved_after_release"`; the HTTP response
+  is 410 with Problem cause `FINAL_USAGE_UNRESOLVED_AFTER_RELEASE`. Balance and any later
+  reservation are untouched.
+- Late zero usage records closure only (`resource_released_zero_tail`, 410
+  `CHARGING_DATA_RESOURCE_RELEASED`); a missing session records `resource_missing_zero_tail`
+  (404 `CHARGING_DATA_REF_NOT_FOUND`). Identical replay returns the same durable 410/404 body;
+  changed payload under the same request identity is rejected as 400
+  `REQUEST_IDENTITY_CONFLICT` without touching the outcome.
+- Genuine committed Release replay remains 200/204 idempotent through the normal outcome
+  replay path. A late Release replay remains refused; it is never converted to 204.
+- SMF validates Release dispositions separately: 200/204 is committed settlement; 410 with
+  nonzero reported usage or cause `FINAL_USAGE_UNRESOLVED_AFTER_RELEASE` becomes UNRESOLVED
+  journal/recovery exposure preserving reported `used/ul/dl`; bare/zero 410 is resource closure
+  (`release_resource_closed`) and never financial success. Recovery treats UNRESOLVED release
+  as terminal unresolved exposure instead of redispatching forever.
+
+### 16.2 Renewal remaining-entitlement carry (protocol 5)
+- On CCR-U / Nchf Update, OCS settles reported usage U from old reservation A but does not
+  return the unused remainder R=max(A-U,0) to global availability. Desired policy grant G is
+  capped by remaining credit `R + available`; the new active reservation holds
+  `S = max(R, G_actual)` and only `max(0, S-R)` is taken from available. Balance delta is
+  `used += debit`, `reserved += S-A`, `available -= extra + overuse_charge`.
+- The new reservation is created through deterministic `_id = hash("gy.renew|source|op|fp")`
+  with protocol 5 (`GY_MUTATION_PROTOCOL_RENEW`), `carried_octets`, `granted_octets` and
+  `renew_operation_id`/`renew_usage_fingerprint`. A retry looks up its own source reservation
+  by operation/fingerprint before selecting an active reservation, so it resumes rather than
+  adopting the renewed target. Allocation audit row and committed state are recorded.
+- Callers coordinate with the data plane: SMF subtracts usage already reported after the OCS
+  baseline (`effective = max(0, G_ocs - (cur_cumulative - last_ocs_baseline))`) before
+  installing the PFCP quota; UPF measures the new quota from its last acknowledged report
+  snapshot, so in-flight old-grant bytes count against the new grant. The combination bounds
+  total granted-then-forwarded bytes at `baseline + G_ocs` and never promises a byte twice.
+  Zero renewal/FUI keeps the existing HOLD reservation path.
+
+### 16.3 Identity namespace and account isolation
+- Internal Nchf session ids are `chf-<ref>`; a Diameter Gy/Ro CCR whose Session-Id starts with
+  the reserved `chf-` namespace is refused with `DIAMETER_INVALID_AVP_VALUE` before any
+  financial work. A session_id already owned by another IMSI is refused
+  (`OCS_GY_EXEC_CONFLICT`) before outcome or grant mutation.
+- Settlement/renewal/release/sweep reservation queries are scoped by `imsi` as well as
+  session/service identity; legacy reservation fallback is also imsi-scoped. Different IMSIs
+  with identical apparent request identifiers remain financially isolated.
+- CI registry now contains Fast 22 / Full 49 entries, including `chf-late-release`,
+  `gy-nchf-shared-account` and `gy-nchf-mixed-crash`.
