@@ -37,6 +37,8 @@ static int fault_skip;
 static int fault_armed;
 static int fault_matches;
 static int fault_fired;
+static int fault_repeat = 1; /* fail action: 1 = legacy one-shot, 0 = unlimited */
+static int fault_fail_count;
 
 static int read_file(const char *path, char *buf, size_t len)
 {
@@ -165,10 +167,20 @@ static void hold_until_released(const char *point)
 
 static int fault_point_check(const char *point)
 {
-    if (!fault_armed || fault_fired)
+    int is_fail = (strcmp(fault_action, "fail") == 0);
+
+    if (!fault_armed)
         return 0;
     if (!point || strcmp(point, fault_point) != 0)
         return 0;
+    if (is_fail) {
+        if (fault_repeat == 1 && fault_fired)
+            return 0;
+        if (fault_repeat > 1 && fault_fail_count >= fault_repeat)
+            return 0;
+    } else if (fault_fired) {
+        return 0;
+    }
 
     /*
      * A point shared by several requests (for example after-service-grant on
@@ -179,7 +191,8 @@ static int fault_point_check(const char *point)
     if (fault_matches <= fault_skip)
         return 0;
 
-    fault_fired = 1;
+    if (!is_fail)
+        fault_fired = 1;
     write_marker(point);
 
     if (strcmp(fault_action, "hold") == 0) {
@@ -189,9 +202,13 @@ static int fault_point_check(const char *point)
         return 0;
     }
 
-    if (strcmp(fault_action, "fail") == 0) {
-        ogs_error("[ocs-fault] failing operation at %s (pid %d)",
-                point, (int)getpid());
+    if (is_fail) {
+        fault_fail_count++;
+        if (fault_repeat == 1)
+            fault_fired = 1;
+        ogs_error("[ocs-fault] failing operation at %s (pid %d repeat=%d "
+                  "count=%d)", point, (int)getpid(), fault_repeat,
+                fault_fail_count);
         return 1;
     }
 
@@ -258,13 +275,19 @@ int ocs_fault_init(void)
         fault_timeout = atoi(timeout);
     if (getenv("OCS_TEST_FAULT_SKIP"))
         fault_skip = atoi(getenv("OCS_TEST_FAULT_SKIP"));
+    if (getenv("OCS_TEST_FAULT_REPEAT"))
+        fault_repeat = atoi(getenv("OCS_TEST_FAULT_REPEAT"));
+    if (fault_repeat < 0)
+        fault_repeat = 0;
 
     fault_armed = 1;
     ocs_db_set_test_hook(fault_point_hit);
     ocs_gy_exec_set_test_hook(fault_point_hit);
     ocs_sms_op_set_test_hook(fault_point_hit);
 
-    ogs_warn("[ocs-fault] armed point=%s action=%s skip=%d pid=%d config=%s",
-            fault_point, fault_action, fault_skip, (int)getpid(), cfg);
+    ogs_warn("[ocs-fault] armed point=%s action=%s skip=%d repeat=%d "
+            "pid=%d config=%s",
+            fault_point, fault_action, fault_skip, fault_repeat,
+            (int)getpid(), cfg);
     return 0;
 }
