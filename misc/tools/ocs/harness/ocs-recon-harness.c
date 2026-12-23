@@ -1383,6 +1383,85 @@ static void scenario_find_service(const char *session, const char *apn,
     fflush(stdout);
 }
 
+
+/* renew-replay-release <imsi> <session> <apn> <rg|0> <si|0> <used>
+ * <operation_id> <usage_fingerprint>
+ * Calls the production renewal path against shell-seeded durable records and
+ * reports the returned result so DB-layer guard cases can assert token/side
+ * effects without going through the wire. */
+static void scenario_renew_replay_release(const char *imsi,
+        const char *session, const char *apn, uint32_t rg, int rg_present,
+        uint32_t si, int si_present, uint64_t used,
+        const char *operation_id, const char *usage_fingerprint)
+{
+    ocs_db_renew_request_t req;
+    ocs_db_renew_result_t res;
+    int64_t available = 0;
+    int exhausted = 0;
+    int rc;
+
+    memset(&req, 0, sizeof(req));
+    memset(&res, 0, sizeof(res));
+    req.desired_grant = 1000;
+    req.grant_type = "UPDATE";
+    req.grant_number = 1;
+    req.rule_id = "r1";
+    req.charging_type = "data_volume";
+    req.unit = "octets";
+    req.validity_time = 300;
+    req.result_code = 2001;
+    req.final_unit = 0;
+    req.final_unit_action = 0;
+
+    rc = ocs_db_renew_active_reservation_by_service_identified(
+            imsi, session, apn, rg, rg_present, si, si_present,
+            used, operation_id, usage_fingerprint, &req, 0,
+            &available, &exhausted, &res);
+    printf("REPLAY rc=%d granted=%lld carried=%lld reserved=%lld "
+           "target=%s replayed=%d available=%lld exhausted=%d\n",
+            rc, (long long)res.granted_octets,
+            (long long)res.carried_octets,
+            (long long)res.target_reserved_octets,
+            res.target_reservation_id, res.replayed,
+            (long long)available, exhausted);
+    fflush(stdout);
+}
+
+
+/* renew-token <imsi> <session> <apn> <rg> <si> <type> <number> <used>
+ * <requested_present> <requested>
+ * Prints the canonical service key, mutation id and usage fingerprint used by
+ * the production renewal admission identity. */
+static void scenario_renew_token(const char *imsi, const char *session,
+        const char *apn, uint32_t rg, uint32_t si,
+        uint32_t type, uint32_t number, uint64_t used,
+        int requested_present, uint64_t requested)
+{
+    ocs_gy_service_id_t svc;
+    char service_key[OCS_GY_SERVICE_KEY_LEN];
+    char mutation_id[OCS_GY_SERVICE_ID_LEN];
+    char fp[OCS_GY_SERVICE_ID_LEN];
+
+    ocs_gy_service_id_set(&svc, apn, rg, rg > 0, si, si > 0);
+    if (ocs_gy_service_id_key(&svc, service_key, sizeof(service_key)) != 0)
+        service_key[0] = '\0';
+    ocs_gy_mutation_id(imsi, session, &svc,
+            type == 3 ? "release" : "settle", type, number, mutation_id);
+    (void)ocs_gy_usage_fingerprint(imsi, session, &svc, type, number,
+            used, 1, requested, requested_present, fp);
+    printf("TOKEN service_key=%s mutation=%s fp=%s\n",
+            service_key, mutation_id, fp);
+    fflush(stdout);
+}
+
+static void scenario_session_admit(const char *session, const char *admit)
+{
+    int rc = ocs_db_session_admit(session, admit);
+    printf("ADMIT rc=%d session=%s admission=%s\n",
+            rc, session ? session : "", admit ? admit : "");
+    fflush(stdout);
+}
+
 /* ── main ────────────────────────────────────────────────────────── */
 
 static int usage(void)
@@ -1485,7 +1564,10 @@ int main(int argc, char **argv)
                !strcmp(scenario, "release-delta-b") ||
                !strcmp(scenario, "settle-mutex") ||
                !strcmp(scenario, "fence-admit") ||
-               !strcmp(scenario, "release-mutex")) {
+               !strcmp(scenario, "release-mutex") ||
+               !strcmp(scenario, "renew-replay-release") ||
+               !strcmp(scenario, "renew-token") ||
+               !strcmp(scenario, "session-admit")) {
         if (!uri || !uri[0]) {
             fprintf(stderr, "harness: OCS_TEST_MONGODB_URI is required\n");
             return 2;
@@ -1512,6 +1594,38 @@ int main(int argc, char **argv)
         if (!strcmp(scenario, "fence-admit")) {
             scenario_fence_admit(argc > 2 ? argv[2] : NULL,
                     argc > 3 ? argv[3] : NULL);
+        } else if (!strcmp(scenario, "renew-token")) {
+            if (argc < 12) {
+                fprintf(stderr, "harness: renew-token requires "
+                        "<imsi> <session> <apn> <rg> <si> <type> <number> "
+                        "<used> <req_present> <req>\n");
+                return 2;
+            }
+            scenario_renew_token(argv[2], argv[3], argv[4],
+                    (uint32_t)strtoul(argv[5], NULL, 10),
+                    (uint32_t)strtoul(argv[6], NULL, 10),
+                    (uint32_t)strtoul(argv[7], NULL, 10),
+                    (uint32_t)strtoul(argv[8], NULL, 10),
+                    (uint64_t)strtoull(argv[9], NULL, 10),
+                    atoi(argv[10]),
+                    (uint64_t)strtoull(argv[11], NULL, 10));
+        } else if (!strcmp(scenario, "session-admit")) {
+            if (argc < 4) {
+                fprintf(stderr, "harness: session-admit requires "
+                        "<session> <admission_id>\n");
+                return 2;
+            }
+            scenario_session_admit(argv[2], argv[3]);
+        } else if (!strcmp(scenario, "renew-replay-release")) {
+            if (argc < 10) {
+                fprintf(stderr, "harness: renew-replay-release requires "
+                        "<imsi> <session> <apn> <rg> <si> <used> <op> <fp>\n");
+                return 2;
+            }
+            scenario_renew_replay_release(argv[2], argv[3], argv[4],
+                    (uint32_t)strtoul(argv[5], NULL, 10), 1,
+                    (uint32_t)strtoul(argv[6], NULL, 10), 1,
+                    (uint64_t)strtoull(argv[7], NULL, 10), argv[8], argv[9]);
         } else if (!strcmp(scenario, "history-db")) {
             scenario_history_db();
         } else if (!strcmp(scenario, "repair-cas")) {

@@ -426,3 +426,85 @@ returned to available immediately:
 - Registry now Fast 24 / Full 51, including `renewal-ownership` and
   `nchf-late-outcome-failure`; the daemon crash matrix includes the `after-renew-admit` update
   boundary (17 boundaries).
+
+---
+
+## 18. Protocol-5 after-archive UPDATE recovery and exact admission release (2026-12-23)
+
+### 18.1 Defect and durable boundary
+
+A protocol-5 UPDATE settles the source reservation, creates the active renewal target,
+finalises the source, retires its applied receipt and then writes the lossless operation
+archive before removing the hot fence (`gy_retire_locked`, after-archive boundary). A
+process exit at this boundary leaves:
+
+- source reservation `state=settled`, `settle_state=settled`, `settle_protocol=5`
+  with exact `settle_operation_id` / `settle_usage_fingerprint`;
+- active renewal target with matching source/operation/fingerprint and reserved/granted/carried;
+- durable request outcome pending (state 0, or state 3 for quarantined Usage recovery);
+- renewal session admission token still installed on `ocs_sessions.admissions`, with
+  `admission_count=1`;
+- balance already debited/carried (isolated fixture: `400/1000/8600`) and the source hot
+  fence archived but not yet removed.
+
+Replaying the same CCR-U finds the exact settled source and previously returned the stored
+renewal answer without releasing that admission token. CCR-T was then refused with 5012 by
+`ocs_db_claim_session_termination` because `admission_count` remained non-zero; tail quota
+(`1000`) and the target reservation stayed active. The original crash matrix reported
+`after-archive:update` 11 PASS / 6 FAIL at this point.
+
+### 18.2 Exact release contract
+
+On replay of a settled renewal source, `gy_renew_replay_release()` (ocs-db.c) re-validates
+the exact durable evidence before retiring anything:
+
+1. source reservation matches subscriber/session/APN/service key, protocol 5, exact operation
+   id + usage fingerprint, settled/settled state and recorded target/granted/carried/reserved;
+2. target reservation exists for that exact source/operation/fingerprint/service and expected
+   amounts when reserved > 0;
+3. request outcome for this exact UPDATE group exists and is resumable/completed (state 0,
+   1 or 3; state 2 / missing / mismatched group is rejected);
+4. balance conservation holds, active target is covered by `data_reserved`, and any present
+   receipt belongs to this exact operation/protocol/target/amounts;
+5. the exact deterministic admission id
+   `sha256("gy.renew-admit|session|service_key|operation|usage_fingerprint")[:24]` is removed
+   through the existing single-document conditional `ocs_db_session_release_admission()`.
+
+Before release, a matching receipt is retired conditionally and `gy_retire_locked()` finishes
+the archive/hot-fence cleanup. No content/number/time-window matching and no bulk token clear
+is performed; other services, sessions, subscribers and legitimate in-flight tokens remain
+untouched. Mismatched or staged-incomplete evidence returns `OCS_DB_SETTLE_CONFLICT` (9)
+without modifying token, balance, reservation or archive.
+
+### 18.3 Failure and uncertainty semantics
+
+- If admission release (or its prerequisite cleanup) fails, or the isolated-only
+  `renew-replay-before-admission-release` / `renew-replay-after-admission-release` seam fails,
+  the renewal path returns `OCS_DB_SETTLE_RECOVERY_PENDING` (12). `ocs_gy_execute_multi`
+  leaves the durable outcome uncompleted (state 0) and answers an incomplete CCA, never a
+  successful durable 2001; retry after the fault clears replays idempotently to 2001.
+- A second exit at the cleanup boundary (fault after `after-archive` during replay) leaves
+  the same recoverable pending state; the next cold start completes replay and CCR-T.
+- After successful replay: update fixture state is `400/1000/8600` before CCR-T, then
+  `400/0/9600` after CCR-T, with two settled reservations, two committed allocations, three
+  complete outcomes, two Usage rows, closed session and zero active admissions.
+- Wire replay/termination remain idempotent; repeated CCR-U after outcome completion returns
+  its stored answer, repeated CCR-T returns the existing closed-session response without
+  reopening a reservation or charging twice.
+
+### 18.4 Regression layers
+
+- `test-daemon-crash-recovery.sh` / `test-daemon-crash-matrix.sh`: the 17-point daemon crash
+  matrix (one `after-archive:update` point among 17; not the 51-suite Full denominator).
+- `test-gy-after-archive-recovery.sh`: segmented real-peer U replay then T, control + three
+  independent cold-restart runs, real PID/start-time change, admission/outcome/usage/fence
+  snapshots.
+- `test-gy-renew-replay-guard.sh`: DB-layer guard matrix (identity/version mismatch, missing
+  target/outcome, bad receipt, balance mismatch, token isolation) via production functions.
+- `test-gy-renew-replay-overlap.sh`: completed UPDATE replay while a second legal operation's
+  token is held on the same session; CCR-T stays blocked until that operation completes
+  naturally, then closes cleanly; adjacent subscriber/session untouched.
+- `test-gy-replay-failure-seams.sh`: pre-release failure, post-release uncertainty and a
+  second cleanup-boundary process exit; all recover to 2001 and final 400/0/9600.
+- Fault injection is only enabled for isolated install trees and disposable loopback
+  databases; production daemons never arm these points. No database schema change is required.

@@ -608,6 +608,19 @@ ocs_gy_exec_rc_t ocs_gy_execute_multi(const ocs_gy_request_t *req,
                         row->mutation_id, row->usage_fingerprint,
                         &renew_req, req->chf_identified ? 1 : 0,
                         &new_available, &exhausted, &renew_res);
+                if (renew_rc == OCS_DB_SETTLE_RECOVERY_PENDING) {
+                    /*
+                     * The financial settlement is durable, but its renewal
+                     * admission or cleanup could not be retired yet. Leave
+                     * the outcome resumable instead of marking a temporary
+                     * internal failure as a permanent rejection.
+                     */
+                    ogs_warn("[ocs] renewal recovery pending: imsi=%s "
+                             "session=%s service=%s type=%d number=%d",
+                            imsi, session_id, row->service_key,
+                            (int)cc_request_type, (int)cc_request_number);
+                    return OCS_GY_EXEC_ERROR;
+                }
                 if (renew_rc == OCS_DB_SETTLE_OK) {
                     row->settled_used = (int64_t)g->used_total;
                     row->granted_octets = renew_res.granted_octets;

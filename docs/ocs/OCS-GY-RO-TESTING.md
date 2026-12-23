@@ -2518,3 +2518,43 @@ bash misc/tools/ocs/test-reconciliation-ro-voice.sh
 | test-sms-event-safety.sh | 21 | 2 | T3 = PRE_FIX |
 | test-scan-overlap.sh | 7 | 0 | deterministic scan overlap (A/B/C workers + endpoint) |
 | **Total** | **376** | **5** | |
+
+---
+
+## 28. Protocol-5 after-archive UPDATE recovery tests (2026-12-23)
+
+The segmented regression for the `after-archive:update` boundary lives in the
+`renewal-ownership` suite in addition to the original 17-point crash matrix.
+
+| Script | Layer | Coverage |
+|---|---|---|
+| `test-daemon-crash-recovery.sh` | real isolated daemon + peer | 17-point matrix entry `after-archive:update`; original combined retransmission |
+| `test-gy-after-archive-recovery.sh` | real isolated daemon + peer | no-fault control and 3 cold-restart runs; separate CCR-U replay then CCR-T; PID/start-time change; U replay twice; T idempotence |
+| `test-gy-renew-replay-guard.sh` | DB layer via `ocs-recon-harness` | exact source/target/outcome/receipt proof; mismatch/staged-incomplete evidence keeps token; token isolation across service/session |
+| `test-gy-renew-replay-overlap.sh` | real daemon + peer + production admission API | another legal operation's token blocks CCR-T until that operation completes naturally; neighbour untouched |
+| `test-gy-replay-failure-seams.sh` | real daemon + isolated-only fault seams | failure before release, uncertainty after release, second cleanup-boundary exit; retry recovers without false complete |
+
+Expected update-shape snapshots (10000 total, quota 1000):
+
+- baseline crash point: balance `400/1000/8600`, 2 reservations, 2 allocations, 2 outcomes
+  (1 complete + 1 pending), source settled, target active, admission token present.
+- after exact U replay: `400/1000/8600`, 2 reservations (1 settled + 1 active), 2 committed
+  allocations, 2 complete outcomes, 1 Usage, admission count 0, source archived/fence retired.
+- after CCR-T(0): `400/0/9600`, 2 settled reservations, 2 committed allocations, 3 complete
+  outcomes, 2 Usage rows, session closed, no active reservation/admission, target archived.
+
+Commands (isolated artifacts only; `./compile-isolated.sh` first):
+
+```bash
+misc/tools/ocs/test-gy-after-archive-recovery.sh
+misc/tools/ocs/test-gy-renew-replay-guard.sh
+misc/tools/ocs/test-gy-renew-replay-overlap.sh
+misc/tools/ocs/test-gy-replay-failure-seams.sh
+OCS_CRASH_POINTS=after-archive:update misc/tools/ocs/test-daemon-crash-matrix.sh
+misc/tools/ocs/test-daemon-crash-matrix.sh   # all 17 points, not Full 51 suites
+```
+
+The isolated-only fault points `renew-replay-before-admission-release` and
+`renew-replay-after-admission-release` are refused outside an isolated install tree
+and disposable loopback database. Production behavior on ordinary failures remains the
+existing 402/5012/recovery contract; this build adds no schema migration or pricing change.

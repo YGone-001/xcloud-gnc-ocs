@@ -37,6 +37,7 @@ extern "C" {
 #define OCS_DB_SETTLE_CONFLICT        9   /* same operation, different coverage */
 #define OCS_DB_SETTLE_UNCOVERED_OVERUSE 10 /* strict tail exceeds available */
 #define OCS_DB_SETTLE_NOT_ADMITTED     11 /* renewal admission refused: cleanup/termination owns session */
+#define OCS_DB_SETTLE_RECOVERY_PENDING 12 /* durable effect done, recovery/cleanup must be re-entered */
 
 #define OCS_DB_INSERT_OK              OGS_OK
 #define OCS_DB_INSERT_DUPLICATE       3   /* exact duplicate (idempotent) */

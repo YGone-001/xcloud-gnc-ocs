@@ -301,7 +301,12 @@ ci_suite_run() {
         chf-late-release)
             ./misc/tools/ocs/test-nchf-late-release.sh ;;
         renewal-ownership)
-            ./misc/tools/ocs/test-renewal-ownership.sh ;;
+            set -e
+            ./misc/tools/ocs/test-renewal-ownership.sh
+            ./misc/tools/ocs/test-gy-after-archive-recovery.sh
+            ./misc/tools/ocs/test-gy-renew-replay-guard.sh
+            ./misc/tools/ocs/test-gy-renew-replay-overlap.sh
+            ./misc/tools/ocs/test-gy-replay-failure-seams.sh ;;
         nchf-late-outcome-failure)
             ./misc/tools/ocs/test-nchf-late-outcome-failure.sh ;;
         gy-nchf-shared-account)
