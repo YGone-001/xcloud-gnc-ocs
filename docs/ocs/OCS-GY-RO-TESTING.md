@@ -2558,3 +2558,40 @@ The isolated-only fault points `renew-replay-before-admission-release` and
 `renew-replay-after-admission-release` are refused outside an isolated install tree
 and disposable loopback database. Production behavior on ordinary failures remains the
 existing 402/5012/recovery contract; this build adds no schema migration or pricing change.
+
+---
+
+## 29. Completed-renewal residual admission recovery tests (2026-12-24)
+
+| Script | Layer | Cases / coverage |
+|---|---|---|
+| `test-nchf-completed-renew-recovery.sh` | real isolated OCS + CHF HTTP/2 | `a01-baseline` (candidate crash after-archive -> old replay 200 COMPLETE token unchanged -> R 503 -> baseline 4d0d140 replay 200 and R 503 -> fixed candidate Release-first 204, tail 60, final 460/0/99540); `a03-replay` (completed U replay retires own token, funds/outcome/Usage unchanged, then R 204); `a03-control` (no-fault, replay idempotence); `a04-before`/`a04-after`/`a04-crash` (fault seams and safe retry); `a06-other-token` (legal in-flight token B preserved while own token A retires; Release 503; real Update naturally retires B; final R 204) |
+| `test-nchf-completed-renew-proof.sh` | DB layer via `ocs-recon-harness completed-renew-recover` | positive full proof and receipt-present path; no-token historical no-op without historical data; `only_request_id` match/mismatch; negative proof matrix for missing source/target/archive/receipt, protocol/scope/fingerprint/amount/fence/ledger/Usage/outcome state mismatches; different owner, count/map mismatch, extra other-owner token, cross-service token, and sibling-session preservation |
+| `test-nchf-completed-renew-release-first.sh` | real isolated `smfd`/`upfd`/`quota-fixture` + OCS old/baseline/candidate | `a03-control` no-fault real tail 56 -> 980/0/99020; `a03-release-first` ×3 independent cold switches (candidate crash -> old OCS accepts SMF Update retry -> candidate restored; SMF sends only Release, no Update replay; first Release 204 with real tail 56 and final 980/0/99020); `a02-baseline` (baseline 4d0d140 returns 503 `SESSION_HAS_OUTSTANDING_GRANT`; SMF sees Release 503 and never commits; funds 924/1000/98076 and token remain) |
+
+Commands (isolated artifacts only):
+
+```bash
+./compile-isolated.sh   # candidate in install-isolated; build/testing keeps install/ untouched
+misc/tools/ocs/test-nchf-completed-renew-recovery.sh
+misc/tools/ocs/test-nchf-completed-renew-proof.sh
+misc/tools/ocs/test-nchf-completed-renew-release-first.sh
+```
+
+The real SMF script also needs the frozen Core build artifacts and the preserved
+baseline binary (env `TC_OCS_BASELINE_BIN`; default
+`/tmp/xcloud-ocs-baseline/install-isolated/bin/ocsd`, built from 4d0d140 in a
+detached worktree).  Fault seams used by these tests:
+
+- `completed-renew-before-admission-release` / `completed-renew-after-admission-release`
+  (action `fail`, one-shot) — token remains vs token durably gone but response
+  uncertain; neither returns 204 or commits a Release outcome before retry.
+- `completed-renew-before-close-claim` (action `crash`) — exits after token
+  retirement before the close CAS; fresh candidate retries the same Release to
+  204 with one settlement.
+- Existing `after-archive` (action `crash`) produces the residual state.
+
+Fault injection remains refused outside install-isolated and disposable
+loopback configuration.  A02/A03 use the real Core SMF/UPF/UE data path
+(quota fixture GTP-U/URR/PFCP) and never synthesize requests or DB rows for the
+Update/Release path.

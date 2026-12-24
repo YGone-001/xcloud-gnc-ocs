@@ -8693,6 +8693,922 @@ done_locked:
     return rc;
 }
 
+
+/*
+ * Evidence-gated recovery of a residual renewal admission token whose exact
+ * owning UPDATE already reached a durable successful COMPLETE outcome.
+ *
+ * This path exists because the completed-outcome replay fast path does not
+ * enter the settled-source renewal path, so a token left by that path (for
+ * example an older daemon replaying a crashed after-archive operation) would
+ * otherwise block the ordinary CCR-T close-claim forever.  It is strictly
+ * financial-neutral: it verifies exact durable evidence and retires only the
+ * exact canonical admission token plus already-retirable receipt/fence state.
+ */
+#define GY_COMPLETED_RENEW_MAX_TOKENS   64
+#define GY_COMPLETED_RENEW_MAX_OUTCOMES 64
+
+typedef struct gy_completed_renew_candidate_s {
+    char token[25];
+    int have_candidate;
+    int ambiguous;
+    char request_id[OCS_GY_OUTCOME_ID_LEN];
+    char service_key[OCS_GY_SERVICE_KEY_LEN];
+    char operation_id[OCS_GY_OUTCOME_ID_LEN];
+    char usage_fingerprint[OCS_GY_OUTCOME_ID_LEN];
+    uint32_t cc_request_number;
+    uint32_t rating_group;
+    uint32_t service_identifier;
+    int rating_group_present;
+    int service_identifier_present;
+    uint64_t used_octets;
+    int used_present;
+    uint64_t requested_octets;
+    int requested_present;
+    uint64_t granted_octets;
+} gy_completed_renew_candidate_t;
+
+static int gy_hex_string_valid(const char *s, size_t expected)
+{
+    size_t i;
+
+    if (!s || strlen(s) != expected)
+        return 0;
+    for (i = 0; i < expected; i++) {
+        char ch = s[i];
+
+        if (!((ch >= '0' && ch <= '9') ||
+              (ch >= 'a' && ch <= 'f')))
+            return 0;
+    }
+    return 1;
+}
+
+/*
+ * Verify the exact durable proof of one completed renewal operation and
+ * retire only already-retirable receipt/fence state (never funds, outcome or
+ * Usage).  The caller must hold db_lock.  On success source_token_out carries
+ * the source reservation id whose canonical admission token may be released.
+ */
+static int gy_completed_renew_proof_locked(const char *imsi,
+        const char *session_id, const char *apn,
+        const gy_completed_renew_candidate_t *c,
+        char source_token_out[25])
+{
+    bson_t *query = NULL;
+    bson_t *opts = NULL;
+    bson_t *update = NULL;
+    mongoc_cursor_t *cursor = NULL;
+    const bson_t *doc = NULL;
+    bson_iter_t iter;
+    bson_error_t error;
+    char source_token[25] = "";
+    char source_state[24] = "";
+    char source_settle_state[24] = "";
+    char source_op[65] = "";
+    char source_fp[65] = "";
+    char source_renew_op[65] = "";
+    char source_renew_fp[65] = "";
+    char source_target[25] = "";
+    int64_t source_used = -1, source_settle_used = -1;
+    int64_t source_settle_debit = -1, source_settle_reserved = -1;
+    int64_t source_reserved = -1, source_released = -1;
+    int64_t source_overuse = -1;
+    int64_t source_granted = -1, source_carried = -1;
+    int64_t source_target_reserved = -1;
+    int64_t source_settle_fence = -1;
+    int have_source_settle_fence = 0;
+    int found = 0;
+    bson_oid_t target_oid;
+    char target_state[24] = "";
+    int have_target = 0;
+    int64_t used = 0, reserved = 0, available = 0, total = 0;
+    int have_balance = 0;
+    bool fence_present = false;
+    bool receipt_present = false;
+    int64_t fence_value = 0;
+    char receipt_token[64] = "";
+    int receipt_ok = 0;
+    char receipt_path[160];
+    char receipt_token_path[192];
+    int matched;
+    int rc = OCS_DB_SETTLE_CONFLICT;
+    int n;
+
+    if (!imsi || !session_id || !apn || !c ||
+            !gy_hex_string_valid(c->operation_id, 64) ||
+            !gy_hex_string_valid(c->usage_fingerprint, 64) ||
+            !c->service_key[0])
+        return OCS_DB_SETTLE_CONFLICT;
+
+    /* 1. Exact settled protocol-5 renewal source. */
+    query = BCON_NEW(
+            "session_id", BCON_UTF8(session_id),
+            "imsi", BCON_UTF8(imsi),
+            "apn", BCON_UTF8(apn),
+            "service_key", BCON_UTF8(c->service_key),
+            "settle_protocol", BCON_INT32(GY_MUTATION_PROTOCOL_RENEW),
+            "settle_operation_id", BCON_UTF8(c->operation_id),
+            "settle_usage_fingerprint", BCON_UTF8(c->usage_fingerprint));
+    opts = BCON_NEW("limit", BCON_INT64(2));
+    cursor = mongoc_collection_find_with_opts(
+            (mongoc_collection_t *)db_state.collection.reservation,
+            query, opts, NULL);
+    while (mongoc_cursor_next(cursor, &doc)) {
+        found++;
+        if (found > 1)
+            continue;
+        if (bson_iter_init_find(&iter, doc, "_id") &&
+                BSON_ITER_HOLDS_OID(&iter))
+            bson_oid_to_string(bson_iter_oid(&iter), source_token);
+        gy_str(doc, "state", source_state, sizeof(source_state));
+        gy_str(doc, "settle_state", source_settle_state,
+                sizeof(source_settle_state));
+        gy_str(doc, "settle_operation_id", source_op, sizeof(source_op));
+        gy_str(doc, "settle_usage_fingerprint", source_fp,
+                sizeof(source_fp));
+        gy_str(doc, "renew_operation_id", source_renew_op,
+                sizeof(source_renew_op));
+        gy_str(doc, "renew_usage_fingerprint", source_renew_fp,
+                sizeof(source_renew_fp));
+        gy_str(doc, "renew_target_reservation_id", source_target,
+                sizeof(source_target));
+        source_used = gy_int(doc, "used_octets", -1);
+        source_settle_used = gy_int(doc, "settle_used", -1);
+        source_settle_debit = gy_int(doc, "settle_debit", -1);
+        source_settle_reserved = gy_int(doc, "settle_reserved", -1);
+        source_reserved = gy_int(doc, "reserved_octets", -1);
+        source_released = gy_int(doc, "released_octets", -1);
+        source_overuse = gy_int(doc, "settle_overuse", -1);
+        source_granted = gy_int(doc, "renew_granted_octets", -1);
+        source_carried = gy_int(doc, "renew_carried_octets", -1);
+        source_target_reserved = gy_int(doc, "renew_target_reserved_octets",
+                -1);
+        if (bson_iter_init_find(&iter, doc, "settle_fence") &&
+                BSON_ITER_HOLDS_NUMBER(&iter)) {
+            source_settle_fence = bson_iter_as_int64(&iter);
+            have_source_settle_fence = 1;
+        }
+    }
+    if (mongoc_cursor_error(cursor, &error)) {
+        ogs_error("[ocs] completed renew proof source read failed: %s",
+                error.message);
+        rc = OCS_DB_SETTLE_RECOVERY_PENDING;
+        goto done;
+    }
+    mongoc_cursor_destroy(cursor);
+    cursor = NULL;
+    bson_destroy(query);
+    query = NULL;
+    bson_destroy(opts);
+    opts = NULL;
+
+    if (found != 1 || !gy_hex_string_valid(source_token, 24) ||
+            strcmp(source_state, "settled") != 0 ||
+            strcmp(source_settle_state, "settled") != 0 ||
+            strcmp(source_op, c->operation_id) != 0 ||
+            strcmp(source_fp, c->usage_fingerprint) != 0 ||
+            strcmp(source_renew_op, c->operation_id) != 0 ||
+            strcmp(source_renew_fp, c->usage_fingerprint) != 0 ||
+            source_used != (int64_t)c->used_octets ||
+            source_settle_used != (int64_t)c->used_octets ||
+            source_settle_debit != (int64_t)c->used_octets ||
+            source_overuse != 0 ||
+            source_granted != (int64_t)c->granted_octets ||
+            source_carried < 0 ||
+            source_target_reserved < 0 ||
+            source_reserved != source_settle_reserved ||
+            !have_source_settle_fence || source_settle_fence <= 0) {
+        ogs_warn("[ocs] completed renew proof source mismatch "
+                 "session=%s token=%s found=%d op=%s used=%ld/%ld/%ld "
+                 "granted=%ld/%ld target_res=%ld fence=%ld/%d",
+                session_id, source_token, found, c->operation_id,
+                (long)source_used, (long)source_settle_used,
+                (long)source_settle_debit, (long)source_granted,
+                (long)c->granted_octets, (long)source_target_reserved,
+                (long)source_settle_fence, have_source_settle_fence);
+        rc = OCS_DB_SETTLE_CONFLICT;
+        goto done;
+    }
+
+    /* 2. Exact renewal target carrying this operation's continuation. */
+    if (source_target_reserved > 0) {
+        if (!gy_hex_string_valid(source_target, 24) ||
+                !gy_hex_string_valid(source_token, 24)) {
+            rc = OCS_DB_SETTLE_CONFLICT;
+            goto done;
+        }
+        bson_oid_init_from_string(&target_oid, source_target);
+        query = BCON_NEW(
+                "_id", BCON_OID(&target_oid),
+                "session_id", BCON_UTF8(session_id),
+                "imsi", BCON_UTF8(imsi),
+                "apn", BCON_UTF8(apn),
+                "service_key", BCON_UTF8(c->service_key),
+                "renew_source_reservation_id", BCON_UTF8(source_token),
+                "renew_operation_id", BCON_UTF8(c->operation_id),
+                "renew_usage_fingerprint", BCON_UTF8(c->usage_fingerprint),
+                "reserved_octets", BCON_INT64(source_target_reserved),
+                "granted_octets", BCON_INT64(source_granted),
+                "carried_octets", BCON_INT64(source_carried),
+                "renew_source_used_octets", BCON_INT64(source_used),
+                "renew_source_reserved_octets",
+                    BCON_INT64(source_settle_reserved));
+        opts = BCON_NEW("limit", BCON_INT64(2));
+        cursor = mongoc_collection_find_with_opts(
+                (mongoc_collection_t *)db_state.collection.reservation,
+                query, opts, NULL);
+        n = 0;
+        while (mongoc_cursor_next(cursor, &doc)) {
+            n++;
+            if (n == 1)
+                gy_str(doc, "state", target_state, sizeof(target_state));
+        }
+        if (mongoc_cursor_error(cursor, &error)) {
+            ogs_error("[ocs] completed renew proof target read failed: %s",
+                    error.message);
+            rc = OCS_DB_SETTLE_RECOVERY_PENDING;
+            goto done;
+        }
+        mongoc_cursor_destroy(cursor);
+        cursor = NULL;
+        bson_destroy(query);
+        query = NULL;
+        bson_destroy(opts);
+        opts = NULL;
+        if (n != 1 ||
+                (strcmp(target_state, "active") != 0 &&
+                 strcmp(target_state, "settled") != 0 &&
+                 strcmp(target_state, "closed") != 0)) {
+            ogs_warn("[ocs] completed renew proof target mismatch "
+                     "session=%s source=%s target=%s state=%s n=%d",
+                    session_id, source_token, source_target, target_state, n);
+            rc = OCS_DB_SETTLE_CONFLICT;
+            goto done;
+        }
+        have_target = 1;
+    } else if (source_target[0]) {
+        rc = OCS_DB_SETTLE_CONFLICT;
+        goto done;
+    }
+
+    /* 3. Exactly one durable Usage row for this settled update service. */
+    query = BCON_NEW(
+            "session_id", BCON_UTF8(session_id),
+            "imsi", BCON_UTF8(imsi),
+            "apn", BCON_UTF8(apn),
+            "cc_request_type", BCON_UTF8("UPDATE"),
+            "cc_request_number", BCON_INT32((int)c->cc_request_number),
+            "service_key", BCON_UTF8(c->service_key));
+    opts = BCON_NEW("limit", BCON_INT64(2));
+    cursor = mongoc_collection_find_with_opts(
+            (mongoc_collection_t *)db_state.collection.usage,
+            query, opts, NULL);
+    n = 0;
+    {
+        int64_t u_total = -1, u_granted = -1, u_result = -1;
+
+        while (mongoc_cursor_next(cursor, &doc)) {
+            n++;
+            if (n == 1) {
+                u_total = gy_int(doc, "total_octets", -1);
+                u_granted = gy_int(doc, "granted_octets", -1);
+                u_result = gy_int(doc, "result_code", -1);
+            }
+        }
+        if (mongoc_cursor_error(cursor, &error)) {
+            ogs_error("[ocs] completed renew proof usage read failed: %s",
+                    error.message);
+            rc = OCS_DB_SETTLE_RECOVERY_PENDING;
+            goto done;
+        }
+        mongoc_cursor_destroy(cursor);
+        cursor = NULL;
+        bson_destroy(query);
+        query = NULL;
+        bson_destroy(opts);
+        opts = NULL;
+        if (n != 1 || u_total != (int64_t)c->used_octets ||
+                u_granted != (int64_t)c->granted_octets ||
+                u_result != 2001) {
+            ogs_warn("[ocs] completed renew proof usage mismatch "
+                     "session=%s n=%d total=%ld/%lu granted=%ld/%lu rc=%ld",
+                    session_id, n, (long)u_total,
+                    (unsigned long)c->used_octets, (long)u_granted,
+                    (unsigned long)c->granted_octets, (long)u_result);
+            rc = OCS_DB_SETTLE_CONFLICT;
+            goto done;
+        }
+    }
+
+    /* 4. Ledger conservation and receipt/fence evidence. */
+    if (balance_read_ledger_locked(imsi, source_token, &fence_value,
+                &fence_present, receipt_token, sizeof(receipt_token),
+                &receipt_present) != OGS_OK) {
+        rc = OCS_DB_SETTLE_RECOVERY_PENDING;
+        goto done;
+    }
+    query = BCON_NEW("imsi", BCON_UTF8(imsi));
+    opts = BCON_NEW("limit", BCON_INT64(1));
+    cursor = mongoc_collection_find_with_opts(
+            (mongoc_collection_t *)db_state.collection.balance,
+            query, opts, NULL);
+    if (mongoc_cursor_next(cursor, &doc)) {
+        have_balance = 1;
+        used = gy_int(doc, "data_used", 0);
+        reserved = gy_int(doc, "data_reserved", 0);
+        available = gy_int(doc, "data_available", 0);
+        total = gy_int(doc, "data_total", 0);
+        if (receipt_present) {
+            if (!strcmp(receipt_token, source_token) &&
+                    bson_iter_init_find(&iter, doc, GY_RECEIPT_FIELD) &&
+                    BSON_ITER_HOLDS_DOCUMENT(&iter)) {
+                const uint8_t *buf = NULL;
+                uint32_t len = 0;
+                bson_t receipts;
+
+                bson_iter_document(&iter, &len, &buf);
+                bson_init_static(&receipts, buf, len);
+                if (bson_iter_init_find(&iter, &receipts, source_token) &&
+                        BSON_ITER_HOLDS_DOCUMENT(&iter)) {
+                    const uint8_t *rbuf = NULL;
+                    uint32_t rlen = 0;
+                    bson_t receipt;
+                    int64_t proto = 0, renew_reserved = -1;
+                    char rtoken[64] = "", rop[65] = "", rfp[65] = "";
+                    char rtarget[25] = "";
+
+                    bson_iter_document(&iter, &rlen, &rbuf);
+                    bson_init_static(&receipt, rbuf, rlen);
+                    if (bson_iter_init_find(&iter, &receipt, "protocol") &&
+                            BSON_ITER_HOLDS_NUMBER(&iter))
+                        proto = bson_iter_as_int64(&iter);
+                    if (bson_iter_init_find(&iter, &receipt, "token") &&
+                            BSON_ITER_HOLDS_UTF8(&iter))
+                        ogs_cpystrn(rtoken, bson_iter_utf8(&iter, NULL),
+                                sizeof(rtoken));
+                    if (bson_iter_init_find(&iter, &receipt,
+                                "operation_id") &&
+                            BSON_ITER_HOLDS_UTF8(&iter))
+                        ogs_cpystrn(rop, bson_iter_utf8(&iter, NULL),
+                                sizeof(rop));
+                    if (bson_iter_init_find(&iter, &receipt,
+                                "usage_fingerprint") &&
+                            BSON_ITER_HOLDS_UTF8(&iter))
+                        ogs_cpystrn(rfp, bson_iter_utf8(&iter, NULL),
+                                sizeof(rfp));
+                    if (bson_iter_init_find(&iter, &receipt,
+                                "renew_target") &&
+                            BSON_ITER_HOLDS_UTF8(&iter))
+                        ogs_cpystrn(rtarget, bson_iter_utf8(&iter, NULL),
+                                sizeof(rtarget));
+                    if (bson_iter_init_find(&iter, &receipt,
+                                "renew_reserved") &&
+                            BSON_ITER_HOLDS_NUMBER(&iter))
+                        renew_reserved = bson_iter_as_int64(&iter);
+                    if (proto == GY_MUTATION_PROTOCOL_RENEW &&
+                            !strcmp(rtoken, source_token) &&
+                            !strcmp(rop, c->operation_id) &&
+                            !strcmp(rfp, c->usage_fingerprint) &&
+                            !strcmp(rtarget, source_target) &&
+                            renew_reserved == source_target_reserved)
+                        receipt_ok = 1;
+                    bson_destroy(&receipt);
+                }
+                bson_destroy(&receipts);
+            }
+        }
+    }
+    if (mongoc_cursor_error(cursor, &error)) {
+        ogs_error("[ocs] completed renew proof balance read failed: %s",
+                error.message);
+        rc = OCS_DB_SETTLE_RECOVERY_PENDING;
+        goto done;
+    }
+    mongoc_cursor_destroy(cursor);
+    cursor = NULL;
+    bson_destroy(query);
+    query = NULL;
+    bson_destroy(opts);
+    opts = NULL;
+
+    if (!have_balance || used + reserved + available != total ||
+            (have_target && !strcmp(target_state, "active") &&
+             reserved < source_target_reserved) ||
+            (receipt_present && !receipt_ok) ||
+            (receipt_present && !fence_present)) {
+        ogs_warn("[ocs] completed renew proof balance/receipt mismatch "
+                 "session=%s source=%s used=%ld reserved=%ld avail=%ld "
+                 "total=%ld target=%s receipt=%d ok=%d fence=%d",
+                session_id, source_token, (long)used, (long)reserved,
+                (long)available, (long)total, target_state,
+                receipt_present ? 1 : 0, receipt_ok,
+                fence_present ? 1 : 0);
+        rc = OCS_DB_SETTLE_CONFLICT;
+        goto done;
+    }
+
+    /*
+     * If the applied receipt is already legitimately retired (the normal
+     * after-archive state), require the independent terminal archive record
+     * and exact fence identity instead of treating a missing receipt as proof.
+     */
+    if (!receipt_present) {
+        int64_t a_used = -1, a_debit = -1, a_released = -1, a_fence = -1;
+        char a_session[256] = "", a_apn[101] = "", a_service[161] = "";
+        char a_op[65] = "", a_resv[65] = "", a_kind[32] = "";
+        char a_terminal[32] = "";
+
+        query = BCON_NEW("_id", BCON_UTF8(source_token),
+                "imsi", BCON_UTF8(imsi));
+        opts = BCON_NEW("limit", BCON_INT64(2));
+        cursor = mongoc_collection_find_with_opts(
+                (mongoc_collection_t *)db_state.collection.archive,
+                query, opts, NULL);
+        n = 0;
+        while (mongoc_cursor_next(cursor, &doc)) {
+            n++;
+            if (n != 1)
+                continue;
+            gy_str(doc, "session_id", a_session, sizeof(a_session));
+            gy_str(doc, "apn", a_apn, sizeof(a_apn));
+            gy_str(doc, "service_key", a_service, sizeof(a_service));
+            gy_str(doc, "operation_id", a_op, sizeof(a_op));
+            gy_str(doc, "reservation_id", a_resv, sizeof(a_resv));
+            gy_str(doc, "kind", a_kind, sizeof(a_kind));
+            gy_str(doc, "terminal_state", a_terminal, sizeof(a_terminal));
+            a_used = gy_int(doc, "used_octets", -1);
+            a_debit = gy_int(doc, "debit_octets", -1);
+            a_released = gy_int(doc, "released_octets", -1);
+            a_fence = gy_int(doc, "fence", -1);
+        }
+        if (mongoc_cursor_error(cursor, &error)) {
+            ogs_error("[ocs] completed renew proof archive read failed: %s",
+                    error.message);
+            rc = OCS_DB_SETTLE_RECOVERY_PENDING;
+            goto done;
+        }
+        mongoc_cursor_destroy(cursor);
+        cursor = NULL;
+        bson_destroy(query);
+        query = NULL;
+        bson_destroy(opts);
+        opts = NULL;
+        if (n != 1 || strcmp(a_session, session_id) != 0 ||
+                strcmp(a_apn, apn) != 0 ||
+                strcmp(a_service, c->service_key) != 0 ||
+                strcmp(a_op, source_token) != 0 ||
+                strcmp(a_resv, source_token) != 0 ||
+                strcmp(a_kind, "settle") != 0 ||
+                strcmp(a_terminal, "settled") != 0 ||
+                a_used != (int64_t)c->used_octets ||
+                a_debit != source_settle_debit ||
+                a_released != source_released ||
+                a_fence != source_settle_fence ||
+                (fence_present && fence_value != source_settle_fence)) {
+            ogs_warn("[ocs] completed renew proof archive/fence mismatch "
+                     "session=%s source=%s n=%d used=%ld/%lu debit=%ld/%ld "
+                     "released=%ld/%ld fence=%ld/%ld/%ld",
+                    session_id, source_token, n, (long)a_used,
+                    (unsigned long)c->used_octets, (long)a_debit,
+                    (long)source_settle_debit, (long)a_released,
+                    (long)source_released, (long)a_fence,
+                    (long)source_settle_fence, (long)fence_value);
+            rc = OCS_DB_SETTLE_CONFLICT;
+            goto done;
+        }
+    }
+
+    /* 5. Retire only an already-matching receipt and terminal hot fence. */
+    if (receipt_present) {
+        snprintf(receipt_path, sizeof(receipt_path), GY_RECEIPT_FIELD ".%s",
+                source_token);
+        snprintf(receipt_token_path, sizeof(receipt_token_path),
+                "%s.token", receipt_path);
+        query = bson_new();
+        BSON_APPEND_UTF8(query, "imsi", imsi);
+        BSON_APPEND_UTF8(query, receipt_token_path, source_token);
+        update = bson_new();
+        {
+            bson_t unset_doc;
+            bson_t pull_doc;
+
+            BSON_APPEND_DOCUMENT_BEGIN(update, "$unset", &unset_doc);
+            BSON_APPEND_UTF8(&unset_doc, receipt_path, "");
+            bson_append_document_end(update, &unset_doc);
+            BSON_APPEND_DOCUMENT_BEGIN(update, "$pull", &pull_doc);
+            BSON_APPEND_UTF8(&pull_doc, "settle_tokens", source_token);
+            bson_append_document_end(update, &pull_doc);
+        }
+        matched = ocs_db_update_one_count(
+                (mongoc_collection_t *)db_state.collection.balance,
+                query, update, &error);
+        bson_destroy(query);
+        query = NULL;
+        bson_destroy(update);
+        update = NULL;
+        if (matched < 0) {
+            ogs_error("[ocs] completed renew receipt retirement failed: %s",
+                    error.message);
+            rc = OCS_DB_SETTLE_RECOVERY_PENDING;
+            goto done;
+        }
+        if (matched == 0) {
+            bool still_receipt = false;
+
+            if (balance_read_ledger_locked(imsi, source_token, NULL, NULL,
+                        NULL, 0, &still_receipt) != OGS_OK ||
+                    still_receipt) {
+                ogs_warn("[ocs] completed renew receipt retirement raced "
+                         "or still present session=%s source=%s",
+                        session_id, source_token);
+                rc = OCS_DB_SETTLE_RECOVERY_PENDING;
+                goto done;
+            }
+        }
+    }
+
+    rc = gy_retire_locked(imsi, source_token);
+    if (rc < 0) {
+        rc = OCS_DB_SETTLE_RECOVERY_PENDING;
+        goto done;
+    }
+    {
+        bool fence_left = false;
+        bool receipt_left = false;
+
+        if (balance_read_ledger_locked(imsi, source_token, NULL,
+                    &fence_left, NULL, 0, &receipt_left) != OGS_OK ||
+                fence_left || receipt_left) {
+            ogs_warn("[ocs] completed renew cleanup incomplete "
+                     "session=%s source=%s fence=%d receipt=%d",
+                    session_id, source_token,
+                    fence_left ? 1 : 0, receipt_left ? 1 : 0);
+            rc = OCS_DB_SETTLE_RECOVERY_PENDING;
+            goto done;
+        }
+    }
+
+    ogs_cpystrn(source_token_out, source_token, 25);
+    rc = OGS_OK;
+
+done:
+    if (cursor) mongoc_cursor_destroy(cursor);
+    if (query) bson_destroy(query);
+    if (opts) bson_destroy(opts);
+    if (update) bson_destroy(update);
+    return rc;
+}
+
+int ocs_db_recover_completed_renew_admissions(const char *imsi,
+        const char *session_id, const char *apn,
+        const char *only_request_id)
+{
+    ocs_context_t *ctx = ocs_self();
+    bson_t *query = NULL;
+    bson_t *opts = NULL;
+    mongoc_cursor_t *cursor = NULL;
+    const bson_t *doc = NULL;
+    bson_iter_t iter;
+    bson_error_t error;
+    char state[24] = "";
+    char s_imsi[32] = "";
+    char s_apn[101] = "";
+    char tokens[GY_COMPLETED_RENEW_MAX_TOKENS][25];
+    gy_completed_renew_candidate_t cands[GY_COMPLETED_RENEW_MAX_TOKENS];
+    char verified[GY_COMPLETED_RENEW_MAX_TOKENS][25];
+    int verified_n = 0;
+    int token_count = 0;
+    int map_count = 0;
+    int admission_count = 0;
+    int count_present = 0;
+    int overflow = 0;
+    int unprovable = 0;
+    int pending = 0;
+    int found_session = 0;
+    int i, j;
+    int rc;
+
+    if (!db_state.initialized || !imsi || !session_id || !apn ||
+            !session_id[0] || !imsi[0] || !apn[0])
+        return OCS_DB_SETTLE_ERROR;
+    if (only_request_id && !gy_hex_string_valid(only_request_id, 64))
+        return OCS_DB_SETTLE_CONFLICT;
+
+    memset(tokens, 0, sizeof(tokens));
+    memset(cands, 0, sizeof(cands));
+    memset(verified, 0, sizeof(verified));
+
+    ogs_thread_mutex_lock(&ctx->db_lock);
+
+    query = BCON_NEW("session_id", BCON_UTF8(session_id));
+    opts = BCON_NEW("limit", BCON_INT64(1));
+    cursor = mongoc_collection_find_with_opts(
+            (mongoc_collection_t *)db_state.collection.session,
+            query, opts, NULL);
+    if (mongoc_cursor_next(cursor, &doc)) {
+        found_session = 1;
+        gy_str(doc, "state", state, sizeof(state));
+        gy_str(doc, "imsi", s_imsi, sizeof(s_imsi));
+        gy_str(doc, "apn", s_apn, sizeof(s_apn));
+        if (bson_iter_init_find(&iter, doc, "admission_count") &&
+                BSON_ITER_HOLDS_NUMBER(&iter)) {
+            admission_count = (int)bson_iter_as_int64(&iter);
+            count_present = 1;
+        }
+        if (bson_iter_init_find(&iter, doc, "admissions") &&
+                BSON_ITER_HOLDS_DOCUMENT(&iter)) {
+            bson_iter_t sub;
+
+            bson_iter_recurse(&iter, &sub);
+            while (bson_iter_next(&sub)) {
+                const char *key = bson_iter_key(&sub);
+
+                map_count++;
+                if (token_count < GY_COMPLETED_RENEW_MAX_TOKENS &&
+                        gy_hex_string_valid(key, 24)) {
+                    ogs_cpystrn(tokens[token_count], key, 25);
+                    ogs_cpystrn(cands[token_count].token, key, 25);
+                    token_count++;
+                } else {
+                    overflow = 1;
+                }
+            }
+        }
+    }
+    if (mongoc_cursor_error(cursor, &error)) {
+        ogs_error("[ocs] completed renew recovery session read failed: %s",
+                error.message);
+        pending = 1;
+        goto unlock_done;
+    }
+    mongoc_cursor_destroy(cursor);
+    cursor = NULL;
+    bson_destroy(query);
+    query = NULL;
+    bson_destroy(opts);
+    opts = NULL;
+
+    if (!found_session) {
+        pending = 1;
+        goto unlock_done;
+    }
+    if (strcmp(s_imsi, imsi) != 0 || strcmp(s_apn, apn) != 0) {
+        ogs_warn("[ocs] completed renew recovery session identity mismatch "
+                 "session=%s imsi=%s/%s apn=%s/%s",
+                session_id, s_imsi, imsi, s_apn, apn);
+        pending = 1;
+        goto unlock_done;
+    }
+    if (map_count == 0 && admission_count == 0) {
+        ogs_info("[ocs] completed renew recovery: no-op "
+                 "reason=no-residual-admission session=%s", session_id);
+        rc = OGS_OK;   /* ordinary no-residual historical fast path */
+        goto unlock_done_rc;
+    }
+    if (!count_present || admission_count != map_count || overflow ||
+            strcmp(state, "active") != 0) {
+        ogs_warn("[ocs] completed renew recovery unsafe session state "
+                 "session=%s state=%s count=%d/%d overflow=%d",
+                session_id, state[0] ? state : "missing",
+                admission_count, map_count, overflow);
+        pending = 1;
+        goto unlock_done;
+    }
+
+    /* Find completed UPDATE outcome groups whose canonical token is present. */
+    if (only_request_id) {
+        query = BCON_NEW("_id", BCON_UTF8(only_request_id),
+                "session_id", BCON_UTF8(session_id),
+                "imsi", BCON_UTF8(imsi),
+                "apn", BCON_UTF8(apn));
+        opts = BCON_NEW("limit", BCON_INT64(2));
+    } else {
+        query = BCON_NEW(
+                "session_id", BCON_UTF8(session_id),
+                "imsi", BCON_UTF8(imsi),
+                "apn", BCON_UTF8(apn),
+                "cc_request_type", BCON_INT32(2),
+                "state", BCON_INT32(1),
+                "cca_result", BCON_INT32(2001));
+        opts = BCON_NEW("limit", BCON_INT64(GY_COMPLETED_RENEW_MAX_OUTCOMES));
+    }
+    cursor = mongoc_collection_find_with_opts(
+            (mongoc_collection_t *)db_state.collection.outcome,
+            query, opts, NULL);
+    while (mongoc_cursor_next(cursor, &doc)) {
+        ocs_db_gy_outcome_t o;
+        char reqid[OCS_GY_OUTCOME_ID_LEN];
+
+        gy_outcome_fill(doc, &o);
+        if (strcmp(o.session_id, session_id) != 0 ||
+                strcmp(o.imsi, imsi) != 0 ||
+                strcmp(o.apn, apn) != 0 ||
+                o.cc_request_type != 2 || o.state != 1 ||
+                o.cca_result != 2001 ||
+                !gy_hex_string_valid(o.fingerprint, 64))
+            continue;
+        if (ocs_gy_request_id(imsi, session_id, 2, o.cc_request_number,
+                    reqid) != 0 || strcmp(reqid, o.request_id) != 0)
+            continue;
+        for (j = 0; j < o.group_count; j++) {
+            ocs_db_gy_group_t *g = &o.groups[j];
+            ocs_gy_service_id_t svc;
+            char skey[OCS_GY_SERVICE_KEY_LEN];
+            char mcheck[OCS_GY_OUTCOME_ID_LEN];
+            char ucheck[OCS_GY_OUTCOME_ID_LEN];
+            char fcheck[OCS_GY_OUTCOME_ID_LEN];
+            char admit[25];
+            int k;
+
+            if (g->result_code != 2001 || g->service_state != 2 ||
+                    !g->mutation_id[0] || !g->usage_fingerprint[0])
+                continue;
+            ocs_gy_service_id_set(&svc, apn, g->rating_group,
+                    g->rating_group_present ? true : false,
+                    g->service_identifier,
+                    g->service_identifier_present ? true : false);
+            if (ocs_gy_service_id_key(&svc, skey, sizeof(skey)) != 0)
+                continue;
+            if (strcmp(skey, g->service_key) != 0)
+                continue;
+            ocs_gy_mutation_id(imsi, session_id, &svc, "settle",
+                    2, o.cc_request_number, mcheck);
+            ocs_gy_usage_id(imsi, session_id, &svc, 2,
+                    o.cc_request_number, ucheck);
+            (void)ocs_gy_usage_fingerprint(imsi, session_id, &svc, 2,
+                    o.cc_request_number, g->used_octets,
+                    g->used_present ? 1 : 0, g->requested_octets,
+                    g->requested_present ? 1 : 0, fcheck);
+            if (strcmp(mcheck, g->mutation_id) != 0 ||
+                    strcmp(ucheck, g->usage_id) != 0 ||
+                    strcmp(fcheck, g->usage_fingerprint) != 0)
+                continue;
+            gy_renew_admission_id(session_id, g->service_key,
+                    g->mutation_id, g->usage_fingerprint, admit);
+            for (k = 0; k < token_count; k++) {
+                if (strcmp(tokens[k], admit) != 0)
+                    continue;
+                if (cands[k].have_candidate) {
+                    cands[k].ambiguous = 1;
+                    continue;
+                }
+                cands[k].have_candidate = 1;
+                ogs_cpystrn(cands[k].request_id, o.request_id,
+                        sizeof(cands[k].request_id));
+                ogs_cpystrn(cands[k].service_key, g->service_key,
+                        sizeof(cands[k].service_key));
+                ogs_cpystrn(cands[k].operation_id, g->mutation_id,
+                        sizeof(cands[k].operation_id));
+                ogs_cpystrn(cands[k].usage_fingerprint,
+                        g->usage_fingerprint,
+                        sizeof(cands[k].usage_fingerprint));
+                cands[k].cc_request_number = o.cc_request_number;
+                cands[k].rating_group = g->rating_group;
+                cands[k].service_identifier = g->service_identifier;
+                cands[k].rating_group_present = g->rating_group_present;
+                cands[k].service_identifier_present =
+                    g->service_identifier_present;
+                cands[k].used_octets = g->used_octets;
+                cands[k].used_present = g->used_present;
+                cands[k].requested_octets = g->requested_octets;
+                cands[k].requested_present = g->requested_present;
+                cands[k].granted_octets = g->granted_octets;
+            }
+        }
+    }
+    if (mongoc_cursor_error(cursor, &error)) {
+        ogs_error("[ocs] completed renew recovery outcome read failed: %s",
+                error.message);
+        pending = 1;
+        goto unlock_done;
+    }
+    mongoc_cursor_destroy(cursor);
+    cursor = NULL;
+    bson_destroy(query);
+    query = NULL;
+    bson_destroy(opts);
+    opts = NULL;
+
+    for (i = 0; i < token_count; i++) {
+        char source_token[25] = "";
+        int vrc;
+
+        if (!cands[i].have_candidate) {
+            ogs_info("[ocs] completed renew recovery: other-owner/missing-proof "
+                     "session=%s admission=%s (left untouched)",
+                    session_id, tokens[i]);
+            pending = 1;
+            continue;
+        }
+        if (cands[i].ambiguous) {
+            ogs_warn("[ocs] completed renew recovery: mismatch ambiguous "
+                     "completed owner session=%s admission=%s",
+                    session_id, tokens[i]);
+            pending = 1;
+            continue;
+        }
+        vrc = gy_completed_renew_proof_locked(imsi, session_id, apn,
+                &cands[i], source_token);
+        if (vrc != OGS_OK) {
+            ogs_warn("[ocs] completed renew recovery: pending/mismatch "
+                     "session=%s admission=%s request=%s rc=%d",
+                    session_id, tokens[i], cands[i].request_id, vrc);
+            pending = 1;
+            continue;
+        }
+        ogs_cpystrn(verified[verified_n], tokens[i], 25);
+        verified_n++;
+        ogs_info("[ocs] completed renew recovery: proof-verified "
+                 "session=%s admission=%s request=%s source=%s op=%s",
+                session_id, tokens[i], cands[i].request_id, source_token,
+                cands[i].operation_id);
+    }
+    if (unprovable)
+        pending = 1;
+
+    ogs_thread_mutex_unlock(&ctx->db_lock);
+
+    for (i = 0; i < verified_n; i++) {
+        if (ocs_fault_test_point(
+                    "completed-renew-before-admission-release")) {
+            ogs_warn("[ocs] completed renew recovery: fault before "
+                     "admission release session=%s admission=%s",
+                    session_id, verified[i]);
+            pending = 1;
+            continue;
+        }
+        if (ocs_db_session_release_admission(session_id, verified[i]) !=
+                OGS_OK) {
+            ogs_error("[ocs] completed renew recovery: admission release "
+                      "failed session=%s admission=%s",
+                    session_id, verified[i]);
+            pending = 1;
+            continue;
+        }
+        if (ocs_fault_test_point(
+                    "completed-renew-after-admission-release")) {
+            ogs_warn("[ocs] completed renew recovery: fault after "
+                     "admission release session=%s admission=%s",
+                    session_id, verified[i]);
+            pending = 1;
+            continue;
+        }
+        ogs_info("[ocs] completed renew recovery: retired "
+                 "session=%s admission=%s",
+                session_id, verified[i]);
+    }
+
+    /* Re-read the exact residual admission state after any retirement. */
+    ogs_thread_mutex_lock(&ctx->db_lock);
+    query = BCON_NEW("session_id", BCON_UTF8(session_id));
+    opts = BCON_NEW("limit", BCON_INT64(1));
+    cursor = mongoc_collection_find_with_opts(
+            (mongoc_collection_t *)db_state.collection.session,
+            query, opts, NULL);
+    map_count = 0;
+    admission_count = 0;
+    if (mongoc_cursor_next(cursor, &doc)) {
+        if (bson_iter_init_find(&iter, doc, "admission_count") &&
+                BSON_ITER_HOLDS_NUMBER(&iter))
+            admission_count = (int)bson_iter_as_int64(&iter);
+        if (bson_iter_init_find(&iter, doc, "admissions") &&
+                BSON_ITER_HOLDS_DOCUMENT(&iter)) {
+            bson_iter_t sub;
+
+            bson_iter_recurse(&iter, &sub);
+            while (bson_iter_next(&sub))
+                map_count++;
+        }
+    }
+    if (mongoc_cursor_error(cursor, &error)) {
+        pending = 1;
+    }
+    mongoc_cursor_destroy(cursor);
+    cursor = NULL;
+    bson_destroy(query);
+    query = NULL;
+    bson_destroy(opts);
+    opts = NULL;
+    if (admission_count != 0 || map_count != 0)
+        pending = 1;
+    rc = pending ? OCS_DB_SETTLE_RECOVERY_PENDING : OGS_OK;
+    if (rc == OGS_OK) {
+        ogs_info("[ocs] completed renew recovery: no residual admission "
+                 "token session=%s", session_id);
+    }
+    goto unlock_done_rc;
+
+unlock_done:
+    rc = pending ? OCS_DB_SETTLE_RECOVERY_PENDING : OGS_OK;
+unlock_done_rc:
+    if (cursor) mongoc_cursor_destroy(cursor);
+    if (query) bson_destroy(query);
+    if (opts) bson_destroy(opts);
+    if (ctx) ogs_thread_mutex_unlock(&ctx->db_lock);
+    return rc;
+}
+
 /* Find a terminal reservation settlement carrying this exact operation id. */
 static int gy_find_settled_operation_locked(const char *imsi,
         const char *session_id, const char *apn, const char *service_key,

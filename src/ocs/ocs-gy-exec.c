@@ -217,6 +217,24 @@ ocs_gy_exec_rc_t ocs_gy_execute_multi(const ocs_gy_request_t *req,
              * re-finish it as 2001 on retransmission.
              */
             if (existing.state >= 1 && existing.state != 3) {
+                /*
+                 * A successful COMPLETE Update may still carry the exact
+                 * renewal admission token created before the original
+                 * execution (for example an older daemon completed the
+                 * stored answer without retiring it).  Retire only that
+                 * proven own token; ordinary historical COMPLETE replay
+                 * without residual tokens takes the no-op fast path.
+                 */
+                if (cc_request_type == 2 && existing.state == 1 &&
+                        existing.cca_result == 2001) {
+                    int rrc = ocs_db_recover_completed_renew_admissions(
+                            imsi, session_id, apn, request_id);
+
+                    if (rrc != OGS_OK)
+                        ogs_warn("[ocs] completed replay residual renewal "
+                                 "admission not retired: request=%s rc=%d",
+                                request_id, rrc);
+                }
                 *outcome = existing;
                 ogs_info("[ocs] multi-service replay: request=%s state=%d",
                         request_id, existing.state);

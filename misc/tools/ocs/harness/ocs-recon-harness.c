@@ -1428,6 +1428,20 @@ static void scenario_renew_replay_release(const char *imsi,
 }
 
 
+
+/* completed-renew-recover <imsi> <session> <apn> [only_request_id]
+ * Calls the production completed-renewal admission recovery helper against
+ * shell-seeded durable records and reports its result code. */
+static void scenario_completed_renew_recover(const char *imsi,
+        const char *session, const char *apn, const char *only)
+{
+    int rc = ocs_db_recover_completed_renew_admissions(imsi, session, apn,
+            only && only[0] ? only : NULL);
+
+    printf("RECOVER rc=%d\n", rc);
+    fflush(stdout);
+}
+
 /* renew-token <imsi> <session> <apn> <rg> <si> <type> <number> <used>
  * <requested_present> <requested>
  * Prints the canonical service key, mutation id and usage fingerprint used by
@@ -1567,6 +1581,7 @@ int main(int argc, char **argv)
                !strcmp(scenario, "release-mutex") ||
                !strcmp(scenario, "renew-replay-release") ||
                !strcmp(scenario, "renew-token") ||
+               !strcmp(scenario, "completed-renew-recover") ||
                !strcmp(scenario, "session-admit")) {
         if (!uri || !uri[0]) {
             fprintf(stderr, "harness: OCS_TEST_MONGODB_URI is required\n");
@@ -1609,6 +1624,14 @@ int main(int argc, char **argv)
                     (uint64_t)strtoull(argv[9], NULL, 10),
                     atoi(argv[10]),
                     (uint64_t)strtoull(argv[11], NULL, 10));
+        } else if (!strcmp(scenario, "completed-renew-recover")) {
+            if (argc < 5) {
+                fprintf(stderr, "harness: completed-renew-recover requires "
+                        "<imsi> <session> <apn> [only_request_id]\n");
+                return 2;
+            }
+            scenario_completed_renew_recover(argv[2], argv[3], argv[4],
+                    argc > 5 ? argv[5] : NULL);
         } else if (!strcmp(scenario, "session-admit")) {
             if (argc < 4) {
                 fprintf(stderr, "harness: session-admit requires "

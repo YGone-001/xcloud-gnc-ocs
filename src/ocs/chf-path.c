@@ -1081,6 +1081,32 @@ static int execute_charging(const ocs_chf_request_t *cr, ocs_chf_op_t op,
      */
     if (op == OCS_CHF_OP_RELEASE && !strcmp(state, "active") &&
         !replay) {
+        /*
+         * Release-first recovery: a real SMF has already accepted the
+         * original Update and will not replay it.  Before the existing close
+         * claim, retire only residual admission tokens whose exact owning
+         * UPDATE already has a proven durable successful COMPLETE outcome.
+         * Unproven, in-flight or other-owner tokens stay and keep the normal
+         * 503 SESSION_HAS_OUTSTANDING_GRANT gate.
+         */
+        int rrc = ocs_db_recover_completed_renew_admissions(cr->imsi,
+                session_id, cr->dnn, NULL);
+
+        if (rrc != OGS_OK) {
+            ogs_warn("[ocs-chf] Release recovery pending: session=%s "
+                     "cause=%s rc=%d",
+                    session_id, "SESSION_HAS_OUTSTANDING_GRANT", rrc);
+            *status = 503;
+            *cause = "SESSION_HAS_OUTSTANDING_GRANT";
+            return -1;
+        }
+        if (ocs_fault_test_point("completed-renew-before-close-claim")) {
+            ogs_warn("[ocs-chf] Release close-claim fault injected: "
+                     "session=%s", session_id);
+            *status = 503;
+            *cause = "SESSION_HAS_OUTSTANDING_GRANT";
+            return -1;
+        }
         if (ocs_db_claim_session_termination(session_id) != OGS_OK) {
             *status = 503;
             *cause = "SESSION_HAS_OUTSTANDING_GRANT";

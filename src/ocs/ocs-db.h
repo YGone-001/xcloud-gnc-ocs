@@ -523,6 +523,25 @@ int ocs_db_session_release_admission(const char *session_id,
         const char *admission_id);
 
 /*
+ * Recover residual renewal admission tokens whose owning protocol-5 UPDATE
+ * already has a durable successful COMPLETE outcome (for example after an
+ * older daemon replayed the update without retiring the token).
+ *
+ * Without only_request_id this is the Release-first recovery entry: it looks
+ * only at completed UPDATE outcomes of this session, verifies the exact
+ * settled source, renewal target, single Usage row, receipt/archive/fence and
+ * ledger invariants, retires only the matching canonical admission token, and
+ * returns OGS_OK only when no admission token remains on the session.
+ *
+ * With only_request_id (a completed Update replay) it considers only that
+ * exact request identity. It never rewrites a completed outcome, never
+ * changes funds or Usage, and leaves unmatched or unproven tokens untouched.
+ */
+int ocs_db_recover_completed_renew_admissions(const char *imsi,
+        const char *session_id, const char *apn,
+        const char *only_request_id);
+
+/*
  * Usage identity schema: 0 no verified unique index, 1 verified legacy
  * request-level unique index, 2 verified service-aware index, 3 both verified,
  * 4 an unrecognized/partial/sparse/collated/non-ready unique index exists.

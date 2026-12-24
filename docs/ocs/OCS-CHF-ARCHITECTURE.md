@@ -508,3 +508,121 @@ without modifying token, balance, reservation or archive.
   second cleanup-boundary process exit; all recover to 2001 and final 400/0/9600.
 - Fault injection is only enabled for isolated install trees and disposable loopback
   databases; production daemons never arm these points. No database schema change is required.
+
+---
+
+## 19. Completed-renewal residual admission recovery and Release-first closure (2026-12-24)
+
+### 19.1 Defect chain
+
+A protocol-5 renewal installs its deterministic admission token before the first
+source/target mutation and normally releases it after the renewal response is
+durable.  Two historical paths can leave that exact token on an active session
+while the owning UPDATE already has a durable successful COMPLETE outcome:
+
+1. an older OCS binary replays a settled renewal source (for example after an
+   `after-archive` crash of the newer binary) and returns its stored 200 answer
+   without retiring the token;
+2. the completed-outcome fast path in `ocs_gy_execute_multi()` then returns the
+   stored 200 without entering the settled-source replay path that would retire
+   it.
+
+The normal Release-first path (real SMF already accepted 200 and only sends
+Release) then reaches `ocs_db_claim_session_termination()`, whose existing
+`admission_count = 0` CAS correctly refuses with HTTP 503
+`SESSION_HAS_OUTSTANDING_GRANT`.  The gate remains correct: only a proven
+completed own operation may release its residual token.
+
+### 19.2 Implementation surface
+
+- `ocs_db_recover_completed_renew_admissions(imsi, session_id, apn, only_request_id)`
+  in `src/ocs/ocs-db.c` is the financial-neutral recovery helper.
+- `chf-path.c` calls it with `only_request_id = NULL` only for a non-replay
+  Release on an `active` session, immediately before the unchanged
+  `ocs_db_claim_session_termination()` CAS.  A pending/unproven result aborts
+  with the existing 503 `SESSION_HAS_OUTSTANDING_GRANT` cause; a zero-token
+  result continues through the original claim, termination settlement and
+  session close.
+- `ocs-gy-exec.c` calls it with the exact computed request id before returning
+  a stored `state=1, cca_result=2001` UPDATE replay.  Ordinary completed
+  replay with no residual admission token takes a read of the session and then
+  a no-op fast path (no source/target/receipt history is required).
+- Release-first may process multiple completed UPDATE outcome groups of the same
+  session independently; each token needs its own exact proof.  In-flight,
+  other-owner, unknown or unproven tokens are left in place and keep blocking
+  the existing close CAS until they complete naturally.
+
+### 19.3 Durable proof contract (all required)
+
+| Evidence layer | Exact checks |
+|---|---|
+| Session | exact `session_id`, matching `imsi`/`apn`, `state=active`, numeric `admission_count == number of admission keys`, bounded <=64 keys of 24-hex form |
+| Completed outcome | exact `_id = sha256("gy.request|imsi|session|2|number")`, matching session/imsi/apn, `cc_request_type=2`, `state=1`, `cca_result=2001`, 64-hex request fingerprint |
+| Completed group | canonical service key recomputed and equal; `mutation_id`, `usage_id`, `usage_fingerprint` recomputed from imsi/session/service/type/number/used/requested and equal; `result_code=2001`; `service_state=2` |
+| Settled source | exactly one reservation for session/imsi/apn/service with `settle_protocol=5`, exact operation/fingerprint, `state=settled`, `settle_state=settled`, `used == settle_used == settle_debit == group used`, `settle_overuse=0`, `reserved == settle_reserved`, valid `renew_*` fields and positive `settle_fence` |
+| Renewal target | when target reserved >0, exactly one exact reservation by id/source/op/fp/service with `reserved/granted/carried`, `renew_source_used_octets`, `renew_source_reserved_octets` matching source and state in `active|settled|closed` |
+| Single Usage | exactly one durable Usage row for session/imsi/apn/type=UPDATE/number/service with `total_octets == group used`, `granted_octets == group granted`, `result_code=2001` |
+| Ledger | balance exists and `used + reserved + available == total`; if target state is active then `reserved >= target_reserved` |
+| Receipt/fence/archive | a present receipt must match exact protocol 5/op/fp/target/reserved and fence present; when receipt is already retired, the independent terminal archive document must match exact token/session/imsi/apn/service/settle/used/debit/released/fence, and any present hot fence must match `settle_fence` |
+| Owning admission | `sha256("gy.renew-admit|session|service_key|operation|usage_fingerprint")[:24]` must equal the exact key present in the session admissions map |
+
+Only after all checks pass does the helper retire an exact matching receipt
+(conditional single-document update), finish `gy_retire_locked()` archive/fence
+cleanup, and remove only the exact admission key through the existing
+single-document conditional `ocs_db_session_release_admission()`.  It never
+changes balance, reservation amounts/state, outcome state/result, Usage rows,
+or history.  Cleanup/read/write failure returns
+`OCS_DB_SETTLE_RECOVERY_PENDING`; evidence missing/mismatch returns a conflict
+which the public helper reports as pending while leaving every record untouched.
+
+### 19.4 Diagnostics, idempotency, failure seams
+
+- Logs record `completed renew recovery: proof-verified|retired|no-op|pending/mismatch|other-owner/missing-proof|fault before/after admission release`
+  with session id, admission key and (when matched) exact request/source/op.
+  No token content is guessed and no bulk sweep is used.
+- Already-removed token: re-entry sees zero residual tokens and takes the
+  no-op path; conditional release cannot decrement twice.
+- Isolated-only fault points:
+  `completed-renew-before-admission-release`,
+  `completed-renew-after-admission-release`,
+  `completed-renew-before-close-claim`.  They prove failure before release
+  leaves the token, failure after release returns an uncertain 503 without
+  fake 204/Usage/close, and a crash after token retirement before close is
+  recoverable by retrying the same Release.
+- Existing 503 `SESSION_HAS_OUTSTANDING_GRANT`,
+  `LATE_USAGE_OUTCOME_PERSIST_FAILED`, `FINAL_USAGE_UNRESOLVED_AFTER_RELEASE`
+  and normal 204 contracts are unchanged.  No schema, pricing or journal
+  change is introduced.
+
+### 19.5 Rollback boundary
+
+The new recovery belongs only to this candidate.  An older binary does not
+gain it: given a residual completed-renewal token it still returns stored 200
+and its Release still fails with 503.  Do not roll back to the old OCS while
+any unknown/pending/in-flight residual admission token exists; first complete
+candidate replay/recovery (Release-first or exact Update replay) and confirm
+zero admission tokens, or keep the candidate.  Never clear tokens, edit
+ledger/Usage/history, or assert a zero tail to bypass the gate.
+
+### 19.6 Qualification mapping (A01-A09)
+
+- A01/A02/A03/A04/A05/A06/A09 isolated evidence:
+  `test-nchf-completed-renew-recovery.sh` (A01 baseline failure and candidate
+  Release-first tail 60; A03 completed U replay; control; A04 three fault
+  seams; A06 in-flight other token preserved then naturally retired),
+  `test-nchf-completed-renew-proof.sh` (A05/A06 proof/identity negative matrix,
+  receipt/archive, scope/amount/ledger/Usage mismatches, other-owner/sibling/cross-service
+  preservation), `test-nchf-completed-renew-release-first.sh` (A02 real SMF
+  baseline 503; A03 real SMF/UPF Release-first three cold switches plus no-fault
+  control, real tail 56, final 980/0/99020).
+- A07/A08 existing controls: `test-chf-foundation.sh`,
+  `test-nchf-late-release.sh`, `test-nchf-late-outcome-failure.sh`,
+  `test-nchf-final-usage.sh`, `test-nchf-hold-missing-usage.sh`,
+  `test-gy-nchf-shared-account.sh`, `test-gy-nchf-mixed-crash.sh`,
+  `test-gy-after-archive-recovery.sh`, `test-gy-renew-replay-guard.sh`,
+  `test-gy-renew-replay-overlap.sh`, `test-gy-replay-failure-seams.sh`,
+  `test-daemon-crash-matrix.sh`, `test-diameter-gy.sh`, and the OCS Fast
+  24-suite group (denominator unchanged).
+- Real SMF evidence requires the frozen Core build (`smfd`/`upfd`/
+  `quota-fixture`) and the preserved old/baseline OCS binaries; it is kept
+  outside the hosted OCS CI suite denominator.
