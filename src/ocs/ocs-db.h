@@ -519,6 +519,13 @@ int ocs_db_get_session_state(const char *session_id,
  * after the allocation commits, is abandoned, or is recovered at startup.
  */
 int ocs_db_session_admit(const char *session_id, const char *admission_id);
+/*
+ * Same admission CAS, optionally recording an immutable owner locator on the
+ * token.  The locator is additive metadata for exact recovery discovery; older
+ * readers ignore it and a NULL/empty owner keeps the legacy token shape.
+ */
+int ocs_db_session_admit_owned(const char *session_id,
+        const char *admission_id, const char *owner_request_id);
 int ocs_db_session_release_admission(const char *session_id,
         const char *admission_id);
 

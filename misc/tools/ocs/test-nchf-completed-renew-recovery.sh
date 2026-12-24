@@ -32,7 +32,7 @@ if [ "${OCS_TEST_CR_MODE:-}" != "1" ]; then
             fault_env=""
         fi
         env OCS_TEST_CHF=1 OCS_TEST_USAGE_SCHEMA=service \
-            OCS_TEST_CR_MODE=1 OCS_TEST_CR_CASE="$name" $fault_env \
+            OCS_TEST_RESERVATION_INDEX=deploy OCS_TEST_CR_MODE=1 OCS_TEST_CR_CASE="$name" $fault_env \
             "$HERE/run-recon-isolated.sh" "$0" > "$out" 2>&1
         rc=$?
         cat "$out"

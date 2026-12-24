@@ -8,7 +8,7 @@ set -uo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 if [ "${OCS_TEST_PROOF_MODE:-}" != "1" ]; then
     out="${TMPDIR:-/tmp}/nchf-completed-renew-proof.out"
-    env OCS_TEST_PROOF_MODE=1 \
+    env OCS_TEST_PROOF_MODE=1 OCS_TEST_RESERVATION_INDEX=deploy \
         "$HERE/run-recon-isolated.sh" "$0" > "$out" 2>&1
     rc=$?
     cat "$out"
@@ -71,7 +71,7 @@ seed_mode(){ # mode
     python3 - "$mode" "$IMSI" "$SID" "$SID2" "$APN" "$SVC" "$OP" "$USAGE_ID" \
         "$FP" "$REQID" "$REQFP" "$TOKEN" "$OTHER_TOKEN" "$SRC" "$TGT" \
         "$NEI" "$CROSS_TOKEN" > "$TMP/seed.js" <<'PY'
-import json,sys
+import copy,json,sys
 (mode,imsi,sid,sid2,apn,svc,op,uid,fp,reqid,reqfp,token,other,src,tgt,
  nei,cross)=sys.argv[1:18]
 now="2026-12-24T00:00:00Z"
@@ -171,7 +171,27 @@ usage2=None
 extra_docs=[]
 
 # mode mutations
-if mode=="no-token-historical":
+def valid_receipt_doc():
+    return {"token":src,"protocol":5,
+      "operation_id":op,"usage_fingerprint":fp,"renew_target":tgt,
+      "renew_reserved":1000,"renew_granted":1000,"renew_carried":600,
+      "fence":1,"debit":400,"reserved":1000,"released":-400,"used":400}
+if mode=="locator-valid":
+    session["admissions"][token]["request_id"]=reqid
+elif mode=="locator-malformed":
+    session["admissions"][token]["request_id"]="not-a-hex-request-id"
+elif mode=="locator-missing-outcome":
+    session["admissions"][token]["request_id"]="f"*64
+elif mode=="locator-other-request":
+    session["admissions"][token]["request_id"]="f"*64
+    other_req=copy.deepcopy(outcome)
+    other_req["_id"]="f"*64
+    other_req["fingerprint"]="9"*64
+    other_req["groups"][0]["service_key"]="apn:696e7465726e6574|rg:1002|si:x0"
+    other_req["groups"][0]["mutation_id"]="9"*64
+    other_req["groups"][0]["usage_fingerprint"]="8"*64
+    extra_docs.append(("ocs_gy_request_outcomes", other_req))
+elif mode=="no-token-historical":
     session={"session_id":sid,"imsi":imsi,"apn":apn,"state":"closed",
       "admission_count":0,"admissions":{},"created_at":now,"updated_at":now}
     balance={"imsi":imsi,"data_total":100000,"data_used":0,
@@ -180,17 +200,28 @@ if mode=="no-token-historical":
     source=None; target=None; usage=None; archive=None
 elif mode=="valid-receipt":
     archive=None
-    balance["gy_receipts"]={src:{"token":src,"protocol":5,
-      "operation_id":op,"usage_fingerprint":fp,"renew_target":tgt,
-      "renew_reserved":1000,"renew_granted":1000,"renew_carried":600,
-      "fence":1,"debit":400,"reserved":1000,"released":-400,"used":400}}
+    balance["gy_receipts"]={src:valid_receipt_doc()}
     balance["settle_tokens"]=[src]
 elif mode=="bad-receipt":
-    balance["gy_receipts"]={src:{"token":src,"protocol":3,
-      "operation_id":op,"usage_fingerprint":fp,"renew_target":tgt,
-      "renew_reserved":1000,"renew_granted":1000,"renew_carried":600,
-      "fence":1,"debit":400,"reserved":1000,"released":-400,"used":400}}
+    r=valid_receipt_doc(); r["protocol"]=3
+    balance["gy_receipts"]={src:r}
     balance["settle_tokens"]=[src]
+elif mode in ("receipt-renew-reserved-mismatch",
+              "receipt-held-nonzero","receipt-hold-target",
+              "receipt-fence-mismatch","receipt-amount-mismatch",
+              "receipt-archive-conflict"):
+    r=valid_receipt_doc()
+    if mode=="receipt-renew-reserved-mismatch": r["renew_reserved"]=999
+    elif mode=="receipt-held-nonzero": r["held"]=1
+    elif mode=="receipt-hold-target": r["hold_target"]=tgt
+    elif mode=="receipt-fence-mismatch": r["fence"]=9
+    elif mode=="receipt-amount-mismatch": r["debit"]=399
+    balance["gy_receipts"]={src:r}
+    balance["settle_tokens"]=[src]
+    if mode!="receipt-archive-conflict":
+        archive=None
+    else:
+        archive["used_octets"]=399
 elif mode=="missing-archive":
     archive=None
 elif mode=="missing-source":
@@ -213,6 +244,10 @@ elif mode=="fence-mismatch":
     balance["gy_fence"]={src:9}
 elif mode=="archive-used-mismatch":
     archive["used_octets"]=399
+elif mode=="archive-fence-mismatch":
+    archive["fence"]=9
+elif mode=="archive-identity-mismatch":
+    archive["operation_id"]="f"*64
 elif mode=="ledger-inconsistent":
     balance["data_available"]=98601
 elif mode=="ledger-reserved-short":
@@ -265,7 +300,7 @@ elif mode=="neighbor-session":
       "rating_group_present":True,"service_identifier_present":False,
       "tariff_rule_id":"r1","state":"active","created_at":now,
       "updated_at":now}
-elif mode not in ("valid","only-request-match","only-request-mismatch","cross-service-other-token"):
+elif mode not in ("valid","only-request-match","only-request-mismatch","cross-service-other-token","locator-valid","locator-malformed","locator-missing-outcome","locator-other-request","valid-receipt","bad-receipt","receipt-renew-reserved-mismatch","receipt-held-nonzero","receipt-hold-target","receipt-fence-mismatch","receipt-amount-mismatch","receipt-archive-conflict","archive-fence-mismatch","archive-identity-mismatch","no-token-historical"):
     raise SystemExit("unknown mode "+mode)
 
 print('db.ocs_subscribers.deleteMany({imsi:"%s"});'%imsi)
@@ -391,6 +426,22 @@ $OUT
 EOF
 }
 
+profile_reset(){
+    m "db.setProfilingLevel(0); try{db.system.profile.drop()}catch(e){}; db.setProfilingLevel(2);" >/dev/null 2>&1
+}
+profile_count(){ # js expression returning number
+    mongosh "$URI" --quiet --eval "$1" | tr -d '\r' | tail -1
+}
+profile_plan(){ # collection filter-js
+    mongosh "$URI" --quiet --eval '
+    var ns=db.getName()+"."+'"$1"';
+    var p=db.system.profile.find({ns:ns,op:{$in:["query","command"]}}).sort({ts:-1}).toArray();
+    var hit=p.filter(function(x){return "$2" ? true : true;});
+    if(!p.length){print("NONE");quit();}
+    print(p[0].planSummary||"");
+    ' | tr -d '\r' | tail -1
+}
+
 negative_case(){ # mode label [expected_count] [expected_key]
     local mode="$1" label="$2" exp_count="${3:-1}" exp_key="${4:-$TOKEN}"
     seed_mode "$mode" || { fail "$label seed"; return; }
@@ -410,7 +461,15 @@ echo "token=$TOKEN request=$REQID"
 # Positive full proof and retirement.
 seed_mode valid || fail "valid seed"
 snap valid-before
+profile_reset
 rec="$(run_recover -)"
+PROF_OUT_POINT="$(profile_count 'print(db.system.profile.find({ns:db.getName()+".ocs_gy_request_outcomes", "command.filter._id": {$exists:true}}).count())')"
+PROF_OUT_ANY="$(profile_count 'print(db.system.profile.find({ns:db.getName()+".ocs_gy_request_outcomes"}).count())')"
+PROF_RES_SCAN="$(profile_count 'print(db.system.profile.find({ns:db.getName()+".ocs_reservations", "command.filter.grant_cc_request_type":"UPDATE", "command.filter._id":{$exists:false}}).count())')"
+PROF_RES_PLAN="$(mongosh "$URI" --quiet --eval '
+    var p=db.system.profile.findOne({ns:db.getName()+".ocs_reservations",
+        "command.filter.grant_cc_request_type":"UPDATE"});
+    print(p&&p.planSummary||"NONE");' | tr -d '\r' | tail -1)"
 snap valid-after
 eq "$rec" "0" "valid: helper returns OGS_OK"
 eq "$(sval valid-after sessions[0].admission_count)" "0" "valid: exact token count retired"
@@ -420,6 +479,10 @@ eq "$(sval valid-after bal.reserved)" "1000" "valid: funds reserved unchanged"
 eq "$(sval valid-after bal.available)" "98600" "valid: funds available unchanged"
 eq "$(sval valid-after bal.fence_keys)" "[]" "valid: hot fence retired"
 eq "$(sval valid-after bal.receipt_keys)" "[]" "valid: no receipt remains"
+eq "$PROF_OUT_POINT" "1" "valid: legacy discovery resolves owner with one outcome _id point query"
+eq "$PROF_OUT_ANY" "1" "valid: no second outcome scan for legacy discovery"
+eq "$PROF_RES_SCAN" "1" "valid: legacy discovery performs one bounded indexed page query"
+case "$PROF_RES_PLAN" in *IXSCAN*) pass "valid: legacy discovery uses deployed index IXSCAN";; *) fail "valid: legacy discovery plan is $PROF_RES_PLAN not IXSCAN";; esac
 cmp_json(){ python3 - "$TMP/snap-$1.json" "$TMP/snap-$2.json" "$3" <<'PY'
 import json,sys
 a=json.load(open(sys.argv[1])); b=json.load(open(sys.argv[2]))
@@ -433,6 +496,42 @@ PY
 cmp_json valid-before valid-after "valid: reservations/outcomes/usage/archive unchanged" \
     && pass "valid: reservations/outcomes/usage/archive unchanged" \
     || fail "valid: durable proof objects changed"
+
+# New immutable owner locator: exact point lookup, no legacy reservation scan.
+seed_mode locator-valid || fail "locator-valid seed"
+snap loc-before
+profile_reset
+rec="$(run_recover -)"
+LOC_OUT_POINT="$(profile_count 'print(db.system.profile.find({ns:db.getName()+".ocs_gy_request_outcomes", "command.filter._id": {$exists:true}}).count())')"
+LOC_OUT_ANY="$(profile_count 'print(db.system.profile.find({ns:db.getName()+".ocs_gy_request_outcomes"}).count())')"
+LOC_RES_SCAN="$(profile_count 'print(db.system.profile.find({ns:db.getName()+".ocs_reservations", "command.filter.grant_cc_request_type":"UPDATE", "command.filter._id":{$exists:false}}).count())')"
+LOC_PLAN="$(mongosh "$URI" --quiet --eval '
+    var p=db.system.profile.findOne({ns:db.getName()+".ocs_gy_request_outcomes",
+        "command.filter._id":{$exists:true}});
+    print(p&&p.planSummary||"NONE");' | tr -d '\r' | tail -1)"
+snap loc-after
+eq "$rec" "0" "locator-valid: helper returns OGS_OK"
+eq "$(sval loc-after sessions[0].admission_count)" "0" "locator-valid: token retired"
+eq "$(sval loc-after bal.fence_keys)" "[]" "locator-valid: hot fence retired"
+eq "$(sval loc-after bal.used)" "400" "locator-valid: funds unchanged"
+eq "$LOC_OUT_POINT" "1" "locator-valid: exactly one outcome _id point query"
+eq "$LOC_OUT_ANY" "1" "locator-valid: no outcome history scan"
+eq "$LOC_RES_SCAN" "0" "locator-valid: no legacy reservation scan"
+case "$LOC_PLAN" in *IXSCAN*_id*) pass "locator-valid: outcome lookup plan is indexed _id point lookup";; *) fail "locator-valid: outcome plan is $LOC_PLAN not indexed _id";; esac
+
+# Locator negative controls: malformed/missing/mismatched locator must fail closed
+# and must not fall back to scanning legacy reservation rows.
+negative_case locator-malformed "locator malformed"
+negative_case locator-missing-outcome "locator missing outcome target"
+negative_case locator-other-request "locator points at another request"
+negative_case receipt-renew-reserved-mismatch "receipt target reserved mismatch"
+negative_case receipt-held-nonzero "receipt nonzero held"
+negative_case receipt-hold-target "receipt nonempty hold target"
+negative_case receipt-fence-mismatch "receipt fence mismatch"
+negative_case receipt-amount-mismatch "receipt debit mismatch"
+negative_case receipt-archive-conflict "receipt present with conflicting archive"
+negative_case archive-fence-mismatch "archive fence mismatch"
+negative_case archive-identity-mismatch "archive operation identity mismatch"
 
 # Receipt-present positive path.
 seed_mode valid-receipt || fail "valid-receipt seed"

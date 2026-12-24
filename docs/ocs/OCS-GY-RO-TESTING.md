@@ -2595,3 +2595,43 @@ Fault injection remains refused outside install-isolated and disposable
 loopback configuration.  A02/A03 use the real Core SMF/UPF/UE data path
 (quota fixture GTP-U/URR/PFCP) and never synthesize requests or DB rows for the
 Update/Release path.
+
+
+---
+
+## 30. Long-session exact-owner discovery and Release-first tests (2026-12-24)
+
+These are local isolated qualification suites; they do **not** change the CI
+registry denominator (Fast 24 / Full 51).  `run-recon-isolated.sh` supports
+`OCS_TEST_RESERVATION_INDEX=deploy` to seed the production unique reservation
+identity index; suites exercising the legacy fallback pass it (and the real
+SMF script creates the same index in its disposable MongoDB).
+
+| Script / case | Layer | Coverage |
+|---|---|---|
+| `test-nchf-completed-renew-proof.sh` | DB harness (`ocs-recon-harness`) | 208 assertions: additive locator exact read, immutable target proof, receipt/fence/archive contradictions, legacy fallback isolation, negative owner/scope/amount/Usage/ledger checks |
+| `test-nchf-completed-renew-recovery.sh` | real isolated OCS + CHF HTTP/2 | 7 cases: baseline 503, completed-U replay, control, three fault seams, other in-flight token preserved |
+| `test-nchf-long-session-discovery.sh` | real isolated OCS API + profiling/Mongo explain | candidate locator at lengths 1/64/65/128/190 (point `_id` read only, zero reservation scan); legacy 65/128 and over-budget 190 with declared paging/budget and IXSCAN plans; 7 baseline window cases (short64 and 65/128 latest/oldest/mid) capturing actual window membership and COLLSCAN plans |
+| `test-nchf-long-session-release-first.sh` | real `smfd`/`upfd`/`quota-fixture` + OCS old/baseline/candidate | N65 normal control; three independent locator Release-first cold switches; legacy-token Release-first (canonical token unchanged through old replay, candidate bounded discovery, first Release 204, no Update replay); baseline N65 Release 503 control |
+
+Commands (isolated artifacts only; `./compile-isolated.sh` first):
+
+```bash
+OCS_LONG_RF_CASES=l04-control LONG_N=65 \
+    misc/tools/ocs/test-nchf-long-session-release-first.sh
+OCS_LONG_RF_CASES='l04-long65-release-first-1' LONG_N=65 \
+    misc/tools/ocs/test-nchf-long-session-release-first.sh
+OCS_LONG_RF_CASES='l04-long65-legacy-release-first-1' LONG_N=65 \
+    QFX_UL_INTERVAL_MS=500 misc/tools/ocs/test-nchf-long-session-release-first.sh
+OCS_LONG_RF_CASES=l04-baseline LONG_N=65 \
+    misc/tools/ocs/test-nchf-long-session-release-first.sh
+misc/tools/ocs/test-nchf-long-session-discovery.sh
+```
+
+Real long-session evidence: each N65 case produces 65 distinct positive Update
+outcomes (used 1000 each), real UPF tail 200, total 65200 against balance 69000
+(9800 remaining unused test quota); candidate Release-first is first-request 204
+with no 503 retry, while baseline 3af8d0c returns 503 and leaves token/funds
+unchanged.  The legacy real case starts from a 3af8d0c crash-produced opaque
+token (no locator), old OCS replay keeps the canonical token, and the candidate
+finds it through bounded indexed discovery before the original close CAS.

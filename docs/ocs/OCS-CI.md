@@ -276,3 +276,16 @@ stranded on the closed session.
   replay/conflict preserve usage and balance.
 
 Registry: Fast 24 / Full 51.
+
+
+## Long-session local qualification suites (2026-12-24)
+
+`test-nchf-long-session-discovery.sh` and `test-nchf-long-session-release-first.sh`
+are guarded local qualification commands for the long-session owner-discovery
+work; `test-nchf-completed-renew-proof.sh` / `…-recovery.sh` were extended in
+place.  They are intentionally not added to `misc/tools/ocs/lib/ci-suites.sh`,
+so Fast remains 24 and Full remains 51 (no denominator change and no automatic
+dispatch).  Use `OCS_TEST_RESERVATION_INDEX=deploy` when invoking the isolated
+runner directly for legacy-fallback tests; the real SMF script seeds the same
+unique index in its own disposable database.  Full CI 51 was NOT_RUN for this
+local candidate; exact-SHA remote CI is pending manual push.

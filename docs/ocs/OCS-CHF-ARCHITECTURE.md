@@ -626,3 +626,37 @@ ledger/Usage/history, or assert a zero tail to bypass the gate.
 - Real SMF evidence requires the frozen Core build (`smfd`/`upfd`/
   `quota-fixture`) and the preserved old/baseline OCS binaries; it is kept
   outside the hosted OCS CI suite denominator.
+
+
+---
+
+## 20. Long-session renewal ownership discovery (2026-12-24)
+
+The previous recovery helper could prove an owner exactly but discovered candidate
+completed UPDATE outcomes from a fixed first-64 historical query.  That coupled
+proof sufficiency to an arbitrary history window.  Section 19 proof checks are
+unchanged; only discovery is extended:
+
+| Path | Discovery behavior | Cost bound |
+|---|---|---|
+| Immutable locator (new admissions) | The admission token records a 64-hex `request_id` locator while canonical key/proof still use the existing canonical admission identity. Re-entry resolves the owner by point-reading `ocs_gy_request_outcomes._id == request_id`; a malformed, missing or mismatched locator is pending/no proof and never falls back to a scan. Retry refresh updates only `at`/`instance`, never the locator. | One indexed outcome point read, independent of session history length |
+| Legacy opaque token (old admissions) | No locator is guessed. For the session's exact scope (`session_id`, `apn`, `imsi`, `grant_cc_request_type=UPDATE`) the helper pages reservations sorted by `grant_cc_request_number`, computes deterministic request identity from the number, then point-reads the outcome. Each candidate still goes through the full immutable proof. | 64 rows/page, 128 rows/request budget, 4096 cumulative rows cap; continuation state `renew_discovery={after_number,scanned_total,exhausted,updated_at}` on the session; cleared after success. Missing required index returns named `index-unavailable` pending, never a full scan. |
+
+The legacy scan hint is the production reservation identity index
+`{session_id:1, apn:1, grant_cc_request_type:1, grant_cc_request_number:1}`
+(unique in deployment).  Outcome reads use `_id:1`.  Exhausted/no-progress
+returns pending and keeps the token; it does not infer absence or retire anything.
+Only a fully proven exact owner is retired, and the original closing CAS and
+conditional admission removal remain the only closure/permission gates.
+
+The proof's renewal target check now queries immutable target facts (`_id`,
+session/imsi/apn/service, grant type/number, source id and reserved/granted/
+carried/source-used fields) rather than mutable `renew_operation_id` linkage,
+which later renewals legitimately overwrite.  Source protocol-5 / operation /
+fingerprint, completed outcome, single Usage, receipt/fence/archive and owning
+canonical admission key remain mandatory and fail closed on contradiction.
+
+Compatibility: new locator metadata is additive; older readers ignore it and
+old opaque tokens remain writable.  No production schema migration, history
+rewrite or TTL/sweep was added.  A new candidate cannot hand a residual token to
+an old binary (old binary still returns stored Update 200 and Release 503).

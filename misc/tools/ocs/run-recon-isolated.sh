@@ -761,6 +761,18 @@ if [ -n "${OCS_TEST_USAGE_SCHEMA:-}" ]; then
     echo "usage schema: $OCS_TEST_USAGE_SCHEMA"
 fi
 
+# Mirror the production reservation identity index (created by
+# ocs-seed-subscriber.js). Legacy completed-renewual discovery relies on this
+# unique index for its bounded scan; suites that exercise that path opt in.
+if [ "${OCS_TEST_RESERVATION_INDEX:-}" = "deploy" ]; then
+    mongosh "$URI" --quiet --eval "
+        db.ocs_reservations.createIndex(
+            {session_id:1, apn:1, grant_cc_request_type:1,
+             grant_cc_request_number:1}, {unique:true});
+    " >/dev/null || { echo "ABORT: cannot create the reservation identity index" >&2; exit 3; }
+    echo "reservation index: deploy"
+fi
+
 # ── private OCS daemon ───────────────────────────────────────────────
 # A test-only failpoint is armed inside the daemon only when the test asks for
 # one; the marker path is fixed to this run's private directory so the test and
