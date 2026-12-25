@@ -2635,3 +2635,56 @@ with no 503 retry, while baseline 3af8d0c returns 503 and leaves token/funds
 unchanged.  The legacy real case starts from a 3af8d0c crash-produced opaque
 token (no locator), old OCS replay keeps the canonical token, and the candidate
 finds it through bounded indexed discovery before the original close CAS.
+
+---
+
+## 31. Legacy admission cursor ownership, bounds and re-entry tests (2026-12-25)
+
+These are local isolated qualification suites layered on §30; they do not
+change the Fast 24 / Full 51 registry denominator.  All legacy suites seed the
+deployed unique reservation index (`OCS_TEST_RESERVATION_INDEX=deploy` inside
+the disposable database).  Progress schema, token scope and budget semantics are
+in architecture §21.  C01–C09 evidence layers:
+
+| Script / cases | Layer | What is proven |
+|---|---|---|
+| `test-nchf-legacy-cursor-reentry.sh` (`baseline-c91-ab-releasefail`, `candidate-ab-releasefail`, `candidate-ab-prooffail`, `late-evidence-exhausted`, `scope-token-change`, `progress-write-before-query-fail`, `progress-write-after-query-fail`) | isolated real OCS + CHF HTTP/2 + disposable Mongo with existing fault seams and controlled DB temporary failures | C01 frozen c91c953 baseline with real legacy A(seq1)+B(seq190) advances unscoped cursor to 128/190, retires only B and leaves A stuck at 503; candidate resumes v1 conservatively and finishes 204 without Update replay. C02/C05 candidate persists v2 per-token progress/hint across admission-release or proof failure and cold OCS restart, retiring A+B exactly once; late evidence rechecks exhausted cursor within budget; token-set change preserves A budget and blocks on legal new C; pre-query progress write failure yields no reservation scan; post-query write failure keeps durable pre-query budget charge and converges after repair. |
+| `test-nchf-legacy-cursor-cap.sh` (`cap4095`, `cap4096`, `cap4097`, `exhausted65`, `dual190-budget`, `edge63`, `edge64`, `edge65`, `edge127`, `edge128`, `edge129`) | real Mongo profile + production `ocs-recon-harness completed-renew-recover` | C06 strict page/request/cap boundaries: ≤64 rows/page, shared ≤128 rows/request, per-token ≤4096 reserved rows; cap4097 never reads row 4097; cap-reached and exhausted requests issue zero next-page/probe queries and keep token/ledger; 63/64/65/127/128/129 edge results and dual-token shared request budget. |
+| `test-nchf-legacy-cursor-release-first.sh` (`l05-control`, `l05-dual190-fault-1..3`) | real frozen `smfd`/`upfd`/`quota-fixture` + old OCS replay/producer + candidate, isolated netns/DB | C07 N190 real session with two genuinely old-format opaque residual tokens A(seq1)/B(seq190) produced by legacy after-archive crash + old OCS Update replay. SMF sends real Release (no completed Update replay) with finite same-identity retry; fault cases inject one `completed-renew-before-admission-release` failure; control and 3 independent recovery runs must reach 204 with positive real UPF tail, two proof-verified/retired tokens, conserved ledger and cleaned progress. |
+| Existing `test-nchf-long-session-discovery.sh`, `test-nchf-completed-renew-recovery.sh`, `test-nchf-completed-renew-proof.sh`, `test-nchf-long-session-release-first.sh` | isolated API/DB/real SMF | C08/C09 regression: locator 1/65/128/190 direct `_id` point read and no-token fast path, legacy 65/128 latest/oldest/mid, over-budget 190, bad-proof/index-missing/write-fail negatives, normal Nchf HOLD/FUI/late 503/410/204, proof matrix and other-token preservation unchanged. |
+
+Commands (isolated artifacts only; `./compile-isolated.sh` first):
+
+```bash
+misc/tools/ocs/test-nchf-legacy-cursor-reentry.sh
+OCS_TEST_CAP_CASES='cap4095 cap4096 cap4097 exhausted65 dual190-budget edge63 edge64 edge65 edge127 edge128 edge129' \
+    misc/tools/ocs/test-nchf-legacy-cursor-cap.sh
+OCS_LONG_RF_CASES='l05-control l05-dual190-fault-1 l05-dual190-fault-2 l05-dual190-fault-3' \
+    misc/tools/ocs/test-nchf-legacy-cursor-release-first.sh
+misc/tools/ocs/test-nchf-long-session-discovery.sh
+misc/tools/ocs/test-nchf-completed-renew-recovery.sh
+misc/tools/ocs/test-nchf-completed-renew-proof.sh
+```
+
+The real `l05` script uses the frozen Core binaries and the preserved old OCS
+(`TC_OCS_OLD_BIN`, default `install/bin/ocsd`) plus the legacy producer
+(`TC_OCS_LONG_BASELINE_BIN`, default `/tmp/xcloud-ocs-long-baseline/...`).
+It pauses the fixture with the gate hold barrier across each isolated OCS
+restart, gates traffic start through the fixture's ready/go handshake, and
+drives the UL sender one packet per gate window (12 ms spacing, 5 ULs per
+Update); after each five-UL burst the gate keeps the sender stopped until the
+SMF journal records the expected Update sequence as durable PFCP-applied state
+5, so a slow fsync or host scheduling delay cannot overrun the SMF grant and
+drop ULs.  After Update N-1 the gate holds in `pre_final` until the phase-2
+crash barrier resumes it for the final burst and tail.
+This keeps all 190 real Updates comfortably inside the 30 s legacy
+orphan-admission grace while preserving real SMF-generated Update/Release and
+real UPF tail usage.  These are test-harness pacing controls, not production
+retry/timeout changes.  On a heavily shared host the four cases were run
+under `chrt -f 20` so the pacing gate was not preempted; this is optional
+scheduling of the test processes, not a product or suite requirement.
+`completed-renew-before-proof` (fail, one-shot) is refused outside
+install-isolated + disposable loopback configuration, like the existing
+completed-renew seams.  Evidence is local only: Full CI 51 is NOT_RUN for this
+candidate until an authorized exact-SHA run; hosted CI cannot be inferred from
+local passes.

@@ -9497,7 +9497,11 @@ static void gy_completed_renew_apply_outcome(const bson_t *doc,
             if (strcmp(tokens[k], admit) != 0)
                 continue;
             if (cands[k].have_candidate) {
-                cands[k].ambiguous = 1;
+                /* Re-reading the same outcome from a later token's page or
+                 * a controlled recheck is idempotent; only a different exact
+                 * request identity for one token is ambiguous. */
+                if (strcmp(cands[k].request_id, o.request_id) != 0)
+                    cands[k].ambiguous = 1;
                 continue;
             }
             cands[k].have_candidate = 1;
@@ -9525,22 +9529,82 @@ static void gy_completed_renew_apply_outcome(const bson_t *doc,
     }
 }
 
-/*
- * Durable cursor for the legacy (no owner locator) discovery path.  It is
- * additive session metadata so older readers ignore it.  The cursor only
- * orders future discovery reads; it is never ownership proof or retirement
- * permission.
- */
+/* Durable per-legacy-token discovery progress (schema v2).  The map key is
+ * the exact canonical admission token, so token-set changes neither reset an
+ * old owner's cumulative budget nor let a new owner inherit an old cursor.
+ * A pending_request_id is a discovered exact owner identity: later calls
+ * re-read that outcome by _id even if a release/proof seam fails. */
+#define GY_COMPLETED_RENEW_PROGRESS_VERSION 2
+#define GY_COMPLETED_RENEW_LEGACY_RECHECKS 1
+
+typedef struct gy_completed_renew_progress_s {
+    int valid;
+    int64_t after_number;
+    int64_t scanned_total;
+    int64_t returned_total;
+    int exhausted;
+    int rechecks;
+    char pending_request_id[OCS_GY_OUTCOME_ID_LEN];
+} gy_completed_renew_progress_t;
+
+static int gy_completed_renew_read_outcome_id(const char *imsi,
+        const char *session_id, const char *apn, const char *request_id,
+        int token_count, char tokens[][25],
+        gy_completed_renew_candidate_t *cands, int legacy_only)
+{
+    bson_t *query = NULL;
+    bson_t *opts = NULL;
+    mongoc_cursor_t *oc = NULL;
+    const bson_t *odoc = NULL;
+    bson_error_t error;
+    int out_n = 0;
+
+    if (!gy_hex_string_valid(request_id, 64))
+        return -1;
+    query = BCON_NEW(
+            "_id", BCON_UTF8(request_id),
+            "session_id", BCON_UTF8(session_id),
+            "imsi", BCON_UTF8(imsi),
+            "apn", BCON_UTF8(apn));
+    opts = BCON_NEW("limit", BCON_INT64(2));
+    oc = mongoc_collection_find_with_opts(
+            (mongoc_collection_t *)db_state.collection.outcome,
+            query, opts, NULL);
+    while (mongoc_cursor_next(oc, &odoc)) {
+        out_n++;
+        if (out_n == 1)
+            gy_completed_renew_apply_outcome(odoc, imsi, session_id,
+                    apn, token_count, tokens, cands, legacy_only);
+    }
+    if (mongoc_cursor_error(oc, &error)) {
+        mongoc_cursor_destroy(oc);
+        bson_destroy(query);
+        bson_destroy(opts);
+        return -1;
+    }
+    mongoc_cursor_destroy(oc);
+    bson_destroy(query);
+    bson_destroy(opts);
+    return out_n;
+}
+
 static int gy_persist_completed_renew_progress_locked(const char *session_id,
-        const char *anchor_token, int64_t after_number, int64_t scanned_total,
-        int exhausted, const char *timestamp)
+        const char *anchor_token, int progress_mode, int64_t expected_rev,
+        int token_count, char tokens[][25],
+        const gy_completed_renew_candidate_t *cands,
+        const gy_completed_renew_progress_t *prog,
+        int64_t *rev_io, const char *timestamp)
 {
     ocs_context_t *ctx = ocs_self();
     bson_t *query = NULL;
     bson_t *update = NULL;
+    bson_t pdoc;
+    bson_t setdoc;
     bson_error_t error;
     char admit_path[96];
+    int64_t new_rev;
     int matched;
+    int i;
 
     if (!session_id || !anchor_token || !gy_hex_string_valid(anchor_token, 24))
         return OCS_DB_SETTLE_CONFLICT;
@@ -9549,22 +9613,68 @@ static int gy_persist_completed_renew_progress_locked(const char *session_id,
             "session_id", BCON_UTF8(session_id),
             "state", BCON_UTF8("active"),
             admit_path, "{", "$exists", BCON_BOOL(true), "}");
-    update = BCON_NEW(
-            "$set", "{",
-                "renew_discovery", "{",
-                    "after_number", BCON_INT64(after_number),
-                    "scanned_total", BCON_INT64(scanned_total),
-                    "exhausted", BCON_BOOL(exhausted ? true : false),
-                    "updated_at", BCON_UTF8(timestamp),
-                "}",
-                "updated_at", BCON_UTF8(timestamp),
-            "}");
+    if (progress_mode == 2) {
+        BSON_APPEND_INT32(query, "renew_discovery.v",
+                GY_COMPLETED_RENEW_PROGRESS_VERSION);
+        BSON_APPEND_INT64(query, "renew_discovery.rev", expected_rev);
+    } else if (progress_mode == 1) {
+        /* Legacy v1 has no top-level v; require the old doc still
+         * present and unconverted so we never overwrite a v2 write. */
+        BSON_APPEND_DOCUMENT_BEGIN(query, "renew_discovery.v", &setdoc);
+        BSON_APPEND_BOOL(&setdoc, "$exists", false);
+        bson_append_document_end(query, &setdoc);
+        BSON_APPEND_DOCUMENT_BEGIN(query, "renew_discovery", &setdoc);
+        BSON_APPEND_BOOL(&setdoc, "$exists", true);
+        bson_append_document_end(query, &setdoc);
+    } else {
+        BSON_APPEND_DOCUMENT_BEGIN(query, "renew_discovery", &setdoc);
+        BSON_APPEND_BOOL(&setdoc, "$exists", false);
+        bson_append_document_end(query, &setdoc);
+    }
+
+    bson_init(&pdoc);
+    BSON_APPEND_INT32(&pdoc, "v", GY_COMPLETED_RENEW_PROGRESS_VERSION);
+    new_rev = progress_mode == 2 ? expected_rev + 1 : 1;
+    if (progress_mode == 2 && new_rev <= 0)
+        new_rev = 1;
+    BSON_APPEND_INT64(&pdoc, "rev", new_rev);
+    BSON_APPEND_DOCUMENT_BEGIN(&pdoc, "legacy", &setdoc);
+    for (i = 0; i < token_count; i++) {
+        bson_t tdoc;
+
+        if (cands[i].has_locator || cands[i].locator_bad)
+            continue;
+        BSON_APPEND_DOCUMENT_BEGIN(&setdoc, tokens[i], &tdoc);
+        BSON_APPEND_INT64(&tdoc, "after_number",
+                prog[i].after_number);
+        BSON_APPEND_INT64(&tdoc, "scanned_total",
+                prog[i].scanned_total);
+        BSON_APPEND_INT64(&tdoc, "returned_total",
+                prog[i].returned_total);
+        BSON_APPEND_BOOL(&tdoc, "exhausted",
+                prog[i].exhausted ? true : false);
+        BSON_APPEND_INT64(&tdoc, "rechecks", prog[i].rechecks);
+        if (prog[i].pending_request_id[0])
+            BSON_APPEND_UTF8(&tdoc, "pending_request_id",
+                    prog[i].pending_request_id);
+        bson_append_document_end(&setdoc, &tdoc);
+    }
+    bson_append_document_end(&pdoc, &setdoc);
+    BSON_APPEND_UTF8(&pdoc, "updated_at", timestamp);
+
+    update = bson_new();
+    bson_append_document_begin(update, "$set", -1, &setdoc);
+    BSON_APPEND_DOCUMENT(&setdoc, "renew_discovery", &pdoc);
+    BSON_APPEND_UTF8(&setdoc, "updated_at", timestamp);
+    bson_append_document_end(update, &setdoc);
+    bson_destroy(&pdoc);
+
     (void)ctx;
     matched = ocs_db_update_one_count(
             (mongoc_collection_t *)db_state.collection.session,
             query, update, &error);
     if (matched < 0) {
-        ogs_error("[ocs] completed renew discovery progress write failed: "
+        ogs_error("[ocs] completed renew progress write failed: "
                 "session=%s error=%s", session_id, error.message);
         bson_destroy(query);
         bson_destroy(update);
@@ -9574,6 +9684,8 @@ static int gy_persist_completed_renew_progress_locked(const char *session_id,
     bson_destroy(update);
     if (matched != 1)
         return OCS_DB_SETTLE_CONFLICT;
+    if (rev_io)
+        *rev_io = new_rev;
     return OGS_OK;
 }
 
@@ -9594,6 +9706,7 @@ int ocs_db_recover_completed_renew_admissions(
     char s_apn[101] = "";
     char tokens[GY_COMPLETED_RENEW_MAX_TOKENS][25];
     gy_completed_renew_candidate_t cands[GY_COMPLETED_RENEW_MAX_TOKENS];
+    gy_completed_renew_progress_t prog[GY_COMPLETED_RENEW_MAX_TOKENS];
     char verified[GY_COMPLETED_RENEW_MAX_TOKENS][25];
     int verified_n = 0;
     int token_count = 0;
@@ -9606,16 +9719,16 @@ int ocs_db_recover_completed_renew_admissions(
     int legacy_count = 0;
     int legacy_progress_present = 0;
     int legacy_progress_bad = 0;
-    int64_t legacy_progress_after = 0;
-    int64_t legacy_progress_total = 0;
-    int legacy_progress_exhausted = 0;
+    int legacy_progress_mode = 0; /* 0 absent, 1 old v1, 2 v2 */
+    int64_t legacy_progress_rev = 0;
     int64_t legacy_after = 0;
-    int legacy_total = 0;
-    int legacy_rows = 0;
+    int64_t legacy_total = 0;
     int legacy_exhausted = 0;
     int legacy_budget_hit = 0;
     int legacy_scan_cap = 0;
+    int legacy_recheck_stalled = 0;
     int legacy_failed = 0;
+    int legacy_progress_failed = 0;
     const char *legacy_fail_reason = NULL;
     char timestamp[32];
     int i;
@@ -9629,6 +9742,9 @@ int ocs_db_recover_completed_renew_admissions(
 
     memset(tokens, 0, sizeof(tokens));
     memset(cands, 0, sizeof(cands));
+    memset(prog, 0, sizeof(prog));
+    for (i = 0; i < GY_COMPLETED_RENEW_MAX_TOKENS; i++)
+        prog[i].valid = 1;
     memset(verified, 0, sizeof(verified));
     get_iso8601(timestamp, sizeof(timestamp));
 
@@ -9702,42 +9818,182 @@ int ocs_db_recover_completed_renew_admissions(
                 uint32_t plen = 0;
                 bson_t pdoc;
                 bson_iter_t piter;
-                int have_after = 0, have_total = 0, have_exh = 0;
-
                 legacy_progress_present = 1;
                 bson_iter_document(&iter, &plen, &pbuf);
                 bson_init_static(&pdoc, pbuf, plen);
-                if (bson_iter_init_find(&piter, &pdoc,
-                            "after_number") &&
-                        BSON_ITER_HOLDS_NUMBER(&piter)) {
-                    int64_t v = bson_iter_as_int64(&piter);
+                if (bson_iter_init_find(&piter, &pdoc, "v")) {
+                    if (BSON_ITER_HOLDS_NUMBER(&piter) &&
+                            bson_iter_as_int64(&piter) ==
+                                GY_COMPLETED_RENEW_PROGRESS_VERSION) {
+                        int v2ok = 1;
+                        int64_t rev = -1;
 
-                    if (v >= 0 && v <= UINT32_MAX) {
-                        legacy_progress_after = v;
-                        have_after = 1;
-                    }
-                }
-                if (bson_iter_init_find(&piter, &pdoc,
-                            "scanned_total") &&
-                        BSON_ITER_HOLDS_NUMBER(&piter)) {
-                    int64_t v = bson_iter_as_int64(&piter);
+                        if (bson_iter_init_find(&piter, &pdoc, "rev") &&
+                                BSON_ITER_HOLDS_NUMBER(&piter) &&
+                                (rev = bson_iter_as_int64(&piter)) >= 0) {
+                            /* rev is valid */
+                        } else {
+                            v2ok = 0;
+                        }
+                        if (v2ok &&
+                                bson_iter_init_find(&piter, &pdoc,
+                                    "legacy") &&
+                                BSON_ITER_HOLDS_DOCUMENT(&piter)) {
+                            bson_iter_t liter;
 
-                    if (v >= 0 &&
-                            v <= (int64_t)GY_COMPLETED_RENEW_LEGACY_CAP +
-                                GY_COMPLETED_RENEW_LEGACY_PAGE) {
-                        legacy_progress_total = v;
-                        have_total = 1;
+                            bson_iter_recurse(&piter, &liter);
+                            while (bson_iter_next(&liter)) {
+                                const char *key = bson_iter_key(&liter);
+                                int idx = -1;
+                                bson_iter_t titer;
+                                bson_t tdoc;
+                                const uint8_t *tb = NULL;
+                                uint32_t tl = 0;
+                                gy_completed_renew_progress_t np;
+
+                                for (i = 0; i < token_count; i++) {
+                                    if (strcmp(tokens[i], key) == 0) {
+                                        idx = i;
+                                        break;
+                                    }
+                                }
+                                if (idx < 0)
+                                    continue;
+                                if (!BSON_ITER_HOLDS_DOCUMENT(&liter)) {
+                                    v2ok = 0;
+                                    break;
+                                }
+                                bson_iter_document(&liter, &tl, &tb);
+                                bson_init_static(&tdoc, tb, tl);
+                                memset(&np, 0, sizeof(np));
+                                np.valid = 1;
+                                if (bson_iter_init_find(&titer, &tdoc,
+                                            "after_number") &&
+                                        BSON_ITER_HOLDS_NUMBER(&titer)) {
+                                    np.after_number =
+                                            bson_iter_as_int64(&titer);
+                                } else v2ok = 0;
+                                if (bson_iter_init_find(&titer, &tdoc,
+                                            "scanned_total") &&
+                                        BSON_ITER_HOLDS_NUMBER(&titer)) {
+                                    np.scanned_total =
+                                            bson_iter_as_int64(&titer);
+                                } else v2ok = 0;
+                                if (bson_iter_init_find(&titer, &tdoc,
+                                            "returned_total")) {
+                                    if (BSON_ITER_HOLDS_NUMBER(&titer))
+                                        np.returned_total =
+                                            bson_iter_as_int64(&titer);
+                                    else
+                                        v2ok = 0;
+                                }
+                                if (bson_iter_init_find(&titer, &tdoc,
+                                            "exhausted") &&
+                                        BSON_ITER_HOLDS_BOOL(&titer)) {
+                                    np.exhausted =
+                                        bson_iter_bool(&titer) ? 1 : 0;
+                                } else v2ok = 0;
+                                if (bson_iter_init_find(&titer, &tdoc,
+                                            "rechecks") &&
+                                        BSON_ITER_HOLDS_NUMBER(&titer)) {
+                                    int64_t rv = bson_iter_as_int64(&titer);
+                                    if (rv >= 0 && rv <=
+                                            GY_COMPLETED_RENEW_LEGACY_RECHECKS)
+                                        np.rechecks = (int)rv;
+                                    else
+                                        v2ok = 0;
+                                } else v2ok = 0;
+                                if (bson_iter_init_find(&titer, &tdoc,
+                                            "pending_request_id")) {
+                                    if (BSON_ITER_HOLDS_UTF8(&titer)) {
+                                        const char *rid = bson_iter_utf8(
+                                                &titer, NULL);
+                                        if (rid[0] &&
+                                                !gy_hex_string_valid(rid, 64))
+                                            v2ok = 0;
+                                        else
+                                            ogs_cpystrn(np.pending_request_id,
+                                                    rid,
+                                                    sizeof(np.pending_request_id));
+                                    } else v2ok = 0;
+                                }
+                                if (np.after_number < 0 || np.after_number >
+                                        (int64_t)UINT32_MAX ||
+                                        np.scanned_total < 0 ||
+                                        np.scanned_total > (int64_t)
+                                            GY_COMPLETED_RENEW_LEGACY_CAP ||
+                                        np.returned_total < 0 ||
+                                        np.returned_total > (int64_t)
+                                            GY_COMPLETED_RENEW_LEGACY_CAP)
+                                    v2ok = 0;
+                                bson_destroy(&tdoc);
+                                if (!v2ok)
+                                    break;
+                                prog[idx] = np;
+                            }
+                            if (v2ok) {
+                                legacy_progress_mode = 2;
+                                legacy_progress_rev = rev;
+                            } else {
+                                legacy_progress_bad = 1;
+                            }
+                        } else {
+                            legacy_progress_bad = 1;
+                        }
+                    } else {
+                        legacy_progress_bad = 1;
                     }
-                }
-                if (bson_iter_init_find(&piter, &pdoc, "exhausted") &&
-                        BSON_ITER_HOLDS_BOOL(&piter)) {
-                    legacy_progress_exhausted =
-                            bson_iter_bool(&piter) ? 1 : 0;
-                    have_exh = 1;
+                } else {
+                    int have_after = 0, have_total = 0, have_exh = 0;
+                    int64_t old_after = 0, old_total = 0;
+
+                    if (bson_iter_init_find(&piter, &pdoc,
+                                "after_number") &&
+                            BSON_ITER_HOLDS_NUMBER(&piter)) {
+                        old_after = bson_iter_as_int64(&piter);
+                        if (old_after >= 0 &&
+                                old_after <= (int64_t)UINT32_MAX)
+                            have_after = 1;
+                    }
+                    if (bson_iter_init_find(&piter, &pdoc,
+                                "scanned_total") &&
+                            BSON_ITER_HOLDS_NUMBER(&piter)) {
+                        old_total = bson_iter_as_int64(&piter);
+                        if (old_total >= 0 && old_total <= (int64_t)
+                                GY_COMPLETED_RENEW_LEGACY_CAP +
+                                GY_COMPLETED_RENEW_LEGACY_PAGE)
+                            have_total = 1;
+                    }
+                    if (bson_iter_init_find(&piter, &pdoc, "exhausted") &&
+                            BSON_ITER_HOLDS_BOOL(&piter)) {
+                        have_exh = 1;
+                    }
+                    if (!have_after || !have_total || !have_exh) {
+                        legacy_progress_bad = 1;
+                    } else {
+                        /* Conservative v1 compatibility: do not trust its
+                         * unscoped after cursor, and charge its already spent
+                         * budget against every current legacy token.  Resume
+                         * from row zero within the remaining v2 cap. */
+                        int64_t charge = old_total;
+                        if (charge > GY_COMPLETED_RENEW_LEGACY_CAP)
+                            charge = GY_COMPLETED_RENEW_LEGACY_CAP;
+                        legacy_progress_mode = 1;
+                        for (i = 0; i < token_count; i++) {
+                            if (cands[i].has_locator ||
+                                    cands[i].locator_bad)
+                                continue;
+                            memset(&prog[i], 0, sizeof(prog[i]));
+                            prog[i].valid = 1;
+                            prog[i].after_number = 0;
+                            prog[i].scanned_total = charge;
+                            prog[i].returned_total = charge;
+                            prog[i].exhausted = 0;
+                            prog[i].rechecks = 0;
+                        }
+                    }
                 }
                 bson_destroy(&pdoc);
-                if (!have_after || !have_total || !have_exh)
-                    legacy_progress_bad = 1;
             } else {
                 legacy_progress_bad = 1;
             }
@@ -9880,287 +10136,362 @@ int ocs_db_recover_completed_renew_admissions(
         }
 
         /*
-         * Legacy tokens (at/instance only) scan the session's UPDATE target
-         * reservations through the deployed unique index, in grant-number
-         * order, with a bounded row budget and a durable session cursor.
+         * Legacy tokens (at/instance only) own independent bounded cursors,
+         * keyed by the exact canonical admission token.  Discovered exact
+         * owners are persisted as pending_request_id hints before proof or
+         * release so a subsequent retry never skips an unretired row.  A
+         * request shares 128 reserved row reads across all legacy tokens;
+         * each token has a cumulative cap of 4096 reserved reads.
          */
         if (legacy_count > 0) {
-            int remaining = 0;
+            int request_reserved = 0;
+            int request_returned = 0;
+            int request_pages = 0;
+            int token_i;
 
-            for (i = 0; i < token_count; i++) {
-                if (!cands[i].has_locator && !cands[i].locator_bad &&
-                        !cands[i].have_candidate)
-                    remaining++;
-            }
             if (legacy_progress_bad) {
                 legacy_failed = 1;
                 legacy_fail_reason = "state-conflict";
-            } else {
-                legacy_after = legacy_progress_present ?
-                        legacy_progress_after : 0;
-                legacy_total = legacy_progress_present ?
-                        (int)legacy_progress_total : 0;
-                legacy_exhausted = legacy_progress_present ?
-                        legacy_progress_exhausted : 0;
-                if (legacy_exhausted) {
-                    int probe_n = 0;
-
-                    query = BCON_NEW(
-                            "session_id", BCON_UTF8(session_id),
-                            "apn", BCON_UTF8(apn),
-                            "grant_cc_request_type", BCON_UTF8("UPDATE"),
-                            "grant_cc_request_number", "{", "$gt",
-                                BCON_INT64(legacy_after), "}",
-                            "imsi", BCON_UTF8(imsi));
-                    opts = BCON_NEW(
-                            "sort", "{", "grant_cc_request_number",
-                                BCON_INT32(1), "}",
-                            "limit", BCON_INT64(1),
-                            "hint", "{",
-                                "session_id", BCON_INT32(1),
-                                "apn", BCON_INT32(1),
-                                "grant_cc_request_type", BCON_INT32(1),
-                                "grant_cc_request_number", BCON_INT32(1),
-                            "}");
-                    cursor = mongoc_collection_find_with_opts(
-                            (mongoc_collection_t *)
-                                db_state.collection.reservation,
-                            query, opts, NULL);
-                    while (mongoc_cursor_next(cursor, &doc))
-                        probe_n++;
-                    if (mongoc_cursor_error(cursor, &error)) {
-                        legacy_failed = 1;
-                        legacy_fail_reason = "index-unavailable";
-                        ogs_warn("[ocs] completed renew recovery: legacy-"
-                                "discovery-pending reason=index-unavailable "
-                                "session=%s error=%s", session_id,
-                                error.message);
-                    } else if (probe_n > 0) {
-                        legacy_exhausted = 0;
+            }
+            if (!legacy_failed) {
+                /* First recheck already discovered exact hints; a point read
+                 * is charge-free but bounded by the token count. */
+                for (token_i = 0; token_i < token_count; token_i++) {
+                    if (cands[token_i].has_locator ||
+                            cands[token_i].locator_bad ||
+                            !prog[token_i].pending_request_id[0])
+                        continue;
+                    {
+                        int on = gy_completed_renew_read_outcome_id(
+                                imsi, session_id, apn,
+                                prog[token_i].pending_request_id,
+                                token_count, tokens, cands, 1);
+                        if (on < 0) {
+                            legacy_failed = 1;
+                            legacy_fail_reason = "db-outcome-uncertain";
+                            break;
+                        }
                     }
-                    mongoc_cursor_destroy(cursor);
-                    cursor = NULL;
-                    bson_destroy(query);
-                    query = NULL;
-                    bson_destroy(opts);
-                    opts = NULL;
                 }
-                while (!legacy_failed && remaining > 0 &&
-                        legacy_rows < GY_COMPLETED_RENEW_LEGACY_BUDGET &&
-                        !legacy_exhausted) {
-                    int page_n = 0;
+            }
+            if (!legacy_failed) {
+                for (token_i = 0;
+                        token_i < token_count && !legacy_failed;
+                        token_i++) {
+                    if (cands[token_i].has_locator ||
+                            cands[token_i].locator_bad ||
+                            cands[token_i].have_candidate ||
+                            prog[token_i].pending_request_id[0])
+                        continue;
 
-                    query = BCON_NEW(
-                            "session_id", BCON_UTF8(session_id),
-                            "apn", BCON_UTF8(apn),
-                            "grant_cc_request_type", BCON_UTF8("UPDATE"),
-                            "grant_cc_request_number", "{", "$gt",
-                                BCON_INT64(legacy_after), "}",
-                            "imsi", BCON_UTF8(imsi));
-                    opts = BCON_NEW(
-                            "sort", "{", "grant_cc_request_number",
-                                BCON_INT32(1), "}",
-                            "limit", BCON_INT64(
-                                GY_COMPLETED_RENEW_LEGACY_PAGE),
-                            "hint", "{",
-                                "session_id", BCON_INT32(1),
-                                "apn", BCON_INT32(1),
-                                "grant_cc_request_type", BCON_INT32(1),
-                                "grant_cc_request_number", BCON_INT32(1),
-                            "}");
-                    cursor = mongoc_collection_find_with_opts(
-                            (mongoc_collection_t *)
-                                db_state.collection.reservation,
-                            query, opts, NULL);
-                    while (mongoc_cursor_next(cursor, &doc)) {
-                        int64_t num = gy_int(doc,
-                                "grant_cc_request_number", -1);
-                        int row_valid = 1;
-                        char r_imsi[32] = "", r_session[256] = "";
-                        char r_apn[101] = "";
-
-                        page_n++;
-                        legacy_rows++;
-                        legacy_total++;
-                        if (num < 1 || num > UINT32_MAX)
-                            row_valid = 0;
-                        if (num > legacy_after)
-                            legacy_after = num;
-                        gy_str(doc, "imsi", r_imsi, sizeof(r_imsi));
-                        gy_str(doc, "session_id", r_session,
-                                sizeof(r_session));
-                        gy_str(doc, "apn", r_apn, sizeof(r_apn));
-                        if (strcmp(r_imsi, imsi) != 0 ||
-                                strcmp(r_session, session_id) != 0 ||
-                                strcmp(r_apn, apn) != 0)
-                            row_valid = 0;
-                        if (!row_valid)
+                    if (prog[token_i].exhausted) {
+                        if (prog[token_i].rechecks <
+                                GY_COMPLETED_RENEW_LEGACY_RECHECKS &&
+                                prog[token_i].scanned_total <
+                                GY_COMPLETED_RENEW_LEGACY_CAP) {
+                            /* One controlled recheck pass from row zero for
+                             * late-arriving evidence behind an exhausted
+                             * cursor.  The cumulative scan budget is not
+                             * reset: the recheck charges the same token. */
+                            prog[token_i].after_number = 0;
+                            prog[token_i].exhausted = 0;
+                            prog[token_i].rechecks++;
+                        } else {
+                            if (prog[token_i].scanned_total >=
+                                    GY_COMPLETED_RENEW_LEGACY_CAP)
+                                legacy_scan_cap = 1;
+                            else
+                                legacy_recheck_stalled = 1;
                             continue;
-                        /*
-                         * The reservation row is only the bounded index
-                         * cursor for the CC-Request-Number.  Later
-                         * renewals overwrite renewal linkage fields on an
-                         * intermediate target row, so ownership is always
-                         * verified from the exact, deterministic outcome
-                         * document (_id = request identity) rather than
-                         * from mutable reservation metadata.
-                         */
-                        {
-                            char reqid[OCS_GY_OUTCOME_ID_LEN];
-                            int out_n = 0;
+                        }
+                    }
+                    if (prog[token_i].scanned_total >=
+                            GY_COMPLETED_RENEW_LEGACY_CAP) {
+                        legacy_scan_cap = 1;
+                        continue;
+                    }
 
-                            if (ocs_gy_request_id(imsi, session_id,
-                                        2, (uint32_t)num, reqid) != 0)
+                    while (!legacy_failed &&
+                            request_reserved <
+                                GY_COMPLETED_RENEW_LEGACY_BUDGET &&
+                            !prog[token_i].exhausted &&
+                            !cands[token_i].have_candidate) {
+                        int64_t allowed_i;
+                        int allowed;
+                        int page_n = 0;
+                        int64_t max_num;
+                        int j;
+
+                        allowed_i = GY_COMPLETED_RENEW_LEGACY_PAGE;
+                        if (GY_COMPLETED_RENEW_LEGACY_BUDGET -
+                                request_reserved < allowed_i)
+                            allowed_i = GY_COMPLETED_RENEW_LEGACY_BUDGET -
+                                request_reserved;
+                        if (GY_COMPLETED_RENEW_LEGACY_CAP -
+                                prog[token_i].scanned_total < allowed_i)
+                            allowed_i = GY_COMPLETED_RENEW_LEGACY_CAP -
+                                prog[token_i].scanned_total;
+                        if (allowed_i <= 0)
+                            break;
+                        allowed = (int)allowed_i;
+
+                        /* Charge the complete query limit durably before
+                         * issuing the page read.  A crash or lost response
+                         * can only consume more budget, never refund it. */
+                        prog[token_i].scanned_total += allowed;
+                        if (gy_persist_completed_renew_progress_locked(
+                                    session_id, tokens[token_i],
+                                    legacy_progress_mode,
+                                    legacy_progress_rev, token_count,
+                                    tokens, cands, prog,
+                                    &legacy_progress_rev,
+                                    timestamp) != OGS_OK) {
+                            legacy_failed = 1;
+                            legacy_progress_failed = 1;
+                            legacy_fail_reason = "progress-write-uncertain";
+                            break;
+                        }
+                        legacy_progress_mode = 2;
+
+                        max_num = prog[token_i].after_number;
+                        query = BCON_NEW(
+                                "session_id", BCON_UTF8(session_id),
+                                "apn", BCON_UTF8(apn),
+                                "grant_cc_request_type",
+                                    BCON_UTF8("UPDATE"),
+                                "grant_cc_request_number", "{", "$gt",
+                                    BCON_INT64(prog[token_i].after_number),
+                                    "}",
+                                "imsi", BCON_UTF8(imsi));
+                        opts = BCON_NEW(
+                                "sort", "{", "grant_cc_request_number",
+                                    BCON_INT32(1), "}",
+                                "limit", BCON_INT64(allowed),
+                                "hint", "{",
+                                    "session_id", BCON_INT32(1),
+                                    "apn", BCON_INT32(1),
+                                    "grant_cc_request_type", BCON_INT32(1),
+                                    "grant_cc_request_number", BCON_INT32(1),
+                                "}");
+                        cursor = mongoc_collection_find_with_opts(
+                                (mongoc_collection_t *)
+                                    db_state.collection.reservation,
+                                query, opts, NULL);
+                        while (mongoc_cursor_next(cursor, &doc)) {
+                            int64_t num = gy_int(doc,
+                                    "grant_cc_request_number", -1);
+                            int row_valid = 1;
+                            char r_imsi[32] = "";
+                            char r_session[256] = "";
+                            char r_apn[101] = "";
+
+                            page_n++;
+                            if (num >= 1 && num <= UINT32_MAX &&
+                                    num > max_num)
+                                max_num = num;
+                            if (num < 1 || num > UINT32_MAX)
+                                row_valid = 0;
+                            gy_str(doc, "imsi", r_imsi, sizeof(r_imsi));
+                            gy_str(doc, "session_id", r_session,
+                                    sizeof(r_session));
+                            gy_str(doc, "apn", r_apn, sizeof(r_apn));
+                            if (strcmp(r_imsi, imsi) != 0 ||
+                                    strcmp(r_session, session_id) != 0 ||
+                                    strcmp(r_apn, apn) != 0)
+                                row_valid = 0;
+                            if (!row_valid)
                                 continue;
-                            bson_destroy(query);
-                            bson_destroy(opts);
-                            query = BCON_NEW(
-                                    "_id", BCON_UTF8(reqid),
-                                    "session_id",
-                                        BCON_UTF8(session_id),
-                                    "imsi", BCON_UTF8(imsi),
-                                    "apn", BCON_UTF8(apn));
-                            opts = BCON_NEW("limit", BCON_INT64(1));
                             {
-                                mongoc_cursor_t *oc =
-                                    mongoc_collection_find_with_opts(
-                                        (mongoc_collection_t *)
-                                            db_state.collection.outcome,
-                                        query, opts, NULL);
-                                const bson_t *odoc = NULL;
+                                char reqid[OCS_GY_OUTCOME_ID_LEN];
+                                int on;
 
-                                while (mongoc_cursor_next(oc, &odoc)) {
-                                    out_n++;
-                                    if (out_n == 1)
-                                        gy_completed_renew_apply_outcome(
-                                            odoc, imsi, session_id,
-                                            apn, token_count,
-                                            tokens, cands, 1);
-                                }
-                                if (mongoc_cursor_error(oc, &error)) {
-                                    mongoc_cursor_destroy(oc);
+                                if (ocs_gy_request_id(imsi, session_id,
+                                            2, (uint32_t)num, reqid) != 0)
+                                    continue;
+                                on = gy_completed_renew_read_outcome_id(
+                                        imsi, session_id, apn, reqid,
+                                        token_count, tokens, cands, 1);
+                                if (on < 0) {
                                     legacy_failed = 1;
                                     legacy_fail_reason =
                                         "db-outcome-uncertain";
                                     ogs_error("[ocs] completed renew "
                                             "recovery: legacy outcome "
                                             "read failed session=%s "
-                                            "error=%s", session_id,
-                                            error.message);
+                                            "error=db-outcome-uncertain",
+                                            session_id);
                                     break;
                                 }
-                                mongoc_cursor_destroy(oc);
                             }
                         }
+                        if (mongoc_cursor_error(cursor, &error) &&
+                                !legacy_failed) {
+                            legacy_failed = 1;
+                            legacy_fail_reason = "index-unavailable";
+                            ogs_warn("[ocs] completed renew recovery: "
+                                    "legacy-discovery-pending "
+                                    "reason=index-unavailable session=%s "
+                                    "error=%s", session_id,
+                                    error.message);
+                        }
+                        mongoc_cursor_destroy(cursor);
+                        cursor = NULL;
+                        bson_destroy(query);
+                        query = NULL;
+                        bson_destroy(opts);
+                        opts = NULL;
+                        request_reserved += allowed;
+                        request_returned += page_n;
+                        request_pages++;
                         if (legacy_failed)
                             break;
-                    }
-                    if (mongoc_cursor_error(cursor, &error) &&
-                            !legacy_failed) {
-                        legacy_failed = 1;
-                        legacy_fail_reason = "index-unavailable";
-                        ogs_warn("[ocs] completed renew recovery: legacy-"
-                                "discovery-pending reason=index-unavailable "
-                                "session=%s error=%s", session_id,
-                                error.message);
-                    }
-                    mongoc_cursor_destroy(cursor);
-                    cursor = NULL;
-                    bson_destroy(query);
-                    query = NULL;
-                    bson_destroy(opts);
-                    opts = NULL;
-                    if (legacy_failed)
-                        break;
-                    remaining = 0;
-                    for (i = 0; i < token_count; i++) {
-                        if (!cands[i].has_locator &&
-                                !cands[i].locator_bad &&
-                                !cands[i].have_candidate)
-                            remaining++;
-                    }
-                    if (page_n < GY_COMPLETED_RENEW_LEGACY_PAGE &&
-                            remaining > 0) {
-                        legacy_exhausted = 1;
-                        break;
-                    }
-                    if (remaining == 0)
-                        break;
-                }
-                if (!legacy_failed) {
-                    if (remaining > 0 && !legacy_exhausted &&
-                            legacy_rows >=
-                                GY_COMPLETED_RENEW_LEGACY_BUDGET)
-                        legacy_budget_hit = 1;
-                    if (legacy_total > GY_COMPLETED_RENEW_LEGACY_CAP) {
-                        legacy_scan_cap = 1;
-                        legacy_exhausted = 1;
-                    }
-                    if (remaining > 0 &&
-                            (legacy_rows > 0 ||
-                             legacy_progress_exhausted !=
-                                legacy_exhausted)) {
-                        int anchor = -1;
 
-                        for (i = 0; i < token_count; i++) {
-                            if (!cands[i].has_locator &&
-                                    !cands[i].locator_bad &&
-                                    !cands[i].have_candidate) {
-                                anchor = i;
-                                break;
-                            }
+                        prog[token_i].returned_total += page_n;
+                        prog[token_i].after_number = max_num;
+                        if (page_n < allowed)
+                            prog[token_i].exhausted = 1;
+                        /* Persist every discovered owner hint together with
+                         * the advanced cursor before proof/retirement. */
+                        for (j = 0; j < token_count; j++) {
+                            if (cands[j].has_locator ||
+                                    cands[j].locator_bad)
+                                continue;
+                            if (cands[j].have_candidate &&
+                                    !prog[j].pending_request_id[0])
+                                ogs_cpystrn(prog[j].pending_request_id,
+                                        cands[j].request_id,
+                                        sizeof(prog[j].pending_request_id));
                         }
-                        if (anchor < 0)
-                            anchor = 0;
                         if (gy_persist_completed_renew_progress_locked(
-                                    session_id, tokens[anchor],
-                                    legacy_after, legacy_total,
-                                    legacy_exhausted, timestamp) != OGS_OK) {
+                                    session_id, tokens[token_i],
+                                    legacy_progress_mode,
+                                    legacy_progress_rev, token_count,
+                                    tokens, cands, prog,
+                                    &legacy_progress_rev,
+                                    timestamp) != OGS_OK) {
                             legacy_failed = 1;
-                            legacy_fail_reason =
-                                "progress-write-uncertain";
+                            legacy_progress_failed = 1;
+                            legacy_fail_reason = "progress-write-uncertain";
+                            break;
                         }
+                        if (allowed < GY_COMPLETED_RENEW_LEGACY_PAGE)
+                            break;
                     }
+                }
+            }
+
+            legacy_after = 0;
+            legacy_total = 0;
+            legacy_exhausted = 0;
+            {
+                int remaining = 0;
+                int cap_or_stall = 0;
+
+                for (i = 0; i < token_count; i++) {
+                    int has_more;
+
+                    if (cands[i].has_locator || cands[i].locator_bad)
+                        continue;
+                    if (prog[i].after_number > legacy_after)
+                        legacy_after = prog[i].after_number;
+                    legacy_total += prog[i].scanned_total;
+                    if (prog[i].scanned_total >=
+                            GY_COMPLETED_RENEW_LEGACY_CAP) {
+                        legacy_scan_cap = 1;
+                        cap_or_stall = 1;
+                    }
+                    if (prog[i].exhausted) {
+                        if (prog[i].rechecks >=
+                                GY_COMPLETED_RENEW_LEGACY_RECHECKS)
+                            legacy_recheck_stalled = 1;
+                        else
+                            legacy_exhausted = 1;
+                    }
+                    if (cands[i].have_candidate)
+                        continue;
+                    remaining++;
+                    has_more = prog[i].scanned_total <
+                            GY_COMPLETED_RENEW_LEGACY_CAP &&
+                        prog[i].pending_request_id[0] == 0 &&
+                        !prog[i].exhausted;
+                    if (has_more && !legacy_failed)
+                        legacy_budget_hit = 1;
+                    if (!has_more && !legacy_progress_failed) {
+                        /* no extra query is issued for terminal progress */
+                        cap_or_stall = 1;
+                    }
+                    (void)has_more;
+                }
+                if (remaining > 0 && legacy_progress_failed)
+                    legacy_budget_hit = 0;
+                if (remaining == 0)
+                    legacy_budget_hit = 0;
+                if (legacy_recheck_stalled)
+                    cap_or_stall = 1;
+                (void)cap_or_stall;
+                if (legacy_failed) {
+                    ogs_warn("[ocs] completed renew recovery: legacy-"
+                            "discovery-pending reason=%s session=%s "
+                            "after=%lld scanned=%lld",
+                            legacy_fail_reason ? legacy_fail_reason :
+                                "unknown", session_id,
+                            (long long)legacy_after,
+                            (long long)legacy_total);
+                } else {
                     ogs_info("[ocs] completed renew recovery: legacy-"
-                            "discovery session=%s after=%lld scanned=%d "
-                            "rows=%d exhausted=%d budget=%d cap=%d "
+                            "discovery session=%s after=%lld scanned=%lld "
+                            "rows=%d reserved=%d exhausted=%d budget=%d "
+                            "cap=%d rechecks-stalled=%d pages=%d "
                             "remaining=%d",
                             session_id, (long long)legacy_after,
-                            legacy_total, legacy_rows,
+                            (long long)legacy_total, request_returned,
+                            request_reserved,
                             legacy_exhausted ? 1 : 0,
                             legacy_budget_hit ? 1 : 0,
-                            legacy_scan_cap ? 1 : 0, remaining);
+                            legacy_scan_cap ? 1 : 0,
+                            legacy_recheck_stalled ? 1 : 0,
+                            request_pages, remaining);
                     if (legacy_budget_hit)
                         ogs_warn("[ocs] completed renew recovery: legacy-"
                                 "discovery-pending reason=budget-exhausted "
-                                "session=%s after=%lld scanned=%d",
+                                "session=%s after=%lld scanned=%lld",
                                 session_id, (long long)legacy_after,
-                                legacy_total);
+                                (long long)legacy_total);
                     if (legacy_scan_cap)
                         ogs_warn("[ocs] completed renew recovery: legacy-"
-                                "discovery-pending reason=scan-cap-exhausted "
-                                "session=%s after=%lld scanned=%d",
+                                "discovery-pending reason=cap-exhausted "
+                                "session=%s after=%lld scanned=%lld",
                                 session_id, (long long)legacy_after,
-                                legacy_total);
-                    if (legacy_exhausted && remaining > 0)
+                                (long long)legacy_total);
+                    if ((legacy_exhausted ||
+                            legacy_recheck_stalled) && remaining > 0)
                         ogs_info("[ocs] completed renew recovery: legacy-"
                                 "discovery-pending reason=exhausted-no-owner "
-                                "session=%s after=%lld scanned=%d",
+                                "session=%s after=%lld scanned=%lld",
                                 session_id, (long long)legacy_after,
-                                legacy_total);
-                } else {
-                    ogs_warn("[ocs] completed renew recovery: legacy-"
-                            "discovery-pending reason=%s session=%s "
-                            "after=%lld scanned=%d",
-                            legacy_fail_reason ? legacy_fail_reason :
-                                "unknown",
-                            session_id, (long long)legacy_after,
-                            legacy_total);
+                                (long long)legacy_total);
+                }
+                for (i = 0; i < token_count; i++) {
+                    if (cands[i].has_locator || cands[i].locator_bad)
+                        continue;
+                    ogs_info("[ocs] completed renew recovery: "
+                            "legacy-token-progress session=%s admission=%s "
+                            "after=%lld scanned=%lld returned=%lld "
+                            "exhausted=%d rechecks=%d pending-hint=%d",
+                            session_id, tokens[i],
+                            (long long)prog[i].after_number,
+                            (long long)prog[i].scanned_total,
+                            (long long)prog[i].returned_total,
+                            prog[i].exhausted ? 1 : 0,
+                            prog[i].rechecks,
+                            prog[i].pending_request_id[0] ? 1 : 0);
                 }
             }
-            if (legacy_failed || legacy_budget_hit ||
-                    legacy_scan_cap || (legacy_exhausted && remaining > 0))
+            if (legacy_failed && !legacy_progress_failed) {
+                /* Other tokens with durable candidates may still be
+                 * proven below; a legacy token without one stays pending. */
                 pending = 1;
+            }
         }
     }
 
@@ -10208,6 +10539,20 @@ int ocs_db_recover_completed_renew_admissions(
         if (cands[i].ambiguous) {
             ogs_warn("[ocs] completed renew recovery: mismatch ambiguous "
                      "completed owner session=%s admission=%s",
+                    session_id, tokens[i]);
+            pending = 1;
+            continue;
+        }
+        if (!cands[i].has_locator && legacy_progress_failed) {
+            ogs_warn("[ocs] completed renew recovery: legacy-progress-"
+                     "uncertain pending session=%s admission=%s",
+                    session_id, tokens[i]);
+            pending = 1;
+            continue;
+        }
+        if (ocs_fault_test_point("completed-renew-before-proof")) {
+            ogs_warn("[ocs] completed renew recovery: fault before proof "
+                     "pending session=%s admission=%s",
                     session_id, tokens[i]);
             pending = 1;
             continue;
@@ -10300,7 +10645,7 @@ int ocs_db_recover_completed_renew_admissions(
         pending = 1;
     rc = pending ? OCS_DB_SETTLE_RECOVERY_PENDING : OGS_OK;
     if (rc == OGS_OK) {
-        if (legacy_progress_present) {
+        if (legacy_progress_present || legacy_progress_mode != 0) {
             query = BCON_NEW("session_id", BCON_UTF8(session_id));
             update = BCON_NEW("$unset", "{", "renew_discovery", "", "}");
             (void)ocs_db_update_one_count(

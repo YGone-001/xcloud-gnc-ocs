@@ -289,3 +289,19 @@ dispatch).  Use `OCS_TEST_RESERVATION_INDEX=deploy` when invoking the isolated
 runner directly for legacy-fallback tests; the real SMF script seeds the same
 unique index in its own disposable database.  Full CI 51 was NOT_RUN for this
 local candidate; exact-SHA remote CI is pending manual push.
+
+## Legacy admission cursor ownership local qualification suites (2026-12-25)
+
+`test-nchf-legacy-cursor-reentry.sh`, `test-nchf-legacy-cursor-cap.sh` and
+`test-nchf-legacy-cursor-release-first.sh` are guarded local qualification
+commands for exact per-token legacy discovery progress, pending-owner hints,
+bounded late-evidence rechecks and strict 64/page + 128/request + 4096/token
+budgets.  They are intentionally not added to
+`misc/tools/ocs/lib/ci-suites.sh` and do not change workflow triggers or the
+registry denominator (Fast 24 / Full 51).  `test-nchf-long-session-discovery.sh`
+and the completed-renew proof/recovery scripts remain the C08/C09 regression
+entries.  Local C01–C09 runs and real frozen SMF/UPF Release-first evidence are
+kept under local ignored `reports/`; exact-SHA hosted CI for this candidate is
+PENDING manual push and Full 51 is NOT_RUN.  Old binaries must not be treated
+as safe rollback while unknown/pending/in-flight residual admission tokens or
+uncertain progress writes exist.

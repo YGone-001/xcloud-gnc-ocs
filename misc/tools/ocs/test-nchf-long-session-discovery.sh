@@ -289,7 +289,7 @@ snap(){ # tag
           admission_count:Number(x.admission_count||0),
           admission_keys:keys(x.admissions),
           admissions:x.admissions||{},
-          renew_discovery:(x.renew_discovery?{after_number:Number(x.renew_discovery.after_number),scanned_total:Number(x.renew_discovery.scanned_total),exhausted:!!x.renew_discovery.exhausted}:null)};}),
+          renew_discovery:(function(){var p=x.renew_discovery;if(!p)return null;var legacy={};var first=null;var anyEx=!!p.exhausted;if(p.legacy){Object.keys(p.legacy).sort().forEach(function(k){var e=p.legacy[k]||{};var pe={after_number:Number(e.after_number||0),scanned_total:Number(e.scanned_total||0),returned_total:Number(e.returned_total||0),exhausted:!!e.exhausted,rechecks:Number(e.rechecks||0),pending_request_id:e.pending_request_id||""};legacy[k]=pe;if(!first)first=pe;if(pe.exhausted)anyEx=true;});}return {v:Number(p.v||0),rev:Number(p.rev||0),legacy:legacy,after_number:first?first.after_number:Number(p.after_number||0),scanned_total:first?first.scanned_total:Number(p.scanned_total||0),exhausted:first?first.exhausted:anyEx};})()};}),
       reservations:rs.map(function(x){return {id:String(x._id),
           state:x.state,grant:x.grant_cc_request_type,
           num:Number(x.grant_cc_request_number),

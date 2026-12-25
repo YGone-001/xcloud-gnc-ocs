@@ -660,3 +660,99 @@ Compatibility: new locator metadata is additive; older readers ignore it and
 old opaque tokens remain writable.  No production schema migration, history
 rewrite or TTL/sweep was added.  A new candidate cannot hand a residual token to
 an old binary (old binary still returns stored Update 200 and Release 503).
+
+---
+
+## 21. Legacy admission continuation, owner hints and re-entry (2026-12-25)
+
+Section 20's single session-global `renew_discovery` cursor is superseded for
+legacy discovery by an exact-token schema v2.  The proof contract, locator
+direct lookup, closing CAS, HOLD/FUI, billing and protocol behavior are
+unchanged.  Only discovery/continuation metadata and its test-only re-entry
+seam changed.
+
+### 21.1 Progress schema and ownership
+
+```text
+renew_discovery = {
+  v: 2,
+  rev: <monotonic revision>,
+  legacy: {
+    <exact canonical 24-hex admission token>: {
+      after_number, scanned_total, returned_total,
+      exhausted, rechecks, pending_request_id?, updated_at?
+    }
+  },
+  updated_at
+}
+```
+
+- Progress is keyed by the exact canonical admission token, not by a
+  session-global cursor.  A token-set change preserves entries for still-present
+  tokens and drops only exact tokens that have left the admission map; a new
+  token starts with its own zero budget and cannot inherit an old token's
+  cursor or budget.  No token is guessed, unset or regenerated.
+- `scanned_total` is the durable **budget reserved before issuing a query**
+  (capped by allowed rows), `returned_total` is the rows actually returned, and
+  `after_number` is the last observed reservation sequence.  A page returning
+  fewer rows than allowed marks that token `exhausted`.  `pending_request_id`
+  is an owner hint (`ocs_gy_request_outcomes._id`, 64-hex) learned from a real
+  scanned outcome; it is discovery only, never financial permission.
+- Progress uses conditional single-document writes: mode 0 requires no
+  `renew_discovery`, v1 conversion requires legacy progress with no top-level
+  `v`, and mode 2 requires `v:2` plus exact `rev` and exact anchor-token
+  presence, `state=active`, matching session/scope.  Revision increments on
+  success; a failed/stale condition leaves the prior durable state intact and
+  never invents a confirmed write.  Successful recovery clears the whole
+  progress object only after the final residual admission is gone.
+
+### 21.2 Exact re-entry and bounded budgets
+
+- Each legacy token has a cumulative discovery budget of **4096** query rows.
+  Each request has a shared **128**-row legacy scan budget across all tokens and
+  each database page is at most **64** rows.  Per-token cap scope is the exact
+  unresolved canonical token: the same token cannot escape via generation or
+  restart, while a genuinely distinct legal token has its own independent
+  budget.  Before each query, allowed rows are the minimum of 64, request
+  remainder, token cap remainder and surviving page budget; the reserved rows
+  are durably charged before the query is sent.  Once the cap or request budget
+  is exhausted no next page or probe is issued and no budget is reset by
+  restart, repeated Release or token-set churn.
+- Before scanning a new page, every token's `pending_request_id` hint is
+  point-read through the existing exact outcome `_id` path.  A completed owner
+  is applied/proved under the unchanged full immutable proof and exact
+  admission release; a transient proof/release failure leaves both the token
+  and its hint for the next same-request re-entry.
+- `exhausted` tokens permit a single bounded recheck from row 0
+  (`rechecks<=1`) so late evidence is not hidden forever; the recheck still
+  charges the same cumulative budget and never reopens a capped token.  Missing
+  required reservation/outcome indexes return `index-unavailable` without a
+  fallback COLLSCAN.  Progress write failure marks `legacy_progress_failed`,
+  skips retirement for that attempt, and keeps the token blocked.  The
+  `completed-renew-before-proof` isolated failpoint covers proof-time failure
+  after discovery; `completed-renew-before-admission-release` / `-after-` and
+  the existing crash seam remain the financial write fences.
+- Legacy v1 progress is read conservatively instead of trusting its unscoped
+  `after_number`: discovery resumes from row 0 and the old `scanned_total`
+  (clamped to 4096) is charged as already-spent budget to every current legacy
+  token.  Malformed v1/v2 or contradictory fields fail closed as
+  `state-conflict`; no migration, backfill or arithmetic reset is performed.
+
+### 21.3 Diagnostics and rollback boundary
+
+Logs include per-page `legacy-discovery` summaries (after, scanned, rows,
+reserved, exhausted, budget, cap, rechecks-stalled, pages, remaining), per-token
+`legacy-token-progress` with pending-hint flag, and named pending reasons
+(`budget-exhausted`, `cap-exhausted`, `exhausted-no-owner`, `index-unavailable`,
+`progress-write-uncertain`, `state-conflict`).  Eligible vs blocked remains:
+only an exact accepted COMPLETE outcome with complete source/target/Usage/
+receipt/fence/archive proof can retire its owning exact token; pending,
+quarantined, in-flight, other-owner or unresolved tokens remain blocked by the
+original close CAS.
+
+Older binaries ignore the additive v2 metadata but still cannot recover a
+residual opaque token safely (stored Update 200, Release 503).  Do not roll back
+while any token is pending/unknown/in-flight or a progress write is uncertain;
+complete candidate recovery to zero admissions or keep the candidate.  No
+production schema migration, history rewrite, TTL/sweep or Core/IMS change is
+introduced.
